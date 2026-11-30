@@ -980,7 +980,7 @@ class TestSetupOrchestrator:
     ) -> None:
         """
         Internal (Meta) test setup path:
-        1. Reserve devices in Basset
+        1. Reserve devices in Basset; heal Coop file ownership on them
         2. Create test bed from Skynet/NetWhoAmI topology discovery
         3. Isolate test bed connectivity
         4. Update packages (FBOSS agent, BGP, etc.)
@@ -988,6 +988,7 @@ class TestSetupOrchestrator:
         """
         from taac.internal.internal_utils import (
             async_reserve_devices_in_basset,
+            async_restart_coop_if_not_coop_owned,
             update_devices_with_desired_packages,
         )
 
@@ -1030,6 +1031,8 @@ class TestSetupOrchestrator:
                 _log("\033[32m[SETUP]\033[0m Phase 1: Basset reservation complete")
         else:
             _log("\033[2m[SETUP] Phase 1: Skipping Basset reservation\033[0m")
+
+        await async_restart_coop_if_not_coop_owned(test_device_names, self.logger)
 
         # Step 2: Create test bed from internal topology discovery
         _log(

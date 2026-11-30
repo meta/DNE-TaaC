@@ -81,13 +81,17 @@ class SystemRebootStepBmcCommandTest(TestCase):
     async def test_bmc_power_reset_power_cycles_whole_system(self) -> None:
         await self._run(taac_types.SystemRebootTrigger.BMC_POWER_RESET)
         self.bmc_mock.assert_called_once_with(
-            "fsw001.p001.f01.snc1", f"{_WEDGE_POWER} reset -s"
+            "fsw001.p001.f01.snc1",
+            f"{_WEDGE_POWER} reset -s",
+            log_function=self.step.logger.warning,
         )
 
     async def test_bmc_microserver_only_reset_resets_microserver(self) -> None:
         await self._run(taac_types.SystemRebootTrigger.BMC_MICROSERVER_ONLY_RESET)
         self.bmc_mock.assert_called_once_with(
-            "fsw001.p001.f01.snc1", f"{_WEDGE_POWER} reset"
+            "fsw001.p001.f01.snc1",
+            f"{_WEDGE_POWER} reset",
+            log_function=self.step.logger.warning,
         )
 
     async def test_lab_ssh_transport_runs_bmc_reset_on_the_oob_host(self) -> None:

@@ -230,7 +230,11 @@ else:
     async def lab_ssh_async_exec(*args, **kwargs):  # type: ignore
         raise NotImplementedError("The lab-ssh transport is Meta-internal")
 
-    def run_bmc_cmd_hwcontrol(hostname: str, cmd: str) -> str:  # type: ignore
+    def run_bmc_cmd_hwcontrol(
+        hostname: str,
+        cmd: str,
+        log_function: t.Callable[[str], None] | None = None,
+    ) -> str:  # type: ignore
         """OSS replacement - run a BMC command on the device's BMC via SSH.
 
         BMC hostname is resolved in order:
@@ -257,10 +261,13 @@ else:
         ) as client:
             result = client.run(cmd)
         if result.returncode != 0:
-            raise RuntimeError(
+            message = (
                 f"BMC command failed on {bmc_hostname}: {cmd!r} "
                 f"(rc={result.returncode}, stderr={result.stderr})"
             )
+            if log_function is not None:
+                log_function(message)
+            raise RuntimeError(message)
         return result.stdout
 
 
@@ -13503,7 +13510,9 @@ class SystemRebootStep(StepBase[taac_types.SystemRebootInput]):
             )
             return
         try:
-            output = run_bmc_cmd_hwcontrol(self.device.name, cmd)
+            output = run_bmc_cmd_hwcontrol(
+                self.device.name, cmd, log_function=self.logger.warning
+            )
             self.logger.info(f"BMC command {cmd!r} returned {output!r}")
         except (
             EOFError,

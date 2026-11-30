@@ -1005,9 +1005,10 @@ def _speed_flip_postchecks() -> t.List[taac_types.PointInTimeHealthCheck]:
 
 
 def _speed_flip_disruptive_postchecks() -> t.List[taac_types.PointInTimeHealthCheck]:
-    # Same as _speed_flip_postchecks() minus IXIA port stats: a cold boot or
-    # reboot takes the IXIA-facing port down too, so IXIA always records
-    # local/remote faults. The packet loss check still validates traffic.
+    # Same as _speed_flip_postchecks() minus IXIA port stats: an agent crash,
+    # cold boot or reboot takes the IXIA-facing port down too, so IXIA always
+    # records local/remote faults. The packet loss check still validates
+    # traffic.
     return [
         check
         for check in _speed_flip_postchecks()
@@ -1179,6 +1180,7 @@ def _build_reduced_transition_playbook(
     snapshot_checks: t.List[taac_types.SnapshotHealthCheck],
     target_trigger_stages: t.Optional[t.List[Stage]] = None,
     initial_trigger_stages: t.Optional[t.List[Stage]] = None,
+    postchecks: t.Optional[t.List[taac_types.PointInTimeHealthCheck]] = None,
 ) -> Playbook:
     state_variants = None
     target_down_endpoints = None
@@ -1227,7 +1229,7 @@ def _build_reduced_transition_playbook(
             target_trigger_stages=target_trigger_stages,
             initial_trigger_stages=initial_trigger_stages,
             prechecks=_speed_flip_prechecks(),
-            postchecks=_speed_flip_postchecks(),
+            postchecks=_speed_flip_postchecks() if postchecks is None else postchecks,
             traffic_items_to_start=[_SPEED_FLIP_51T_TRAFFIC_ITEM],
         ),
         snapshot_checks=snapshot_checks,
@@ -1240,9 +1242,12 @@ def _build_reduced_transition_playbook(
 # warmboot the agent.
 _SPEED_FLIP_51T_UTP_ITERATIONS = 3
 
-# SPDF_004-006 (speed flip + agent crash) run ONE flip cycle instead of
-# _SPEED_FLIP_51T_UTP_ITERATIONS.
-_SPEED_FLIP_51T_AGENT_CRASH_ITERATIONS = 1
+# SPDF_004/005 (case_specs) skip the IXIA port stats postcheck; SPDF_006 does
+# the same via _build_reduced_transition_playbook(postchecks=...).
+_SPEED_FLIP_51T_AGENT_CRASH_CASE_NAMES = {
+    "SPEED_FLIP_51T_SPD_004_100G_TO_200G_AGENT_CRASH",
+    "SPEED_FLIP_51T_SPD_005_200G_TO_400G_AGENT_CRASH",
+}
 
 # Reduced cases (SPDF_010-016) that run as flip cycles followed by ONE wait for
 # BGP convergence after the last cycle, before the IXIA postcheck. Every speed
@@ -1350,14 +1355,14 @@ def _build_51t_single_cage_two_port_test_config() -> TestConfig:
             100,
             agent_crash_stages(target_health_check_params),
             agent_crash_stages(baseline_health_check_params),
-            _SPEED_FLIP_51T_AGENT_CRASH_ITERATIONS,
+            _SPEED_FLIP_51T_UTP_ITERATIONS,
         ),
         (
             "SPEED_FLIP_51T_SPD_005_200G_TO_400G_AGENT_CRASH",
             400,
             agent_crash_stages(_single_cage_health_check_params(400)),
             agent_crash_stages(baseline_health_check_params),
-            _SPEED_FLIP_51T_AGENT_CRASH_ITERATIONS,
+            _SPEED_FLIP_51T_UTP_ITERATIONS,
         ),
         (
             "SPEED_FLIP_51T_SPD_007_100G_TO_200G_COOP_CRASH_WARMBOOT",
@@ -1390,7 +1395,11 @@ def _build_51t_single_cage_two_port_test_config() -> TestConfig:
                     target_trigger_stages=target_trigger_stages,
                     baseline_trigger_stages=baseline_trigger_stages,
                     prechecks=_speed_flip_prechecks(),
-                    postchecks=_speed_flip_postchecks(),
+                    postchecks=(
+                        _speed_flip_disruptive_postchecks()
+                        if name in _SPEED_FLIP_51T_AGENT_CRASH_CASE_NAMES
+                        else _speed_flip_postchecks()
+                    ),
                     traffic_items_to_start=[_SPEED_FLIP_51T_TRAFFIC_ITEM],
                 ),
                 snapshot_checks=snapshot_checks,
@@ -1442,8 +1451,9 @@ def _build_51t_single_cage_two_port_test_config() -> TestConfig:
                 initial_trigger_stages=agent_crash_stages(
                     _single_cage_state_health_check_params((100, 100))
                 ),
+                postchecks=_speed_flip_disruptive_postchecks(),
             ),
-            _SPEED_FLIP_51T_AGENT_CRASH_ITERATIONS,
+            _SPEED_FLIP_51T_UTP_ITERATIONS,
             final_stages=[_wait_for_bgp_convergence_stage()],
         )
     )

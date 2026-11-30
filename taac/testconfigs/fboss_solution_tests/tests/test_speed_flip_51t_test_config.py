@@ -64,6 +64,14 @@ _DISRUPTIVE_FLIP_PLAYBOOK_NAMES = [
     "SPEED_FLIP_51T_SPD_040_100G_TO_200G_BMC_REBOOT",
 ]
 
+# Cases whose trigger takes the IXIA-facing port down (agent crash, cold boot,
+# reboot), so they skip the IXIA port fault postcheck.
+_NO_IXIA_PORT_STATS_PLAYBOOK_NAMES = _DISRUPTIVE_FLIP_PLAYBOOK_NAMES + [
+    "SPEED_FLIP_51T_SPD_004_100G_TO_200G_AGENT_CRASH",
+    "SPEED_FLIP_51T_SPD_005_200G_TO_400G_AGENT_CRASH",
+    "SPEED_FLIP_51T_SPD_006_100G_TO_400G_AGENT_CRASH",
+]
+
 _UTP_PLAYBOOK_NAMES = _DISRUPTIVE_FLIP_PLAYBOOK_NAMES + [
     "SPEED_FLIP_51T_SPD_001_100G_TO_200G_WARMBOOT",
     "SPEED_FLIP_51T_SPD_002_200G_TO_400G_WARMBOOT",
@@ -312,7 +320,7 @@ class SpeedFlip51TTestConfigTest(unittest.TestCase):
         )
 
         # Inside ONE test case, SPDF_001/002 repeat their 4-stage flip cycle 3x,
-        # SPDF_004/005 run their 6-stage (flip + agent crash) cycle once and
+        # SPDF_004/005 their 6-stage (flip + agent crash) cycle 3x and
         # SPDF_007/008 their 6-stage (flip + Coop crash) cycle 3x.
         self.assertEqual(
             [playbook.iteration for playbook in test_config.playbooks[:6]],
@@ -320,7 +328,7 @@ class SpeedFlip51TTestConfigTest(unittest.TestCase):
         )
         self.assertEqual(
             [len(playbook.stages) for playbook in test_config.playbooks[:6]],
-            [12, 12, 6, 6, 18, 18],
+            [12, 12, 18, 18, 18, 18],
         )
         for playbook in test_config.playbooks[:6]:
             self.assertEqual(len(playbook.cleanup_steps or []), 1)
@@ -405,20 +413,19 @@ class SpeedFlip51TTestConfigTest(unittest.TestCase):
             ("SPEED_FLIP_51T_SPD_005_200G_TO_400G_AGENT_CRASH", 400),
         ):
             operations, crashes = self._patcher_ops_and_crash_count(name)
-            # One flip cycle only (_SPEED_FLIP_51T_AGENT_CRASH_ITERATIONS).
-            self.assertEqual(operations, [(speed, True), (speed, False)])
-            # One agent crash after the flip and one after the revert.
-            self.assertEqual(crashes, 2)
+            self.assertEqual(operations, [(speed, True), (speed, False)] * 3)
+            # Agent crash after each flip and each revert.
+            self.assertEqual(crashes, 2 * 3)
 
     def test_spd_006_flips_100g_to_400g_with_agent_crashes(self) -> None:
         operations, crashes = self._patcher_ops_and_crash_count(
             "SPEED_FLIP_51T_SPD_006_100G_TO_400G_AGENT_CRASH"
         )
         self.assertEqual(
-            operations, [(100, True), (400, True), (400, False), (100, False)]
+            operations, [(100, True), (400, True), (400, False), (100, False)] * 3
         )
-        # One cycle: agent crash at 400G and again back at 100G.
-        self.assertEqual(crashes, 2)
+        # Each cycle: agent crash at 400G and again back at 100G.
+        self.assertEqual(crashes, 2 * 3)
 
     def test_spd_007_008_flip_crash_coop_and_warmboot_each_cycle(self) -> None:
         for name, speed in (
@@ -524,10 +531,10 @@ class SpeedFlip51TTestConfigTest(unittest.TestCase):
                     )
 
     def test_disruptive_cases_skip_ixia_port_fault_postcheck(self) -> None:
-        # A cold boot or reboot takes the IXIA-facing port down, so IXIA
-        # always records faults; traffic is still judged by packet loss.
+        # An agent crash, cold boot or reboot takes the IXIA-facing port down,
+        # so IXIA always records faults; traffic is still judged by packet loss.
         playbooks_by_name = {p.name: p for p in self.test_config.playbooks}
-        for name in _DISRUPTIVE_FLIP_PLAYBOOK_NAMES:
+        for name in _NO_IXIA_PORT_STATS_PLAYBOOK_NAMES:
             postcheck_names = {
                 check.name for check in playbooks_by_name[name].postchecks or []
             }
@@ -536,6 +543,16 @@ class SpeedFlip51TTestConfigTest(unittest.TestCase):
             )
             self.assertIn(
                 hc_types.CheckName.IXIA_PACKET_LOSS_CHECK, postcheck_names, name
+            )
+        # Non-disruptive flips keep the IXIA port fault check.
+        for name in [
+            "SPEED_FLIP_51T_SPD_001_100G_TO_200G_WARMBOOT",
+            "SPEED_FLIP_51T_SPD_003_100G_TO_400G_WARMBOOT",
+        ]:
+            self.assertIn(
+                hc_types.CheckName.IXIA_PORT_STATS_CHECK,
+                {check.name for check in playbooks_by_name[name].postchecks or []},
+                name,
             )
 
     def test_utp_cases_check_traffic_loss_once_after_the_last_cycle(self) -> None:
@@ -836,7 +853,7 @@ class SpeedFlip51TTestConfigTest(unittest.TestCase):
             )
             expected_post = (
                 expected_postchecks - {hc_types.CheckName.IXIA_PORT_STATS_CHECK}
-                if playbook.name in _DISRUPTIVE_FLIP_PLAYBOOK_NAMES
+                if playbook.name in _NO_IXIA_PORT_STATS_PLAYBOOK_NAMES
                 else expected_postchecks
             )
             self.assertTrue(

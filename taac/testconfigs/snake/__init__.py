@@ -14,3 +14,9 @@ from taac.testconfigs.snake.test_test_config import (
 )
 
 __all__ = ["SNAKE_TEST_CONFIGS"]
+
+from taac.testconfigs.snake.m123_lossless import (
+    M123_LOSSLESS_TEST_CONFIG,
+)
+
+SNAKE_TEST_CONFIGS = [*SNAKE_TEST_CONFIGS, M123_LOSSLESS_TEST_CONFIG]

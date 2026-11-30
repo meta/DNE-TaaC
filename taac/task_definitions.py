@@ -4769,3 +4769,62 @@ def create_rbb_dut_bootstrap_task(
         hostname=hostname,
         ixia_needed=ixia_needed,
     )
+
+
+def create_apply_l2_snake_task(hostname: str, groups: list[dict]) -> Task:
+    """Install scoped paired VLANs from current config and reload, with rollback."""
+    import base64
+    import inspect
+    import shlex
+    import zlib
+
+    from taac.utils import port_vlan_assignment
+
+    source = inspect.getsource(port_vlan_assignment)
+    source += "\n" + "\n".join(
+        [
+            "import hashlib, json, pathlib, subprocess",
+            "groups = " + repr(groups),
+            "running = json.loads(subprocess.run(['fboss2','show','config','running','agent'], check=True, text=True, capture_output=True).stdout)",
+            "checked = copy.deepcopy(running)",
+            "apply_port_vlan_assignment(checked.get('sw', checked), groups)",
+            "if checked == running:",
+            "    print('Snake VLANs already active in running config; no mutation required')",
+            "    raise SystemExit(0)",
+            "path = pathlib.Path('/etc/coop/agent/current')",
+            "original = path.read_bytes()",
+            "config = json.loads(original)",
+            "sw = config.get('sw', config)",
+            "selected = {name for group in groups for name in group['ports']}",
+            "assert all(port['speed'] == 400000 for port in sw['ports'] if port['name'] in selected)",
+            "before = copy.deepcopy(sw)",
+            "apply_port_vlan_assignment(sw, groups)",
+            "assert [{k:v for k,v in port.items() if k != 'ingressVlan'} for port in before['ports']] == [{k:v for k,v in port.items() if k != 'ingressVlan'} for port in sw['ports']]",
+            "assert {k:v for k,v in before.items() if k not in ['ports','vlans','vlanPorts','interfaces']} == {k:v for k,v in sw.items() if k not in ['ports','vlans','vlanPorts','interfaces']}",
+            "assert sw['interfaces'][:len(before['interfaces'])] == before['interfaces']",
+            "if config == json.loads(original):",
+            "    print('Snake VLANs already configured; no mutation required')",
+            "    raise SystemExit(0)",
+            "backup = pathlib.Path('/tmp/taac_m123_l2_snake_original.json')",
+            "if not backup.exists(): backup.write_bytes(original)",
+            "assert path.read_bytes() == original, 'current config changed during preparation'",
+            "path.write_text(json.dumps(config, indent=2))",
+            "result = subprocess.run(['fboss2','reload','config','agent'], text=True, capture_output=True)",
+            "print(result.stdout); print(result.stderr)",
+            "if result.returncode:",
+            "    path.write_bytes(original)",
+            "    subprocess.run(['fboss2','reload','config','agent'], check=True)",
+            "    raise RuntimeError('snake reload failed; original restored')",
+            "print(json.dumps({'backup':str(backup),'before_sha256':hashlib.sha256(original).hexdigest(),'after_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),'groups':groups}))",
+        ]
+    )
+    # Keep nested shell quoting below PTY command-length limits on NSPAWN.
+    encoded = base64.b64encode(zlib.compress(source.encode())).decode("ascii")
+    launcher = (
+        "import base64,zlib; exec(compile(zlib.decompress(base64.b64decode("
+        + repr(encoded)
+        + ")), '<taac_l2_snake>', 'exec'))"
+    )
+    return create_run_commands_on_shell_task(
+        hostname, ["python3 -c " + shlex.quote(launcher)], validate_output=True
+    )

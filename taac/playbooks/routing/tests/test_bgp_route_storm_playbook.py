@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 from taac.abstractions.churn.route import RouteStorm
 from taac.abstractions.topologies.ebb_full_scale import (
+    EBB_FY26_SCALE,
+    EBB_FY27_SCALE,
     EBB_OPENR_INJECTED_START_IPV4S_IXIA03,
     EBB_OPENR_INJECTED_START_IPV6S_IXIA03,
 )
@@ -150,6 +152,33 @@ class BgpRouteStormPlaybookTest(unittest.TestCase):
         self.assertEqual(
             json.dumps(_FROZEN_ROUTE_STORM_PAYLOAD),
             _step_json_params(step),
+        )
+
+    def test_fy27_playbook_derives_scale_without_changing_fy26_default(self) -> None:
+        playbook = get_bgp_ebb_route_storm_playbook(
+            device_name="dut.example.com",
+            peergroup_ibgp_v6="IBGP_V6",
+            peergroup_ibgp_v4="IBGP_V4",
+            total_session_count=1880,
+            ixia_interface_mimic_ibgp="Ethernet2",
+            observer_peer_parent_prefix="2401:db00:e50d:22:a::/80",
+            profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            scale=EBB_FY27_SCALE,
+        )
+
+        payload = _step_payload(playbook.stages[0].steps[0])
+        self.assertEqual(100, payload["peer_count_per_plane"])
+        self.assertEqual([0, 16, 33, 49, 66, 82, 99], payload["selected_peer_rows"])
+        self.assertEqual(1_000, payload["routes_per_peer"])
+        self.assertEqual(15_000, payload["heavy_route_batch_rows"])
+        self.assertEqual(1_880, payload["expected_established_sessions"])
+        self.assertEqual(
+            14_000,
+            RouteStorm.from_step_params(payload).storm_route_path_count,
+        )
+        self.assertEqual(
+            EBB_FY26_SCALE.routes_per_he_peer,
+            _FROZEN_ROUTE_STORM_PARAMS["routes_per_peer"],
         )
 
     def test_openr_profile_enables_ibgp_pnh_check(self) -> None:

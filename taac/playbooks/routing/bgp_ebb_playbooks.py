@@ -42,6 +42,9 @@ from taac.abstractions.churn.policies import (
     RecoveryPolicy,
 )
 from taac.abstractions.churn.route import (
+    DEFAULT_ROUTE_STORM_MAX_ROUTE_ROWS,
+    route_storm_selected_peer_rows,
+    route_storm_shard_peer_counts,
     RouteChurn,
     RouteStorm,
     RouteStormAttributeShape,
@@ -1183,7 +1186,15 @@ def _bgp_ebb_route_storm(
     cycles: int,
     quiet_window_seconds: int,
     bounded_validation: bool,
+    scale: "EbbScaleProfile",
 ) -> RouteStorm:
+    selected_peer_rows = route_storm_selected_peer_rows(scale.ibgp_peers_per_group)
+    shard_peer_counts = route_storm_shard_peer_counts(
+        scale.ibgp_peers_per_group,
+        scale.routes_per_he_peer,
+        DEFAULT_ROUTE_STORM_MAX_ROUTE_ROWS,
+    )
+    route_batch_rows = max(shard_peer_counts) * scale.routes_per_he_peer
     return RouteStorm(
         expected_established_sessions=expected_established_sessions,
         selector=RouteStormTargetSelector(
@@ -1191,10 +1202,13 @@ def _bgp_ebb_route_storm(
             observer_peer_parent_prefix=observer_peer_parent_prefix,
             ipv4_prefix_pool_name="PREFIX_POOL_IBGP_IPV4_PLANE_1_REMOTE_EB",
             ipv6_prefix_pool_name="PREFIX_POOL_IBGP_IPV6_PLANE_1_REMOTE_EB",
-            peer_count_per_plane=62,
-            selected_peer_rows=(0, 10, 20, 30, 40, 50, 61),
+            peer_count_per_plane=scale.ibgp_peers_per_group,
+            selected_peer_rows=selected_peer_rows,
         ),
-        geometry=RouteStormGeometry(routes_per_peer=750, samples_per_block=2),
+        geometry=RouteStormGeometry(
+            routes_per_peer=scale.routes_per_he_peer,
+            samples_per_block=2,
+        ),
         cycle=RouteStormCyclePolicy(
             cycles=cycles,
             advertise_seconds=30,
@@ -1210,7 +1224,7 @@ def _bgp_ebb_route_storm(
         ),
         heavy_setup=RouteStormHeavySetup(
             hard_timeout_seconds=1_800,
-            route_batch_rows=15_750,
+            route_batch_rows=route_batch_rows,
         ),
         attributes=RouteStormAttributeShape(
             as_path_pool_size=10,
@@ -1236,6 +1250,7 @@ def get_bgp_ebb_route_storm_playbook(
     cycles: int = 60,
     quiet_window_seconds: int = 120,
     bounded_validation: bool = False,
+    scale: "EbbScaleProfile | None" = None,
     characterization: CharacterizationConfig = DISABLED,
     characterization_gates: CharacterizationGates = NO_CHARACTERIZATION_GATES,
     bgp_mon_parent_network: str | None = None,
@@ -1248,12 +1263,13 @@ def get_bgp_ebb_route_storm_playbook(
 
     See `fbcode/neteng/test_infra/routing_qualification/catalogs/taac/bgp_ebb_catalog.yaml` for the test contract and triage guidance.
 
-    Drives 10,500 dual-stack plane-1 route paths through 60 verified
+    Drives seven scale-derived dual-stack plane-1 peer rows through 60 verified
     advertise/withdraw cycles with a deterministic supported heavy-attribute
-    shape. The workflow uses three peer-aligned IXIA route shards. It does not
-    restart the parent network group or apply route state through the global
-    topology update. It proves each transition on IXIA and the DUT, and
-    restores the exact captured baseline.
+    shape. IXIA route shards are derived from the scale and capped at 15,750
+    rows while preserving FY26's three-shard serialization. It does not restart
+    the parent network group or apply route state through the global topology
+    update. It proves each transition on IXIA and the DUT, and restores the
+    exact captured baseline.
 
     Args:
         device_name: DUT hostname (used for setup steps and periodic tasks).
@@ -1267,6 +1283,8 @@ def get_bgp_ebb_route_storm_playbook(
         profile: `BgpPlusPlusProfile` enum value; enables IBGP-PNH precheck
             when the OpenR variant is selected.
         precheck_thresholds: Custom precheck thresholds (uses defaults if None).
+        scale: EBB fleet profile for peer rows, routes per peer, and IXIA shard
+            geometry; the scheduled FY26 profile when omitted.
 
     Returns:
         A `Playbook` named `bgp_ebb_route_storm_playbook` with standard
@@ -1322,6 +1340,7 @@ def get_bgp_ebb_route_storm_playbook(
                             cycles=cycles,
                             quiet_window_seconds=quiet_window_seconds,
                             bounded_validation=bounded_validation,
+                            scale=_ebb_scale(scale),
                         ),
                     ),
                 ],

@@ -174,10 +174,6 @@ _FY26_DRAIN_PNH_REASON = (
 # build only at EBB_FY26_SCALE until that pin moves; selecting one at another
 # scale fails with the reason rather than emitting FY26 numbers.
 _FY26_ONLY_PLAYBOOKS: t.Mapping[str, str] = {
-    "bgp_ebb_route_storm_playbook": (
-        "RouteStorm requires exactly 10,500 storm paths, and RouteStormRuntime "
-        "62 peers, 750 routes, rows 0-61 and 21/21/20 shards"
-    ),
     "bgp_ebb_plane_drain_undrain_playbook": _FY26_DRAIN_PNH_REASON,
     **dict.fromkeys(
         _TC7_PLAYBOOK_NAMES,
@@ -1440,6 +1436,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             cycles=route_storm_cycles,
             quiet_window_seconds=route_storm_quiet_window_seconds,
             bounded_validation=route_storm_bounded_validation,
+            scale=scale,
             characterization=OBSERVE_ONLY_ON_DEVICE,
             characterization_gates=_characterization_gates(
                 "bgp_ebb_route_storm_playbook", enable_update_group, scale

@@ -467,36 +467,41 @@ EBB_BASELINE_ATTRIBUTES = (
 EBB_FIBAGENT_BGP_NHG_WATERMARK_HIGH = 1000
 EBB_FIBAGENT_BGP_NHG_WATERMARK_LOW = 1000
 
-_EBB_ROUTE_STORM_SHARD_COUNT = 3
+
+_EBB_ROUTE_STORM_MAX_ROUTE_ROWS = 15_750
 
 
-def ebb_route_storm_shard_peer_counts(peer_count: int) -> tuple[int, ...]:
-    """Split one plane's peers into the route-storm IXIA shards, largest first.
-
-    The shards are peer-aligned and as even as possible, so the heaviest shard
-    -- the unit IXIA programs at once -- is as small as the peer count allows.
-    """
-    _require_count("route-storm peer count", peer_count, minimum=1)
-    base, extra = divmod(peer_count, _EBB_ROUTE_STORM_SHARD_COUNT)
-    if base == 0:
+def ebb_route_storm_shard_peer_counts(
+    peer_count: int,
+    routes_per_peer: int = EBB_FY26_SCALE.routes_per_he_peer,
+) -> tuple[int, ...]:
+    """Split one plane into the minimum evenly sized capped IXIA shards."""
+    if peer_count <= 0 or routes_per_peer <= 0:
+        raise ValueError("route-storm shard dimensions must be positive")
+    max_peers_per_shard = _EBB_ROUTE_STORM_MAX_ROUTE_ROWS // routes_per_peer
+    if max_peers_per_shard == 0:
         raise ValueError(
-            f"route storm needs at least {_EBB_ROUTE_STORM_SHARD_COUNT} peers per "
-            f"plane to shard; got {peer_count}"
+            f"one peer's {routes_per_peer} routes exceed the "
+            f"{_EBB_ROUTE_STORM_MAX_ROUTE_ROWS}-row cap"
         )
-    return tuple(
-        base + (ordinal < extra) for ordinal in range(_EBB_ROUTE_STORM_SHARD_COUNT)
-    )
+    shard_count = (peer_count + max_peers_per_shard - 1) // max_peers_per_shard
+    base, extra = divmod(peer_count, shard_count)
+    return tuple(base + (ordinal < extra) for ordinal in range(shard_count))
 
 
 def ebb_route_storm_shard_route_counts(scale: EbbScaleProfile) -> tuple[int, ...]:
     return tuple(
         peer_count * scale.routes_per_he_peer
-        for peer_count in ebb_route_storm_shard_peer_counts(scale.ibgp_peers_per_group)
+        for peer_count in ebb_route_storm_shard_peer_counts(
+            scale.ibgp_peers_per_group,
+            scale.routes_per_he_peer,
+        )
     )
 
 
 EBB_ROUTE_STORM_SHARD_PEER_COUNTS = ebb_route_storm_shard_peer_counts(
-    EBB_FY26_SCALE.ibgp_peers_per_group
+    EBB_FY26_SCALE.ibgp_peers_per_group,
+    EBB_FY26_SCALE.routes_per_he_peer,
 )
 EBB_ROUTE_STORM_SHARD_ROUTE_COUNTS = ebb_route_storm_shard_route_counts(EBB_FY26_SCALE)
 
@@ -1454,7 +1459,11 @@ def _ebb_route_storm_ixia_children(
 
     children = []
     start_index = 0
-    shard_peer_counts = ebb_route_storm_shard_peer_counts(device_group.peer_count)
+    routes_per_peer = device_group.prefix_advertisements[0].allocation.prefixes_per_peer
+    shard_peer_counts = ebb_route_storm_shard_peer_counts(
+        device_group.peer_count,
+        routes_per_peer,
+    )
     additional_shard_count = len(shard_peer_counts) - 1
     extra_index_start = (
         16 if device_group.name == "dg_ibgp_v6_dc_p1" else 16 + additional_shard_count

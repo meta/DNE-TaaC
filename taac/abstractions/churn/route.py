@@ -35,6 +35,40 @@ DEFAULT_ROUTE_CHURN_LOOKUP_RETRY_SECONDS = 1.0
 DEFAULT_ROUTE_CHURN_MAX_CONSECUTIVE_OBSERVATION_FAILURES = 3
 DEFAULT_ROUTE_CHURN_CANCELLATION_GRACE_SECONDS = 10.0
 DEFAULT_ROUTE_STORM_CANCELLATION_GRACE_SECONDS = 10.0
+DEFAULT_ROUTE_STORM_SAMPLE_PEER_COUNT = 7
+DEFAULT_ROUTE_STORM_MAX_ROUTE_ROWS = 15_750
+
+
+def route_storm_selected_peer_rows(peer_count: int) -> tuple[int, ...]:
+    """Select seven deterministic rows spanning the full peer population."""
+    if peer_count < DEFAULT_ROUTE_STORM_SAMPLE_PEER_COUNT:
+        raise ValueError(
+            "route storm requires at least "
+            f"{DEFAULT_ROUTE_STORM_SAMPLE_PEER_COUNT} peers per plane"
+        )
+    intervals = DEFAULT_ROUTE_STORM_SAMPLE_PEER_COUNT - 1
+    return tuple(
+        ordinal * (peer_count - 1) // intervals
+        for ordinal in range(DEFAULT_ROUTE_STORM_SAMPLE_PEER_COUNT)
+    )
+
+
+def route_storm_shard_peer_counts(
+    peer_count: int,
+    routes_per_peer: int,
+    max_route_rows: int = DEFAULT_ROUTE_STORM_MAX_ROUTE_ROWS,
+) -> tuple[int, ...]:
+    """Split peers evenly across the fewest route objects below the row cap."""
+    if peer_count <= 0 or routes_per_peer <= 0 or max_route_rows <= 0:
+        raise ValueError("route-storm shard dimensions must be positive")
+    max_peers_per_shard = max_route_rows // routes_per_peer
+    if max_peers_per_shard == 0:
+        raise ValueError(
+            f"one peer's {routes_per_peer} routes exceed the {max_route_rows}-row cap"
+        )
+    shard_count = (peer_count + max_peers_per_shard - 1) // max_peers_per_shard
+    base, extra = divmod(peer_count, shard_count)
+    return tuple(base + (ordinal < extra) for ordinal in range(shard_count))
 
 
 def _json_number(value: float) -> int | float:
@@ -491,13 +525,18 @@ class RouteStorm:
         )
         if any(value <= 0 for value in numeric_values):
             raise ValueError("BGP route-storm numeric parameters must be positive")
-        route_path_count = (
-            len(self.selector.selected_peer_rows) * self.geometry.routes_per_peer * 2
+        expected_rows = route_storm_selected_peer_rows(
+            self.selector.peer_count_per_plane
         )
-        if route_path_count != 10_500:
+        if self.selector.selected_peer_rows != expected_rows:
             raise ValueError(
-                "CICD-EBB-11 requires exactly 10,500 dual-stack route paths"
+                "CICD-EBB-11 selected_peer_rows must span the peer population: "
+                f"expected {expected_rows}"
             )
+
+    @property
+    def storm_route_path_count(self) -> int:
+        return len(self.selector.selected_peer_rows) * self.geometry.routes_per_peer * 2
 
     @property
     def scenario(self) -> ChurnScenario:

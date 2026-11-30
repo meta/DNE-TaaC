@@ -427,6 +427,47 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
         self.assertEqual(platform_indices[0] + 1, bgpcpp_enable_indices[0])
         self.assertTrue(params[platform_indices[0]]["use_managed_shell"])
 
+    def test_fy27_route_storm_builds_with_dual_link_scale_geometry(self) -> None:
+        config = factory.create_bgp_ebb_full_scale_test_config(
+            NRQEB009_ASH6,
+            name="FY27_ROUTE_STORM_TEST",
+            playbooks_selected=["bgp_ebb_route_storm_playbook"],
+            profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            next_hops=EBB_NEXT_HOPS_IXIA03,
+            scale=EBB_FY27_SCALE,
+        )
+
+        self.assertEqual(
+            ["bgp_ebb_route_storm_playbook"],
+            [playbook.name for playbook in config.playbooks or []],
+        )
+        playbook = (config.playbooks or [])[0]
+        route_storm_payloads = [
+            payload
+            for stage in playbook.stages or []
+            for step in stage.steps
+            if step.step_params is not None
+            and (payload := json.loads(step.step_params.json_params or "{}")).get(
+                "custom_step_name"
+            )
+            == "bgp_route_storm"
+        ]
+        self.assertEqual(1, len(route_storm_payloads))
+        payload = route_storm_payloads[0]
+        self.assertEqual(100, payload["peer_count_per_plane"])
+        self.assertEqual(1_000, payload["routes_per_peer"])
+        self.assertEqual([0, 16, 33, 49, 66, 82, 99], payload["selected_peer_rows"])
+        self.assertEqual(15_000, payload["heavy_route_batch_rows"])
+        self.assertEqual(
+            NRQEB009_ASH6.ixia_ports[1][0],
+            payload["ixia_interface_mimic_ibgp"],
+        )
+        self.assertIn(
+            NRQEB009_ASH6.ixia_ports[2][0],
+            config.endpoints[0].ixia_ports or [],
+        )
+
     def test_non_fy26_cpu_and_rss_periodics_are_observe_only(self) -> None:
         def periodic(key: str) -> taac_types.PeriodicTask:
             return taac_types.PeriodicTask(

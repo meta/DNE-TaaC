@@ -2565,21 +2565,21 @@ class BgpAttributeChurnPlaybookTest(unittest.TestCase):
         self.assertEqual(25, storm["epoch_interval_seconds"])
         self.assertIsNone(storm["inactive_paths_per_afi"])
         self.assertEqual(25, storm["target_membership_width"])
-        self.assertEqual(750, storm["minimum_distinct_memberships_per_afi"])
+        self.assertEqual(1000, storm["minimum_distinct_memberships_per_afi"])
         self.assertEqual(1001, storm["minimum_observed_bgp_multiway_memberships"])
         self.assertEqual(1000, storm["fibagent_nhg_watermark_high"])
         self.assertEqual(1000, storm["fibagent_nhg_watermark_low"])
         self.assertTrue(storm["enable_control_plane_validation"])
         self.assertEqual(3, storm["minimum_confirmed_pause_fap_samples"])
         self.assertEqual(
-            {"ipv4": 750, "ipv6": 750},
+            {"ipv4": 1000, "ipv6": 1000},
             {
                 afi: items["expected_routes_per_peer"]
                 for afi, items in storm["ixia_items_by_afi"].items()
             },
         )
         self.assertEqual(
-            {"ipv4": 750, "ipv6": 750},
+            {"ipv4": 1000, "ipv6": 1000},
             {
                 afi: items["target_prefix_count"]
                 for afi, items in storm["ixia_items_by_afi"].items()

@@ -67,8 +67,8 @@ def _with_testbed_isolation_bypass(config: TestConfig) -> TestConfig:
 # Each config lists its playbooks inline so what a Conveyor node runs is
 # readable at the node, without resolving a shared constant. A rebalanced
 # Non-UG case can have its UG coverage on a different scheduled device. Every
-# NRQEB006 binding runs EBB_FY27_SCALE; NRQEB007 through NRQEB009 keep their UG
-# bindings on EBB_FY26_SCALE.
+# NRQEB006 and NRQEB009 binding runs EBB_FY27_SCALE; NRQEB007 and NRQEB008
+# keep their UG bindings on EBB_FY26_SCALE.
 # CONVEYOR: dne_routing / nrqeb006_stage1_node
 NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_config(
     NRQEB006_ASH6,
@@ -203,6 +203,7 @@ NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_confi
     bgpcpp_logging_config_override="DBG1;default:async=true",
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
+    scale=EBB_FY27_SCALE,
 )
 
 

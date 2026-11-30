@@ -324,6 +324,80 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
         self.assertTrue(identities)
         self.assertTrue(all(len(identity) == 1_880 for identity in identities))
 
+    def test_nrqeb009_ug_canary_keeps_the_whole_node_contract(self) -> None:
+        """The NRQEB009 UG canary moves scale and nothing else.
+
+        CICD-EBB-04, CICD-EBB-05, CICD-EBB-08 and CICD-EBB-16 keep their
+        order, Update Groups and case geometry. FY27 derives the 1,880-session
+        fleet, the monitor-free two-link port map, the `ebb` BGP++ platform
+        task and the fy27 state guard from the scale profile rather than from
+        anything restated in the lifecycle module.
+        """
+        config = cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG
+        self.assertEqual(
+            [
+                "bgp_ebb_ebgp_route_oscillation_playbook",
+                "bgp_ebb_ibgp_plane_session_oscillation_playbook",
+                "bgp_ebb_igp_unresolvable_pnh_playbook",
+                "bgp_ebb_nexthop_group_count_threshold_playbook",
+            ],
+            [playbook.name for playbook in config.playbooks or []],
+        )
+
+        update_group_validations = [
+            _json_params(task.params).get("expect_enabled")
+            for task in config.setup_tasks or []
+            if task.task_name == "validate_bgpcpp_update_group_state"
+        ]
+        self.assertTrue(update_group_validations)
+        self.assertTrue(all(update_group_validations))
+
+        identities = [
+            params["expected_peer_identity"]
+            for playbook in config.playbooks or []
+            for check in playbook.snapshot_checks or []
+            if check.check_params is not None
+            and "expected_peer_identity" in (params := _json_params(check.check_params))
+        ]
+        self.assertTrue(identities)
+        self.assertTrue(all(len(identity) == 1_880 for identity in identities))
+
+        session_totals = {
+            value
+            for path, value in _integer_leaves(json.loads(thrift_to_json(config)))
+            if path[-1]
+            in {
+                "expected_established_sessions",
+                "expected_established_session_count",
+                "expected_in_scope_sessions",
+            }
+        }
+        self.assertEqual({1_880}, session_totals)
+
+        self.assertNotIn("DEVICE_GROUP_BGP_MON", _enabled_device_group_names(config))
+        platform_tasks = sum(
+            task.task_name == "configure_bgpcpp_startup"
+            and _json_params(task.params).get("flags") == {"platform": "ebb"}
+            for task in config.setup_tasks or []
+        )
+        self.assertEqual(1, platform_tasks)
+
+        guards = _state_guard_tasks(config)
+        self.assertTrue(guards)
+        self.assertEqual({"setup", "teardown"}, {phase for phase, _ in guards})
+        self.assertIn(
+            "state_guard_arm",
+            [action for phase, action in guards if phase == "setup"],
+        )
+
+        ibgp_endpoints = {
+            port.endpoint
+            for port in config.basic_port_configs or []
+            for group in port.device_group_configs or []
+            if group.enable and "IBGP" in (group.device_group_name or "")
+        }
+        self.assertEqual(2, len(ibgp_endpoints))
+
     def test_fy27_fauu_waits_for_stable_full_peer_baseline_only(self) -> None:
         def baseline_params(config: taac_types.TestConfig) -> dict[str, t.Any]:
             playbook = next(
@@ -380,20 +454,17 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
             self.assertEqual(1, len(matches))
             return matches[0]
 
-        fy27 = route_oscillation_params(
-            cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG
-        )
-        self.assertEqual(
-            120,
-            fy27["advertise_transition_soft_threshold_seconds"],
-        )
-        self.assertNotIn("transition_soft_threshold_seconds", fy27)
-
-        fy26 = route_oscillation_params(
-            cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG
-        )
-        self.assertNotIn("advertise_transition_soft_threshold_seconds", fy26)
-        self.assertNotIn("transition_soft_threshold_seconds", fy26)
+        for config in (
+            cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG,
+            cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG,
+        ):
+            with self.subTest(config=config.name):
+                params = route_oscillation_params(config)
+                self.assertEqual(
+                    120,
+                    params["advertise_transition_soft_threshold_seconds"],
+                )
+                self.assertNotIn("transition_soft_threshold_seconds", params)
 
     def test_non_fy26_forces_ebb_platform_before_bgpcpp_enable(self) -> None:
         topology = _compiled_topology()
@@ -1213,6 +1284,7 @@ _FY27_CANARY_NAMES = frozenset(
         "NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
         "NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
         "NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
+        "NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
     }
 )
 

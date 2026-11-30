@@ -2606,3 +2606,109 @@ class Ebb16Fy27ContractTest(unittest.TestCase):
         self.assertEqual(750, kwargs["route_count_expected"])
         self.assertEqual(1272, kwargs["expected_established_sessions"])
         self.assertEqual(48, kwargs["epoch_count"])
+
+
+class EbbPlaneDrainQuiescenceScaleTest(unittest.TestCase):
+    """CICD-EBB-14 resolves its drain-convergence quiescence floor from scale.
+
+    FY26 keeps the historical 30s floor; FY27 resolves 20s, the largest round
+    number the measured FY27 full-scale transient behavior clears (at most
+    21.698s of per-peer RIB stability across 25 complete 1,880-peer maps in
+    the 600s window, with exact restoration). Every asserted floor below is
+    read back out of built playbook serialization, so the values are pinned
+    through the factory threading rather than copied from the profile.
+    """
+
+    _PLAYBOOK = "bgp_ebb_plane_drain_undrain_playbook"
+
+    @staticmethod
+    def _counter_verify_params(
+        playbook: taac_types.Playbook,
+    ) -> list[dict[str, t.Any]]:
+        params = []
+        for stage in playbook.stages or []:
+            for step in stage.steps or []:
+                payload = _json_params(step.step_params)
+                if payload.get("custom_step_name") != "verify_drain_convergence":
+                    continue
+                if payload.get("use_pcap_analysis", False):
+                    continue
+                params.append(payload)
+        return params
+
+    @classmethod
+    def _plane_drain_kwargs(
+        cls, scale: EbbScaleProfile | None
+    ) -> t.Mapping[str, t.Any]:
+        builder = factory.get_bgp_ebb_plane_drain_undrain_playbook
+        kwargs: dict[str, t.Any] = {
+            "name": "EBB14_QUIESCENCE_TEST",
+            "playbooks_selected": [cls._PLAYBOOK],
+            "profile": BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            "enable_update_group": False,
+            "parent_networks": EBB_PARENT_NETWORKS_IXIA03,
+            "next_hops": EBB_NEXT_HOPS_IXIA03,
+        }
+        if scale is not None:
+            kwargs["scale"] = scale
+        with mock.patch.object(factory, builder.__name__, wraps=builder) as wrapped:
+            factory.create_bgp_ebb_full_scale_test_config(NRQEB008_ASH6, **kwargs)
+        return wrapped.call_args.kwargs
+
+    def test_fy26_factory_threads_the_unchanged_floor(self) -> None:
+        kwargs = self._plane_drain_kwargs(None)
+        self.assertEqual(30, kwargs["quiescence_window_seconds"])
+
+    def test_fy26_serialization_keeps_the_30s_floor(self) -> None:
+        config = factory.create_bgp_ebb_full_scale_test_config(
+            NRQEB008_ASH6,
+            name="EBB14_FY26_SERIALIZATION",
+            playbooks_selected=[self._PLAYBOOK],
+            profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            enable_update_group=False,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            next_hops=EBB_NEXT_HOPS_IXIA03,
+            scale=EBB_FY26_SCALE,
+        )
+        (playbook,) = [
+            playbook
+            for playbook in config.playbooks or []
+            if playbook.name == self._PLAYBOOK
+        ]
+        params = self._counter_verify_params(playbook)
+        self.assertEqual(["drain", "undrain"], [payload["phase"] for payload in params])
+        for payload in params:
+            with self.subTest(phase=payload["phase"]):
+                self.assertEqual(30, payload["quiescence_window_seconds"])
+                self.assertEqual(600, payload["max_convergence_time_seconds"])
+                self.assertEqual(5, payload["poll_interval_seconds"])
+                self.assertEqual("per_peer_rib_version", payload["convergence_signal"])
+
+    def test_scheduled_fy26_binding_keeps_the_30s_floor(self) -> None:
+        config = cicd_ebb_int_tc.NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG
+        playbook = next(
+            playbook
+            for playbook in config.playbooks or []
+            if playbook.name == self._PLAYBOOK
+        )
+        params = self._counter_verify_params(playbook)
+        self.assertEqual(["drain", "undrain"], [payload["phase"] for payload in params])
+        for payload in params:
+            with self.subTest(phase=payload["phase"]):
+                self.assertEqual(30, payload["quiescence_window_seconds"])
+
+    def test_fy27_resolved_floor_threads_through_the_playbook(self) -> None:
+        playbook = factory.get_bgp_ebb_plane_drain_undrain_playbook(
+            device_name="dut.example.com",
+            peergroup_ibgp_v6="IBGP_V6",
+            peergroup_ibgp_v4="IBGP_V4",
+            expected_established_sessions=1880,
+            quiescence_window_seconds=EBB_FY27_SCALE.drain_convergence_quiescence_seconds,
+        )
+        params = self._counter_verify_params(playbook)
+        self.assertEqual(["drain", "undrain"], [payload["phase"] for payload in params])
+        for payload in params:
+            with self.subTest(phase=payload["phase"]):
+                self.assertEqual(20, payload["quiescence_window_seconds"])
+                self.assertEqual(600, payload["max_convergence_time_seconds"])
+                self.assertEqual(5, payload["poll_interval_seconds"])

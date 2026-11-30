@@ -2145,6 +2145,7 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
     bgp_mon_parent_network: str | None = None,
     characterization: CharacterizationConfig = DISABLED,
     characterization_gates: CharacterizationGates = NO_CHARACTERIZATION_GATES,
+    quiescence_window_seconds: int = 30,
 ) -> Playbook:
     """
     Build CICD-EBB-14: Plane drain and undrain.
@@ -2170,6 +2171,8 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
         tcp_dump_capture_interface_bgpmon: Legacy auxiliary interface input; accepted but ignored
         tcp_dump_capture_interface_ibgp: iBGP interface for PCAP capture
         soak_time_seconds: Soak time in seconds (default: 1200)
+        quiescence_window_seconds: Counter-based convergence poll stability
+            floor in seconds (default: 30s)
 
     Returns:
         Playbook configured for BGP plane drain/undrain testing
@@ -2213,6 +2216,7 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
                     tcp_dump_capture_interface_ebgp=tcp_dump_capture_interface_ebgp,
                     tcp_dump_capture_interface_ibgp=tcp_dump_capture_interface_ibgp,
                     soak_time_seconds=soak_time_seconds,
+                    quiescence_window_seconds=quiescence_window_seconds,
                 )
             ],
             playbook_name="bgp_ebb_plane_drain_undrain_playbook",

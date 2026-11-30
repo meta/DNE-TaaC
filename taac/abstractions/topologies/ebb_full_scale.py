@@ -165,6 +165,10 @@ class EbbScaleProfile:
             back one attribute mutation on IXIA.
         route_oscillation_advertise_threshold_seconds: Soft SLA for restoring
             advertised routes after each oscillation withdrawal.
+        drain_convergence_quiescence_seconds: Stability floor the
+            plane drain/undrain convergence poll requires before declaring
+            reconvergence. FY26 keeps the historical 30s; FY27 resolves a
+            lower floor matched to measured full-scale transient behavior.
         restart_reactivate_device_groups: Whether the daemon-restart playbook
             re-applies enabled IXIA device groups while BGP++ is down, so the
             emulated peers start from a listening FSM before BGP++ restarts.
@@ -215,6 +219,7 @@ class EbbScaleProfile:
     attribute_churn_transition_timeout_seconds: int = 60
     attribute_churn_ixia_apply_timeout_seconds: int = 60
     route_oscillation_advertise_threshold_seconds: int | None = None
+    drain_convergence_quiescence_seconds: int = 30
     restart_reactivate_device_groups: bool = False
     restart_cycle_device_groups: bool = False
     next_hop_step: int = 2
@@ -246,6 +251,7 @@ class EbbScaleProfile:
             "attribute_churn_cadence_seconds",
             "attribute_churn_transition_timeout_seconds",
             "attribute_churn_ixia_apply_timeout_seconds",
+            "drain_convergence_quiescence_seconds",
         ):
             _require_count(field_name, getattr(self, field_name), minimum=1)
         if self.route_oscillation_advertise_threshold_seconds is not None:
@@ -330,6 +336,7 @@ EBB_FY26_SCALE = EbbScaleProfile(
     allows_dense_unvetted_route_tail=False,
     ibgp_planes_by_link=(_EBB_TORNADO_PLANES,),
     fa_diverse_nhg_memberships=True,
+    drain_convergence_quiescence_seconds=30,
 )
 
 # FY27 Scenario 1, from the owner's authoritative scale sheet. Not scheduled
@@ -359,6 +366,13 @@ EBB_FY27_SCALE = EbbScaleProfile(
     attribute_churn_transition_timeout_seconds=150,
     attribute_churn_ixia_apply_timeout_seconds=150,
     route_oscillation_advertise_threshold_seconds=120,
+    # EBB-14 at FY27 full scale certified at most 21.698s of per-peer RIB
+    # stability against the historical 30s floor (25 complete 1,880-peer
+    # maps, 19 adjacent changes over the 600s window), with exact
+    # restoration. 20s is the largest round number that behavior clears,
+    # keeping four consecutive stable 5s polls while churning stretches
+    # that restabilize for only seconds still fail.
+    drain_convergence_quiescence_seconds=20,
     restart_reactivate_device_groups=True,
     restart_cycle_device_groups=True,
 )

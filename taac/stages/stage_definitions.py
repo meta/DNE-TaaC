@@ -3272,6 +3272,7 @@ def create_plane_drain_undrain_stage(  # noqa: C901
     convergence_mode: str = "hybrid",
     counter_convergence_soak_seconds: int = 30,
     convergence_signal: str = "per_peer_rib_version",
+    quiescence_window_seconds: int = 30,
     peer_convergence_scope: dict | None = None,
     expected_min_peers: int | None = None,
     verify_restoration: bool = True,
@@ -3319,6 +3320,10 @@ def create_plane_drain_undrain_stage(  # noqa: C901
         convergence_mode: "counter", "pcap", or "hybrid" (default); see below.
         counter_convergence_soak_seconds: Settle soak used in counter/hybrid mode
         convergence_signal: "per_peer_rib_version" (default) or "global_table_version"
+        quiescence_window_seconds: Stability floor the counter-mode
+            convergence poll requires before declaring reconvergence
+            (default: 30s). The pcap path does not time convergence and
+            keeps its own verification.
         peer_convergence_scope: Peers the RIB-version poll watches; defaults to
             the EB-FA/EB-EB egress policies this stage swaps
         expected_min_peers: Anti-vacuousness floor for the convergence poll
@@ -3490,6 +3495,7 @@ def create_plane_drain_undrain_stage(  # noqa: C901
                 max_convergence_time_seconds=600,  # 10 minutes for Plane
                 phase="drain",
                 convergence_signal=convergence_signal,
+                quiescence_window_seconds=quiescence_window_seconds,
                 peer_scope=peer_convergence_scope,
                 expected_min_peers=expected_min_peers,
             ),
@@ -3698,6 +3704,7 @@ def create_plane_drain_undrain_stage(  # noqa: C901
                 max_convergence_time_seconds=600,  # 10 minutes for Plane
                 phase="undrain",
                 convergence_signal=convergence_signal,
+                quiescence_window_seconds=quiescence_window_seconds,
                 peer_scope=peer_convergence_scope,
                 expected_min_peers=expected_min_peers,
             ),

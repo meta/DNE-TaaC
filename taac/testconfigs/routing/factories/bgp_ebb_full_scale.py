@@ -1585,6 +1585,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             tcp_dump_capture_interface_ebgp=ixia_interface_mimic_ebgp,
             tcp_dump_capture_interface_ibgp=ixia_interface_mimic_ibgp,
             bgp_mon_parent_network=bound_bgp_mon_network,
+            quiescence_window_seconds=scale.drain_convergence_quiescence_seconds,
             characterization=OBSERVE_ONLY_ON_DEVICE,
             characterization_gates=_characterization_gates(
                 "bgp_ebb_plane_drain_undrain_playbook", enable_update_group, scale

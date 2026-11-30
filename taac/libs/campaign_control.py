@@ -109,6 +109,14 @@ class HostActionSpec:
             "coldboot_via_dls",
             "reboot_host",
             "install_ib_binary",
+            "capabilities",
+            "nic_status",
+            "traffic_status",
+            "ib_status",
+            "start_ib_traffic",
+            "stop_ib_traffic",
+            "kill_ib_traffic",
+            "restart_ib_traffic",
         }:
             raise CampaignProtocolError(f"unsupported host action kind {self.kind!r}")
         self._validate_host()
@@ -196,7 +204,7 @@ class HostActionSpec:
             raise CampaignProtocolError("NIC actions require exact beth interfaces")
         if len(set(self.interfaces)) != len(self.interfaces):
             raise CampaignProtocolError("interfaces must be unique")
-        if (self.kind == "nic_flap") != bool(self.interfaces):
+        if (self.kind in {"nic_flap", "nic_status"}) != bool(self.interfaces):
             raise CampaignProtocolError(
                 "only nic_flap requires a non-empty interface list"
             )
@@ -223,6 +231,15 @@ class HostActionSpec:
         if not isinstance(host, str) or re.fullmatch(r"[A-Za-z0-9.-]+", host) is None:
             return False
         canonical = host.lower().removesuffix(".facebook.com")
+        if (
+            any(
+                pattern in {"twshared*.ttx2", "twshared*.mwg2"}
+                for pattern in self.host_patterns
+            )
+            and re.fullmatch(r"twshared[0-9]+\.[0-9]+\.(?:ttx2|mwg2)", canonical)
+            is None
+        ):
+            return False
         if self.host_patterns:
             return any(fnmatch.fnmatchcase(canonical, p) for p in self.host_patterns)
         return canonical == self.host.lower().removesuffix(".facebook.com")
@@ -710,14 +727,15 @@ class CampaignControl:
         )
         return payload
 
-    def publish_host_action_event(self, kind: str, **fields: Any) -> dict[str, Any]:
-        self._host_action_event_sequence = (
-            max(
+    def publish_host_action_event(
+        self, kind: str, *, refresh_sequence: bool = True, **fields: Any
+    ) -> dict[str, Any]:
+        if refresh_sequence:
+            self._host_action_event_sequence = max(
                 self._host_action_event_sequence,
                 self._read_event_sequence_from("host_action_events.jsonl"),
             )
-            + 1
-        )
+        self._host_action_event_sequence += 1
         payload = {
             "schema_version": SCHEMA_VERSION,
             "campaign_id": self.manifest.campaign_id,

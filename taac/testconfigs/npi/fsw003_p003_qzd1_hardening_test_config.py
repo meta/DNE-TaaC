@@ -261,6 +261,7 @@ FSW003_P003_QZD1_NEIGHBOR_INTERFACE_FLAP_TEST_CONFIG = (
         neighbor_interfaces_to_flap=FSW003_P003_QZD1_SSW004_INTERFACES,
         uplink_flap_iterations=_INTERFACE_FLAP_ITERATIONS,
         uplink_flap_interval_s=8,
+        precheck_packet_loss_clear_stats=True,
         playbooks_selected=["test_flap_half_uplinks_dut_and_half_nbr"],
     )
 )

@@ -1136,6 +1136,7 @@ def test_config_for_2_ixia_bgp_and_fboss_platform_hardening_in_conveyor(
                     expect_packet_loss=False,
                 ),
             ],
+            clear_traffic_stats=precheck_packet_loss_clear_stats,
         ),
         create_prefix_limit_check(prefix_limit=prefix_limit),
         create_memory_utilization_check(

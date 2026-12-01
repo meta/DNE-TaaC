@@ -143,3 +143,18 @@ AC100T_MAIN_ECMP_POOL: EcmpNhPool = EcmpNhPool(
     pool_name="MAIN_ECMP_PREFIXES",
     csv_prefix="ac100t",
 )
+
+
+# Kodiak3X NPI Main ECMP pool on DUT1. `size=500` is the G200 unique-NH cap;
+# `nh_network` copies `KODIAK3X_IXIA_ROGUE_IC_PARENT_NETWORK_V6` from
+# kodiak3x_constants.py.
+# TODO(kodiak3x): re-point once the DUT is racked and cabled.
+KODIAK3X_MAIN_ECMP_POOL: EcmpNhPool = EcmpNhPool(
+    name="kodiak3x_main",
+    prefix_base="5004:dd::",
+    nh_network="2001:db8:0:3aff",
+    nh_host_start=0xA001,
+    size=500,
+    pool_name="MAIN_ECMP_PREFIXES",
+    csv_prefix="kodiak3x",
+)

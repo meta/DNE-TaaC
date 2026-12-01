@@ -15,7 +15,7 @@ Classes of tests:
     - Thrift hardening (THRF)                      <-- implemented below
     - CPU queue: Generic FE + BE (CPUQ)            <-- implemented below
     - BGP hardening (BGPH)                         <-- implemented below
-    - DLB and ECMP hardening (DLEH)                (TODO)
+    - DLB and ECMP hardening (DLEH)                <-- implemented below
     - LAG                                          (TODO)
 """
 
@@ -24,6 +24,7 @@ from taac.health_checks.healthcheck_definitions import (
     create_bgp_session_establish_check,
     create_port_state_check,
 )
+from taac.playbooks.dlb_ecmp_platform_constants import EcmpAsic
 from taac.playbooks.playbook_definitions import (
     BGP_RESTART_SERVICE_CHECK,
     create_gtsw_service_restart_nbr_uplink_flap_playbook,
@@ -42,6 +43,12 @@ from taac.testconfigs.npi import (  # oss-rewrite-touch
 )
 from taac.testconfigs.npi.cpu_queue_test_config import (
     create_npi_cpu_queue_test_config,
+)
+from taac.testconfigs.npi.ecmp_csvs.ecmp_nh_pools import (
+    KODIAK3X_MAIN_ECMP_POOL,
+)
+from taac.testconfigs.npi.ecmp_only_resource_testing_config import (
+    test_config_for_ecmp_only_resource_testing,
 )
 from taac.testconfigs.npi.thrift_hardening_test_config import (
     create_npi_thrift_hardening_test_config,
@@ -591,6 +598,40 @@ KODIAK3X_BGP_HARDENING_TEST_CONFIG = build_bgp_dc_test_config(
 
 
 # ===========================================================================
+# DLB and ECMP hardening (DLEH)
+# ===========================================================================
+# G200 has no DLB, so the class runs as ECMP-only resource testing on DUT1:
+# GROUP and MEMBER table full utilization and overcommit, each also across
+# warmboot / bgpd restart / coldboot (DLEH_001..016), plus NDP-flap and
+# cold-start longevity (DLEH_018 / 020). DLEH_017 (DLB spillover) has no
+# ECMP-only equivalent and DLEH_019 is not applicable. Table sizing comes from
+# ECMP_RESOURCE_PROFILES[EcmpAsic.G200]; KODIAK3X_MAIN_ECMP_POOL.nh_network must
+# equal the rogue port's parent network.
+KODIAK3X_ECMP_ONLY_RESOURCE_TEST_CONFIG = test_config_for_ecmp_only_resource_testing(
+    test_config_name="KODIAK3X_ECMP_ONLY_RESOURCE_TEST_CONFIG",
+    device_name=kodiak3x.KODIAK3X_DUT1_DEVICE_NAME,
+    ixia_source_interface=kodiak3x.KODIAK3X_IXIA_UPLINK_INTERFACE,
+    ixia_rogue_interface=kodiak3x.KODIAK3X_IXIA_ROGUE_INTERFACE,
+    # The factory creates this peer group, so it is dedicated rather than one
+    # of the mimic peer groups the hardening classes reuse.
+    peergroup_uplink_mimic_v6="PEERGROUP_KODIAK3X_IXIA_V6",
+    peer_group_description="eBGP peering from Kodiak3X to IXIA, IPv6 sessions",
+    configure_vlans_patcher_name="configure_kodiak3x_ixia_rif_ips",
+    ixia_source_ic_parent_network_v6=kodiak3x.KODIAK3X_IXIA_UPLINK_IC_PARENT_NETWORK_V6,
+    ixia_rogue_ic_parent_network_v6=kodiak3x.KODIAK3X_IXIA_ROGUE_IC_PARENT_NETWORK_V6,
+    # ::a is the DUT RIF on the rogue port; the NDP-supporting next-hop pool
+    # starts at ::a001, matching KODIAK3X_MAIN_ECMP_POOL.nh_host_start.
+    ixia_nexthop_supporting_ndp_network=f"{kodiak3x.KODIAK3X_IXIA_ROGUE_IC_PARENT_NETWORK_V6}::a001",
+    ixia_nexthop_supporting_ndp_gateway=f"{kodiak3x.KODIAK3X_IXIA_ROGUE_IC_PARENT_NETWORK_V6}::a",
+    remote_uplink_as_4byte=kodiak3x.KODIAK3X_REMOTE_UPLINK_AS_4BYTE,
+    is_uplink_peer_confed=kodiak3x.KODIAK3X_IS_UPLINK_PEER_CONFED,
+    prefix_limit=kodiak3x.KODIAK3X_BGP_PREFIX_LIMIT,
+    asic=EcmpAsic.G200,
+    pool=KODIAK3X_MAIN_ECMP_POOL,
+)
+
+
+# ===========================================================================
 # Registry
 # ===========================================================================
 # The one symbol testconfigs/internal imports from this module; append each
@@ -605,4 +646,5 @@ KODIAK3X_TEST_CONFIGS = [
     KODIAK3X_THRIFT_HARDENING_TEST_CONFIG,
     KODIAK3X_CPU_QUEUE_TEST_CONFIG,
     KODIAK3X_BGP_HARDENING_TEST_CONFIG,
+    KODIAK3X_ECMP_ONLY_RESOURCE_TEST_CONFIG,
 ]

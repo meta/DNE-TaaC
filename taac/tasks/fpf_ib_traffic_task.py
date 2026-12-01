@@ -490,6 +490,13 @@ async def async_ssh_run(
     return (rc, out_b.decode(errors="replace"), err_b.decode(errors="replace"))
 
 
+def validate_qp_timeout(qp_timeout: int | None) -> None:
+    if qp_timeout is not None and (
+        type(qp_timeout) is not int or not 0 <= qp_timeout <= 31
+    ):
+        raise ValueError("QP timeout exponent must be an integer from 0 to 31")
+
+
 def build_ib_write_bw_cmd(
     device: str = DEFAULT_DEVICE,
     gid_index: int = 3,
@@ -500,15 +507,20 @@ def build_ib_write_bw_cmd(
     iters: int = DEFAULT_ITERS,
     server: t.Optional[str] = None,
     binary_path: str = IB_WRITE_BW_BIN,
+    *,
+    qp_timeout: int | None = None,
 ) -> str:
     """Build the ib_write_bw command. If ``server`` is set, it's a client cmd."""
     _validate_device(device)
+    validate_qp_timeout(qp_timeout)
     cmd = (
         f"{_validate_binary_path(binary_path)} -S 0 --report_gbits"
         f" -d {device} -m {int(msg_size)} -x {int(gid_index)} --qp {int(qp)}"
         f" -a -F --tclass {int(tclass)} -p {int(port)} --ipv6-addr -n {int(iters)}"
         f" -b --run_infinitely"
     )
+    if qp_timeout is not None:
+        cmd += f" -u {qp_timeout}"
     if server is not None:
         cmd += f" {_validate_hostname(server)}"
     return cmd
@@ -633,6 +645,8 @@ class FpfStartIbTrafficTask(BaseTask):
         port = int(params.get("port", DEFAULT_PORT))
         msg_size = int(params.get("msg_size", DEFAULT_MSG_SIZE))
         qp = int(params.get("qp", DEFAULT_QP))
+        qp_timeout = params.get("qp_timeout")
+        validate_qp_timeout(qp_timeout)
         tclass = int(params.get("tclass", DEFAULT_TCLASS))
         iters = int(params.get("iters", DEFAULT_ITERS))
         settle_sec = int(params.get("settle_sec", DEFAULT_SETTLE_SEC))
@@ -700,6 +714,7 @@ class FpfStartIbTrafficTask(BaseTask):
             tclass,
             iters,
             binary_path=binary_path,
+            qp_timeout=qp_timeout,
         )
         server_full = f"setsid nohup {server_cmd} > {server_log} 2>&1 & echo $!"
         logger.info(f"[FpfStartIbTraffic] {server} SERVER cmd: {server_full}")
@@ -737,6 +752,7 @@ class FpfStartIbTrafficTask(BaseTask):
                 iters,
                 server=server,
                 binary_path=binary_path,
+                qp_timeout=qp_timeout,
             )
             client_log = f"/tmp/ib_write_bw_client_{attempt_id}.log"
             client_full = f"setsid nohup {client_cmd} > {client_log} 2>&1 & echo $!"

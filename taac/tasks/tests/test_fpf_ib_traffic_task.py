@@ -491,7 +491,7 @@ class FpfIbTrafficProcessValidationTest(unittest.IsolatedAsyncioTestCase):
                         (0, "12346\n", ""),
                     ]
                 ),
-            ),
+            ) as launch,
             patch.object(
                 task_module,
                 "validate_remote_ib_process",
@@ -511,12 +511,16 @@ class FpfIbTrafficProcessValidationTest(unittest.IsolatedAsyncioTestCase):
                     "binary_path": "/usr/bin/ib_write_bw",
                     "device": "mlx5_bveth0",
                     "gid_index": 3,
+                    "qp_timeout": 20,
                     "settle_sec": 120,
                     "process_validation_attempts": 1,
                     "skip_ods_validation": True,
                 }
             )
 
+        self.assertEqual(launch.await_count, 2)
+        for call in launch.await_args_list:
+            self.assertIn(" -u 20 ", call.kwargs["launch_cmd"])
         validate_ods.assert_not_awaited()
         self.assertNotIn(
             unittest.mock.call(120),

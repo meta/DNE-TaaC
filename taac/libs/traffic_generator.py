@@ -61,6 +61,9 @@ from taac.utils.serf_utils import (
 from taac.utils.skynet_utils import get_skynet_device_role
 from taac.test_as_a_config import types as taac_types
 
+if not TAAC_OSS:
+    from libfb.py.hostnameutils import to_fb_fqdn
+
 
 def mac_to_ipv6_link_local(mac: str) -> str:
     """
@@ -871,6 +874,9 @@ class TrafficGenerator:
         direct_ixia_connection_assets = self.create_direct_ixia_connection_assets(
             endpoint
         )
+        await self.async_resolve_direct_ixia_chassis_addresses(
+            assets=direct_ixia_connection_assets
+        )
 
         # OSS mode: Only use direct IXIA connections, no LLDP/optical switch discovery
         if TAAC_OSS:
@@ -944,7 +950,26 @@ class TrafficGenerator:
         self._ixia_asset_snapshot_by_endpoint[endpoint.name] = desired_ixia_assets
         return desired_ixia_assets
 
-    async def async_create_endpoint_ixia_port_configs(
+    async def async_resolve_direct_ixia_chassis_addresses(
+        self, assets: list[IxiaEndpointInfo]
+    ) -> None:
+        resolved: dict[str, tuple[str, str]] = {}
+        for asset in assets:
+            host = asset.ixia_chassis_ip
+            if string_is_ip(host):
+                continue
+            if host not in resolved:
+                lookup_host = host if TAAC_OSS else to_fb_fqdn(host)
+                address = await async_get_ip_from_hostname(hostname=lookup_host)
+                if not string_is_ip(address):
+                    raise IxiaChassisUnavailableError(
+                        f"Unable to resolve IXIA chassis {host!r} to an IP address"
+                    )
+                resolved[host] = (address, lookup_host)
+                self.logger.info(f"Resolved direct IXIA chassis {host} to {address}")
+            asset.ixia_chassis_ip, asset.ixia_hostname = resolved[host]
+
+    async def async_create_endpoint_ixia_port_configs(  # noqa: C901
         self, endpoint: taac_types.Endpoint
     ) -> t.List[ixia_types.PortConfig]:
         hostname = endpoint.name
@@ -972,20 +997,22 @@ class TrafficGenerator:
                 ]
             )
         for asset in ixia_assets:
-            chassis_hostname = await async_get_hostname_from_ip(asset.ixia_chassis_ip)
-            try:
-                logical_port_num = (
-                    int(asset.ixia_port_num)
-                    if asset.is_logical_port
-                    else await async_get_ixia_logical_port(
+            if asset.is_logical_port:
+                logical_port_num = int(asset.ixia_port_num)
+            else:
+                chassis_hostname = (
+                    asset.ixia_hostname
+                    or await async_get_hostname_from_ip(asset.ixia_chassis_ip)
+                )
+                try:
+                    logical_port_num = await async_get_ixia_logical_port(
                         chassis_hostname, int(asset.ixia_port_num)
                     )
-                )
-            except Exception as ex:
-                raise Exception(
-                    f"Failed to get the ixia logical port number for"
-                    f" port {asset.ixia_port_num} on chassis {chassis_hostname}: {ex}"
-                )
+                except Exception as ex:
+                    raise Exception(
+                        f"Failed to get the ixia logical port number for"
+                        f" port {asset.ixia_port_num} on chassis {chassis_hostname}: {ex}"
+                    )
             hostname, interface = asset.remote_device_name, asset.remote_intf_name
             endpoint_str = f"{hostname}:{interface}"
             basic_port_config = self.get_matching_basic_port_config(endpoint_str)

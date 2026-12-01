@@ -192,3 +192,33 @@ KODIAK3X_CPU_MID_QUEUE = 2
 KODIAK3X_CPU_HIGH_QUEUE = 7
 KODIAK3X_BGPD_RESTART_ITERATIONS = 5
 KODIAK3X_WEDGE_AGENT_RESTART_ITERATIONS = 5
+
+# ===========================================================================
+# LAG (LAG_001..021)
+# ===========================================================================
+# DUT1 (the DUT, uplink side) and DUT2 (remote, downlink side) joined by an
+# 8-member port-channel, each with one IXIA port. Minlink (4, 6) of 8 is
+# (0.5, 0.75); the mismatched-minlink cases use DUT 4/7 and remote 5/6.
+# Roles name the port-channel peer groups and policies; the Kodiak3 LAG
+# reference (KODIAK3_CI_CD_LAG_TEST_CONFIG) uses FAUU / FADU.
+# TODO(kodiak3x): real IXIA chassis/ports, roles and member links once cabled.
+KODIAK3X_LAG_IXIA_CHASSIS_IP = "2001:db8::3001"
+KODIAK3X_LAG_UPLINK_DEVICE_NAME = KODIAK3X_DUT1_DEVICE_NAME
+KODIAK3X_LAG_DOWNLINK_DEVICE_NAME = KODIAK3X_DUT2_DEVICE_NAME
+KODIAK3X_LAG_UPLINK_ROLE = "FAUU"
+KODIAK3X_LAG_DOWNLINK_ROLE = "FADU"
+KODIAK3X_LAG_UPLINK_IXIA_INTERFACE = KODIAK3X_IXIA_DOWNLINK_INTERFACE
+KODIAK3X_LAG_DOWNLINK_IXIA_INTERFACE = "eth1/33/1"
+KODIAK3X_LAG_UPLINK_IXIA_CHASSIS_PORT = "1/1"
+KODIAK3X_LAG_DOWNLINK_IXIA_CHASSIS_PORT = "1/2"
+KODIAK3X_LAG_UPLINK_PORTCHANNEL_NAME = "Port-Channel1"
+KODIAK3X_LAG_DOWNLINK_PORTCHANNEL_NAME = "Port-Channel2"
+# 1-1: KODIAK3X_LAG_DOWNLINK_PORTCHANNEL_LINKS[i] connects to the uplink's [i].
+KODIAK3X_LAG_UPLINK_PORTCHANNEL_LINKS = [f"eth1/{port}/1" for port in range(17, 25)]
+KODIAK3X_LAG_DOWNLINK_PORTCHANNEL_LINKS = [f"eth1/{port}/1" for port in range(17, 25)]
+KODIAK3X_LAG_MIN_LINK_PERCENTAGE = 4 / 8
+KODIAK3X_LAG_MIN_LINK_UP_PERCENTAGE = 6 / 8
+KODIAK3X_LAG_DUT_MISMATCH_MIN_LINK = 4 / 8
+KODIAK3X_LAG_DUT_MISMATCH_MIN_LINK_UP = 7 / 8
+KODIAK3X_LAG_REMOTE_MISMATCH_MIN_LINK = 5 / 8
+KODIAK3X_LAG_REMOTE_MISMATCH_MIN_LINK_UP = 6 / 8

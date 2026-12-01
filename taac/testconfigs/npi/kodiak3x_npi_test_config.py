@@ -16,7 +16,7 @@ Classes of tests:
     - CPU queue: Generic FE + BE (CPUQ)            <-- implemented below
     - BGP hardening (BGPH)                         <-- implemented below
     - DLB and ECMP hardening (DLEH)                <-- implemented below
-    - LAG                                          (TODO)
+    - LAG (LAG_001..021)                           <-- implemented below
 """
 
 from ixia.ixia import types as ixia_types
@@ -34,6 +34,10 @@ from taac.playbooks.playbook_definitions import (
 )
 from taac.testconfigs.fboss_solution_tests.fboss_bgp_and_platform_hardening_conveyor import (
     test_config_for_bgp_and_fboss_platform_hardening_in_conveyor,
+)
+from taac.testconfigs.fboss_solution_tests.portchannel_test_config import (
+    IxiaPortSpec,
+    test_config_for_portchannel,
 )
 from taac.testconfigs.fboss_solution_tests.test_config_for_2_ixia_bgp_and_fboss_platform_hardening_in_conveyor import (
     test_config_for_2_ixia_bgp_and_fboss_platform_hardening_in_conveyor,
@@ -632,6 +636,70 @@ KODIAK3X_ECMP_ONLY_RESOURCE_TEST_CONFIG = test_config_for_ecmp_only_resource_tes
 
 
 # ===========================================================================
+# LAG (LAG_001..021)
+# ===========================================================================
+# The automated port-channel suite on DUT1 (DUT) and DUT2 (remote): variable
+# minlink baselines, 1hr longevity, 100% / below / at / above-minimum member
+# flaps under warmboot, coldboot and plain stress, cross flaps, and mismatched
+# minlink. LAG_022..042 are pending automation. IXIA addressing follows the
+# Kodiak3 LAG reference.
+KODIAK3X_LAG_TEST_CONFIG = test_config_for_portchannel(
+    test_config_name="KODIAK3X_LAG_TEST_CONFIG",
+    ixia_chassis_ip=kodiak3x.KODIAK3X_LAG_IXIA_CHASSIS_IP,
+    uplink_device=kodiak3x.KODIAK3X_LAG_UPLINK_DEVICE_NAME,
+    uplink_role=kodiak3x.KODIAK3X_LAG_UPLINK_ROLE,
+    uplink_ixia_ports=[
+        IxiaPortSpec(
+            interface=kodiak3x.KODIAK3X_LAG_UPLINK_IXIA_INTERFACE,
+            chassis_port=kodiak3x.KODIAK3X_LAG_UPLINK_IXIA_CHASSIS_PORT,
+            v6_session_count=8,
+            v4_session_count=8,
+            bgp_v6_starting_ip="2401:db00:e50d:11:8::0",
+            bgp_v6_gateway_ip="2401:db00:e50d:11:8::1",
+            bgp_v4_starting_ip="192.168.0.0",
+            bgp_v4_gateway_ip="192.168.0.1",
+            v6_prefix_count=25000,
+            v6_starting_prefixes="5401:db00:1000::",
+            v4_prefix_count=25000,
+            v4_starting_prefixes="10.1.0.0",
+        )
+    ],
+    downlink_device=kodiak3x.KODIAK3X_LAG_DOWNLINK_DEVICE_NAME,
+    downlink_role=kodiak3x.KODIAK3X_LAG_DOWNLINK_ROLE,
+    downlink_ixia_ports=[
+        IxiaPortSpec(
+            interface=kodiak3x.KODIAK3X_LAG_DOWNLINK_IXIA_INTERFACE,
+            chassis_port=kodiak3x.KODIAK3X_LAG_DOWNLINK_IXIA_CHASSIS_PORT,
+            v6_session_count=48,
+            v4_session_count=48,
+            bgp_v6_starting_ip="2401:eb00:e50d:11:8::0",
+            bgp_v6_gateway_ip="2401:eb00:e50d:11:8::1",
+            bgp_v4_starting_ip="192.168.3.0",
+            bgp_v4_gateway_ip="192.168.3.1",
+            v6_prefix_count=5000,
+            v6_starting_prefixes="7401:db00:1001::",
+            v4_prefix_count=5000,
+            v4_starting_prefixes="20.1.0.0",
+        )
+    ],
+    uplink_portchannel_name=kodiak3x.KODIAK3X_LAG_UPLINK_PORTCHANNEL_NAME,
+    downlink_portchannel_name=kodiak3x.KODIAK3X_LAG_DOWNLINK_PORTCHANNEL_NAME,
+    uplink_portchannel_links=kodiak3x.KODIAK3X_LAG_UPLINK_PORTCHANNEL_LINKS,
+    downlink_portchannel_links=kodiak3x.KODIAK3X_LAG_DOWNLINK_PORTCHANNEL_LINKS,
+    min_link_percentage=kodiak3x.KODIAK3X_LAG_MIN_LINK_PERCENTAGE,
+    min_link_up_percentage=kodiak3x.KODIAK3X_LAG_MIN_LINK_UP_PERCENTAGE,
+    uplink_mismatch_min_link=kodiak3x.KODIAK3X_LAG_DUT_MISMATCH_MIN_LINK,
+    uplink_mismatch_min_link_up=kodiak3x.KODIAK3X_LAG_DUT_MISMATCH_MIN_LINK_UP,
+    downlink_mismatch_min_link=kodiak3x.KODIAK3X_LAG_REMOTE_MISMATCH_MIN_LINK,
+    downlink_mismatch_min_link_up=kodiak3x.KODIAK3X_LAG_REMOTE_MISMATCH_MIN_LINK_UP,
+    # BGP_SESSION_FLAP peers cycle 120s up / 15s down, so a postcheck landing in
+    # a down window would otherwise fail the session count.
+    bgp_parent_prefixes_to_ignore=["192.168.2.0/24"],
+    basset_pool="",
+)
+
+
+# ===========================================================================
 # Registry
 # ===========================================================================
 # The one symbol testconfigs/internal imports from this module; append each
@@ -647,4 +715,5 @@ KODIAK3X_TEST_CONFIGS = [
     KODIAK3X_CPU_QUEUE_TEST_CONFIG,
     KODIAK3X_BGP_HARDENING_TEST_CONFIG,
     KODIAK3X_ECMP_ONLY_RESOURCE_TEST_CONFIG,
+    KODIAK3X_LAG_TEST_CONFIG,
 ]

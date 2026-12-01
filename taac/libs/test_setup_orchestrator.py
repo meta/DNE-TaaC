@@ -167,6 +167,7 @@ class TestSetupOrchestrator:
         self.traffic_generator: t.Optional[TrafficGenerator] = None
         self.test_bed_chunker: t.Any = None
         self.test_topology: TestTopology = None  # pyre-ignore[8]
+        self._chef_paused_devices: t.List[str] = []
 
         self.devices_under_test: t.List[str] = [
             endpoint.name
@@ -980,14 +981,15 @@ class TestSetupOrchestrator:
     ) -> None:
         """
         Internal (Meta) test setup path:
-        1. Reserve devices in Basset; heal Coop file ownership on them and
-           remove TAAC patchers earlier runs left in COOP
+        1. Reserve devices in Basset; heal Coop file ownership, remove TAAC
+           patchers earlier runs left in COOP and pause Chef on them
         2. Create test bed from Skynet/NetWhoAmI topology discovery
         3. Isolate test bed connectivity
         4. Update packages (FBOSS agent, BGP, etc.)
         5. IXIA setup (if needed)
         """
         from taac.internal.internal_utils import (
+            async_pause_chef,
             async_remove_leaked_taac_coop_patchers,
             async_reserve_devices_in_basset,
             async_restart_coop_if_not_coop_owned,
@@ -1036,6 +1038,13 @@ class TestSetupOrchestrator:
 
         await async_restart_coop_if_not_coop_owned(test_device_names, self.logger)
         await async_remove_leaked_taac_coop_patchers(test_device_names, self.logger)
+
+        try:
+            self._chef_paused_devices = await async_pause_chef(
+                test_device_names, f"TAAC {self.test_config.name}", self.logger
+            )
+        except Exception as error:
+            _log(f"[SETUP] Failed to pause Chef, continuing: {error!r}")
 
         # Step 2: Create test bed from internal topology discovery
         _log(
@@ -1248,9 +1257,14 @@ class TestSetupOrchestrator:
         """
         Internal (Meta) teardown path:
         1. Restore test bed connectivity
-        2. Release Basset reservation
+        2. Resume Chef and release Basset reservation
         3. IXIA teardown
         """
+        from taac.internal.internal_utils import (
+            async_release_devices_in_basset,
+            async_resume_chef,
+        )
+
         errors: t.List[Exception] = []
         if not self._skip_testbed_isolation and self.test_bed_chunker is not None:
             try:
@@ -1258,11 +1272,14 @@ class TestSetupOrchestrator:
             except Exception as error:
                 errors.append(error)
 
-        if not self._skip_basset_reservation and self.basset_butler:
-            from taac.internal.internal_utils import (
-                async_release_devices_in_basset,
-            )
+        if self._chef_paused_devices:
+            try:
+                await async_resume_chef(self._chef_paused_devices, self.logger)
+            except Exception as error:
+                self.logger.warning(f"[CHEF] Failed to resume Chef: {error!r}")
+            self._chef_paused_devices = []
 
+        if not self._skip_basset_reservation and self.basset_butler:
             try:
                 await async_release_devices_in_basset(self.basset_butler, self.logger)
             except Exception as error:

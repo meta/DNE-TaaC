@@ -6,6 +6,7 @@ from typing import Any, List
 
 from ixia.ixia import types as ixia_types
 from taac.libs.custom_payload_registry import (
+    ARP_REQUEST_BODY_HEX,
     register_custom_frame_payload,
 )
 from taac.packet_headers import ARP_REQUEST_TRAFFIC_PACKET_HEADERS
@@ -14,12 +15,6 @@ from taac.utils.oss_taac_lib_utils import await_sync
 from taac.test_as_a_config import types as taac_types
 
 logger = logging.getLogger(__name__)
-
-
-# Valid RFC 826 ARP request body used by the CPU-queue traffic item. The
-# explicit IxNetwork header stack stops at Ethernet because its ARP stack hangs
-# on the lab chassis SDK.
-ARP_REQUEST_BODY_HEX: str = "00010800060400010011010000010a00fe010000000000000a00fefe"
 
 
 def create_raw_arp_request_traffic_item(

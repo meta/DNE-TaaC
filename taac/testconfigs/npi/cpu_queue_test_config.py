@@ -13,7 +13,7 @@ import json
 
 from ixia.ixia import types as ixia_types
 from taac.libs.custom_payload_registry import (
-    register_custom_frame_payload,
+    register_builtin_arp_payloads,
 )
 from taac.packet_headers import (
     ARP_RESPONSE_BCAST_TRAFFIC_PACKET_HEADERS,
@@ -89,42 +89,7 @@ from taac.test_as_a_config import types as taac_types
 from taac.test_as_a_config.types import TestConfig
 
 
-# Valid 28-byte ARP response body bytes (RFC 826 over Ethernet/IPv4) injected
-# into the two response traffic items via the custom-payload registry. The ARP
-# request item and its payload are built by create_raw_arp_request_traffic_item.
-#
-# Body layout (28 bytes):
-#   htype=0001 ptype=0800 hlen=06 plen=04 oper=<01 req | 02 reply>
-#   SHA = 00:11:01:00:00:01   (DEFAULT_SRC_MAC_ADDRESS, the IXIA-side MAC)
-#   SPA = 10.0.254.1          (synthetic IXIA-side IPv4)
-#   THA = 00:00:00:00:00:00   (request) or 00:11:01:00:00:02 (reply, fake DUT MAC)
-#   TPA = 10.0.254.254        (synthetic DUT-side IPv4)
-#
-# The synthetic IPs aren't on any real DUT interface subnet — the silicon's
-# structural ARP body validation should still pass (htype/ptype/hlen/plen/oper
-# all valid), allowing CoPP to classify the frame as ARP and punt to its
-# configured queue. Whether the silicon's "create ARP entry" path also
-# accepts these (Pavan/Midhun's request) depends on whether the SPA/TPA must
-# match a DUT-known subnet — if so, we'd need to template the IPs to match
-# the actual `eth1/13/3` address.
-_ARP_RESPONSE_BODY_HEX = "00010800060400020011010000010a00fe010011010000020a00fefe"
-_ARP_RESPONSE_BCAST_BODY_HEX = _ARP_RESPONSE_BODY_HEX
 _BGP_CONFIG_NAMES = ["bgpcpp", "bgpcpp_softdrain"]
-
-
-def _register_arp_custom_payloads() -> None:
-    """Wire the 28-byte ARP body bytes into the IXIA custom-payload registry.
-
-    Invoked from `create_npi_cpu_queue_test_config(...)` so the registration is
-    bound to test config construction rather than executing as a module-import
-    side effect.
-    """
-    register_custom_frame_payload(
-        "TEST_RAW_ARP_RESPONSE_TRAFFIC", _ARP_RESPONSE_BODY_HEX
-    )
-    register_custom_frame_payload(
-        "TEST_RAW_ARP_RESPONSE_BCAST_TRAFFIC", _ARP_RESPONSE_BCAST_BODY_HEX
-    )
 
 
 def _select_playbooks(
@@ -352,10 +317,7 @@ def create_npi_cpu_queue_test_config(
     Returns:
         TestConfig: The DC-TypeF NPI CPU queue TestConfig.
     """
-    # Wire ARP body bytes into the IXIA custom-payload registry. Bound to
-    # test-config construction (not a module-import side effect) so the
-    # IXIA wrapper sees the entries only when this test config is built.
-    _register_arp_custom_payloads()
+    register_builtin_arp_payloads()
     # Resolve CPU queue indices. Prefer explicit indices when the caller supplies
     # all three (required for NPI devices not yet in netwhoami inventory, e.g. a
     # pre-arrival w800 stub); otherwise fall back to the hardware-driven

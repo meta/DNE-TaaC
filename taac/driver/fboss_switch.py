@@ -370,7 +370,15 @@ def _ip_prefix(prefix: str) -> IpPrefix:
     )
 
 
+SHELL_COMMAND_SUCCESS_MARKER = "__TAAC_FBOSS_COMMAND_SUCCEEDED__"
+
+
 class FbossSwitch(AbstractSwitch):
+    _SERVICE_STATUS_READ_ERRORS: t.ClassVar[tuple[type[Exception], ...]] = (
+        CommandExecutionError,
+        TimeoutError,
+    )
+
     def __init__(
         self,
         hostname: str,
@@ -3780,7 +3788,7 @@ class FbossSwitch(AbstractSwitch):
         output = await self.async_run_cmd_on_shell(cmd)
         result: Dict[str, str] = {}
         for line in output.split("\n"):
-            splitted_line = line.split("=")
+            splitted_line = line.split("=", 1)
             if len(splitted_line) == 2:
                 result[splitted_line[0]] = splitted_line[1]
         return result
@@ -3851,6 +3859,66 @@ class FbossSwitch(AbstractSwitch):
             service, "ExecMainStartTimestampMonotonic", service_counters_map
         )
 
+    async def async_execute_show_or_configure_cmd_on_shell(
+        self,
+        cmd: str,
+        configure: bool = False,
+        timeout: int = 300,
+        *args: Any,
+        **kwargs: Any,
+    ) -> str:
+        """Run a shell command and reject a non-zero remote exit status."""
+        if configure:
+            raise InvalidInputError(
+                "FBOSS does not support EOS configure-mode shell commands"
+            )
+        success_marker = SHELL_COMMAND_SUCCESS_MARKER
+        wrapped_cmd = (
+            f"{cmd}\n"
+            "taac_command_status=$?\n"
+            f'if [ "$taac_command_status" -eq 0 ]; then printf "{success_marker}"; '
+            'else exit "$taac_command_status"; fi'
+        )
+        output = await self.async_run_cmd_on_shell(wrapped_cmd, timeout=timeout)
+        if output is None or success_marker not in output:
+            raise CommandExecutionError(
+                f"Command failed on {self.hostname}: {cmd}. Output: {output}"
+            )
+        return output.replace(success_marker, "").rstrip()
+
+    async def _async_read_service_active_state(self, service: Service) -> str:
+        service_name = await self.async_get_systemctl_service_name(service)
+        cmd = (
+            f"systemctl show {shlex.quote(service_name)} "
+            "--no-pager --property=ActiveState"
+        )
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                output = await self.async_execute_show_or_configure_cmd_on_shell(
+                    cmd, timeout=10
+                )
+                properties = dict(
+                    line.split("=", 1)
+                    for line in output.splitlines()
+                    if "=" in line
+                )
+                active_state = properties.get("ActiveState")
+                if not active_state:
+                    raise CommandExecutionError(
+                        f"Missing ActiveState in systemctl response: {output!r}"
+                    )
+                return active_state
+            except self._SERVICE_STATUS_READ_ERRORS as error:
+                self.logger.warning(
+                    f"Cannot collect ActiveState for {service_name} on "
+                    f"{self.hostname}, attempt {attempt}/3: {error}"
+                )
+                if attempt == 3:
+                    raise
+                await asyncio.sleep(1)
+
     async def async_get_service_status(
         self,
         service: Service,
@@ -3864,17 +3932,9 @@ class FbossSwitch(AbstractSwitch):
                                   If not provided will be retrieved from device
         """
         if service_counters_map is None:
-            service_counters_map = await self.async_get_systemd_service_counters(
-                service
-            )
-        COUNTER = "ActiveState"
-        try:
-            output = service_counters_map[COUNTER]
-        except KeyError as ex:
-            self.logger.exception(
-                f"systemctl show {service.value} output doesn't have {COUNTER} counter"
-            )
-            raise ex
+            output = await self._async_read_service_active_state(service)
+        else:
+            output = service_counters_map["ActiveState"]
 
         if output == "active":
             status: SystemctlServiceStatus = SystemctlServiceStatus.ACTIVE

@@ -82,6 +82,9 @@ from taac.libs.campaign_control import (
     NoopCampaignControl,
 )
 from taac.libs.collectors.registry import set_test_case_start_time
+from taac.libs.custom_payload_registry import (
+    register_builtin_arp_payloads,
+)
 
 if not TAAC_OSS:
     from taac.libs.investigation_report import (
@@ -629,6 +632,7 @@ class TaacRunner:
             self.test_config = get_test_config(test_config)
         else:
             self.test_config = test_config
+        register_builtin_arp_payloads()
         self._validate_no_test_config_level_checks()
         self.campaign_control = campaign_control or CampaignControl.from_environment()
         self.run_monitor: RunMonitor = run_monitor or NullRunMonitor()

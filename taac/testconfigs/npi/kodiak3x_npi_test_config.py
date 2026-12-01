@@ -13,7 +13,7 @@ Classes of tests:
     - Process restart & crash simulation (PRCS)    <-- implemented below
     - L2/NDP/ARP hardening (LNAR)                  <-- implemented below
     - Thrift hardening (THRF)                      <-- implemented below
-    - CPU queue: Generic FE + BE (CPUQ)            (TODO)
+    - CPU queue: Generic FE + BE (CPUQ)            <-- implemented below
     - BGP hardening (BGPH)                         (TODO)
     - DLB and ECMP hardening (DLEH)                (TODO)
     - LAG                                          (TODO)
@@ -39,6 +39,9 @@ from taac.testconfigs.fboss_solution_tests.test_config_for_2_ixia_bgp_and_fboss_
 )
 from taac.testconfigs.npi import (  # oss-rewrite-touch
     kodiak3x_constants as kodiak3x,
+)
+from taac.testconfigs.npi.cpu_queue_test_config import (
+    create_npi_cpu_queue_test_config,
 )
 from taac.testconfigs.npi.thrift_hardening_test_config import (
     create_npi_thrift_hardening_test_config,
@@ -453,6 +456,108 @@ KODIAK3X_THRIFT_HARDENING_TEST_CONFIG = create_npi_thrift_hardening_test_config(
 
 
 # ===========================================================================
+# CPU queue: Generic FE + BE (CPUQ_001..038)
+# ===========================================================================
+# DUT1 with uplink / downlink / rogue IXIA peers. The 37 playbooks the test
+# plan lists (CPUQ_018 and CPUQ_022 are the same NDP NS link-local case), in
+# playbook-number order; the factory rejects any unknown name. The factory
+# falls back to the dne.test pool, so the pool is cleared on the built config.
+KODIAK3X_CPU_QUEUE_TEST_CONFIG = create_npi_cpu_queue_test_config(
+    test_config_name="KODIAK3X_CPU_QUEUE_TEST_CONFIG",
+    device_name=kodiak3x.KODIAK3X_DUT1_DEVICE_NAME,
+    local_mac_address=kodiak3x.KODIAK3X_DUT1_LOCAL_MAC_ADDRESS,
+    ixia_downlink_interface=kodiak3x.KODIAK3X_IXIA_DOWNLINK_INTERFACE,
+    ixia_uplink_interface=kodiak3x.KODIAK3X_IXIA_UPLINK_INTERFACE,
+    ixia_rogue_interface=kodiak3x.KODIAK3X_IXIA_ROGUE_INTERFACE,
+    peergroup_uplink_mimic_v6=kodiak3x.KODIAK3X_PEERGROUP_UPLINK_MIMIC_V6,
+    peergroup_downlink_mimic_v6=kodiak3x.KODIAK3X_PEERGROUP_DOWNLINK_MIMIC_V6,
+    peergroup_uplink_mimic_v4=kodiak3x.KODIAK3X_PEERGROUP_UPLINK_MIMIC_V4,
+    peergroup_downlink_mimic_v4=kodiak3x.KODIAK3X_PEERGROUP_DOWNLINK_MIMIC_V4,
+    peergroup_rogue_mimic_v6=kodiak3x.KODIAK3X_PEERGROUP_ROGUE_MIMIC_V6,
+    peergroup_rogue_mimic_v4=kodiak3x.KODIAK3X_PEERGROUP_ROGUE_MIMIC_V4,
+    route_map_uplink_ingress=kodiak3x.KODIAK3X_ROUTE_MAP_UPLINK_INGRESS,
+    route_map_uplink_egress=kodiak3x.KODIAK3X_ROUTE_MAP_UPLINK_EGRESS,
+    route_map_downlink_ingress=kodiak3x.KODIAK3X_ROUTE_MAP_DOWNLINK_INGRESS,
+    route_map_downlink_egress=kodiak3x.KODIAK3X_ROUTE_MAP_DOWNLINK_EGRESS,
+    route_map_rogue_ingress=kodiak3x.KODIAK3X_ROUTE_MAP_ROGUE_INGRESS,
+    route_map_rogue_egress=kodiak3x.KODIAK3X_ROUTE_MAP_ROGUE_EGRESS,
+    ixia_downlink_ic_parent_network_v6=kodiak3x.KODIAK3X_IXIA_DOWNLINK_IC_PARENT_NETWORK_V6,
+    ixia_uplink_ic_parent_network_v6=kodiak3x.KODIAK3X_IXIA_UPLINK_IC_PARENT_NETWORK_V6,
+    ixia_rogue_ic_parent_network_v6=kodiak3x.KODIAK3X_IXIA_ROGUE_IC_PARENT_NETWORK_V6,
+    ixia_downlink_ic_parent_network_v4=kodiak3x.KODIAK3X_IXIA_DOWNLINK_IC_PARENT_NETWORK_V4,
+    ixia_uplink_ic_parent_network_v4=kodiak3x.KODIAK3X_IXIA_UPLINK_IC_PARENT_NETWORK_V4,
+    ixia_rogue_ic_parent_network_v4=kodiak3x.KODIAK3X_IXIA_ROGUE_IC_PARENT_NETWORK_V4,
+    unique_prefix_limit=kodiak3x.KODIAK3X_BGP_PREFIX_LIMIT,
+    per_peer_max_route_limit=kodiak3x.KODIAK3X_PER_PEER_MAX_ROUTE_LIMIT,
+    downlink_peer_count=kodiak3x.KODIAK3X_DOWNLINK_PEER_COUNT,
+    uplink_peer_count=kodiak3x.KODIAK3X_UPLINK_PEER_COUNT,
+    rogue_peer_count=kodiak3x.KODIAK3X_ROGUE_PEER_COUNT,
+    remote_uplink_as_4byte=kodiak3x.KODIAK3X_REMOTE_UPLINK_AS_4BYTE,
+    remote_downlink_as_4byte=kodiak3x.KODIAK3X_REMOTE_DOWNLINK_AS_4BYTE,
+    remote_as_4_byte_step=kodiak3x.KODIAK3X_REMOTE_AS_4_BYTE_STEP,
+    remote_rogue_as_4byte=kodiak3x.KODIAK3X_REMOTE_ROGUE_AS_4BYTE,
+    is_uplink_peer_confed=kodiak3x.KODIAK3X_IS_UPLINK_PEER_CONFED,
+    is_downlink_peer_confed=kodiak3x.KODIAK3X_IS_DOWNLINK_PEER_CONFED,
+    is_rogue_peer_confed=kodiak3x.KODIAK3X_IS_ROGUE_PEER_CONFED,
+    ixia_downlink_prefix_count_v6=kodiak3x.KODIAK3X_IXIA_DOWNLINK_PREFIX_COUNT_V6,
+    ixia_uplink_prefix_count_v6=kodiak3x.KODIAK3X_IXIA_UPLINK_PREFIX_COUNT_V6,
+    ixia_rogue_prefix_count_v6=kodiak3x.KODIAK3X_IXIA_ROGUE_PREFIX_COUNT_V6,
+    ixia_downlink_prefix_count_v4=kodiak3x.KODIAK3X_IXIA_DOWNLINK_PREFIX_COUNT_V4,
+    ixia_uplink_prefix_count_v4=kodiak3x.KODIAK3X_IXIA_UPLINK_PREFIX_COUNT_V4,
+    ixia_rogue_prefix_count_v4=kodiak3x.KODIAK3X_IXIA_ROGUE_PREFIX_COUNT_V4,
+    ixia_downlink_communities=kodiak3x.KODIAK3X_IXIA_DOWNLINK_COMMUNITIES,
+    ixia_uplink_communities=kodiak3x.KODIAK3X_IXIA_UPLINK_COMMUNITIES,
+    uplink_peer_tag=kodiak3x.KODIAK3X_UPLINK_PEER_TAG,
+    downlink_peer_tag=kodiak3x.KODIAK3X_DOWNLINK_PEER_TAG,
+    bgpd_restart_no_of_interations=kodiak3x.KODIAK3X_BGPD_RESTART_ITERATIONS,
+    wedge_agent_restart_no_of_interations=kodiak3x.KODIAK3X_WEDGE_AGENT_RESTART_ITERATIONS,
+    service_restart_services=kodiak3x.KODIAK3X_SERVICE_RESTART_SERVICES,
+    low_queue=kodiak3x.KODIAK3X_CPU_LOW_QUEUE,
+    mid_queue=kodiak3x.KODIAK3X_CPU_MID_QUEUE,
+    high_queue=kodiak3x.KODIAK3X_CPU_HIGH_QUEUE,
+    playbooks_selected=[
+        "npi_cpu_001_lldp_mcast_to_mid_queue",
+        "npi_cpu_002_bgp_cp_v6_global_dscp48_to_high_queue",
+        "npi_cpu_003_bgp_cp_v6_link_local_dscp48_to_high_queue",
+        "npi_cpu_004_bgp_cp_v6_link_local_dscp0_to_high_queue",
+        "npi_cpu_005_bgp_cp_v4_def_gw_dscp48_to_high_queue",
+        "npi_cpu_006_bgp_cp_v4_def_gw_dscp0_to_high_queue",
+        "npi_cpu_007_dhcp_v6_global_dscp48_to_mid_queue",
+        "npi_cpu_008_dhcp_v6_global_dscp0_to_mid_queue",
+        "npi_cpu_009_dhcp_v6_ll_dscp48_to_mid_queue",
+        "npi_cpu_010_dhcp_v4_discover_bcast_to_mid_queue",
+        "npi_cpu_011_dhcp_v4_discover_ucast_to_mid_queue",
+        "npi_cpu_012_icmp_v4_echo_req_to_mid_queue",
+        "npi_cpu_013_icmp_v4_echo_reply_to_mid_queue",
+        "npi_cpu_014_icmp_v4_dest_unreach_to_mid_queue",
+        "npi_cpu_015_icmp_v4_time_exceeded_to_mid_queue",
+        "npi_cpu_016_icmp_v6_echo_req_ll_to_mid_queue",
+        "npi_cpu_017_arp_request_bcast_to_high_queue",
+        "npi_cpu_018_arp_response_to_high_queue",
+        "npi_cpu_019_arp_response_bcast_to_high_queue",
+        "npi_cpu_020_ndp_ns_global_dscp48_to_high_queue",
+        "npi_cpu_021_ndp_ns_ll_dscp48_to_high_queue",
+        "npi_cpu_033_ndp_na_ll_to_high_queue",
+        "npi_cpu_034_ndp_rs_mcast_to_high_queue",
+        "npi_cpu_035_ndp_ra_ll_to_high_queue",
+        "npi_cpu_036_unh_dir_conn_host_to_low_queue",
+        "npi_cpu_037_unh_remote_subnet_to_low_queue",
+        "npi_cpu_038_unh_remote_host_route_to_low_queue",
+        "npi_cpu_039_mtu_exceed_to_low_queue",
+        "npi_cpu_040_lacp_mcast_to_high_queue",
+        "npi_cpu_041_queue_prioritization_high_no_drops",
+        "npi_cpu_042_hop_limit_1_to_low_queue",
+        "npi_cpu_043_hop_limit_0_not_punted",
+        "npi_cpu_044_ttl_1_ipv4_to_low_queue",
+        "npi_cpu_045_ttl_0_ipv4_not_punted",
+        "npi_cpu_046_martian_sip_not_punted",
+        "npi_cpu_047_dscp_48_to_switch_global_to_mid_queue",
+        "npi_cpu_048_dscp_48_to_switch_ll_to_mid_queue",
+    ],
+)(basset_pool="")
+
+
+# ===========================================================================
 # Registry
 # ===========================================================================
 # The one symbol testconfigs/internal imports from this module; append each
@@ -465,4 +570,5 @@ KODIAK3X_TEST_CONFIGS = [
     KODIAK3X_PROCESS_RESTART_NBR_FLAP_TEST_CONFIG,
     KODIAK3X_L2_NDP_ARP_HARDENING_TEST_CONFIG,
     KODIAK3X_THRIFT_HARDENING_TEST_CONFIG,
+    KODIAK3X_CPU_QUEUE_TEST_CONFIG,
 ]

@@ -180,3 +180,15 @@ KODIAK3X_SERVICE_RESTART_SERVICES = [
     "qsfp_service",
     "wedge_agent",
 ]
+
+# ===========================================================================
+# CPU queue: Generic FE + BE (CPUQ_001..038)
+# ===========================================================================
+# CPU queue indices (low / mid / high), passed explicitly so the factory skips
+# its live netwhoami lookup. Kodiak3 (MORGAN800CC) uses 0 / 2 / 7.
+# TODO(kodiak3x): confirm against the Kodiak3X CPU queue configuration.
+KODIAK3X_CPU_LOW_QUEUE = 0
+KODIAK3X_CPU_MID_QUEUE = 2
+KODIAK3X_CPU_HIGH_QUEUE = 7
+KODIAK3X_BGPD_RESTART_ITERATIONS = 5
+KODIAK3X_WEDGE_AGENT_RESTART_ITERATIONS = 5

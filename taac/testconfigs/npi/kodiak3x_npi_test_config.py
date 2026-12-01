@@ -11,7 +11,7 @@ Classes of tests:
     - Snake tests (SNAK_002..019)                  <-- implemented below
     - Interface flaps (INTF_001..006)              <-- implemented below
     - Process restart & crash simulation (PRCS)    <-- implemented below
-    - L2/NDP/ARP hardening (LNAR)                  (TODO)
+    - L2/NDP/ARP hardening (LNAR)                  <-- implemented below
     - Thrift hardening (THRF)                      (TODO)
     - CPU queue: Generic FE + BE (CPUQ)            (TODO)
     - BGP hardening (BGPH)                         (TODO)
@@ -372,6 +372,31 @@ KODIAK3X_PROCESS_RESTART_NBR_FLAP_TEST_CONFIG = _KODIAK3X_PROCESS_RESTART_NBR_FL
 
 
 # ===========================================================================
+# L2/NDP/ARP hardening (LNAR)
+# ===========================================================================
+# Neighbour-table overload on DUT1: ARP and MAC floods beyond the soft limit,
+# and NDP / ARP / MAC overload extended with wedge_agent churn or 10x table
+# clears. LNAR_007 (clear MAC table) is not applicable: FBOSS exposes no MAC
+# flush API. The induced-ECMP-2 peers stay off for the same reason as PRCS.
+KODIAK3X_L2_NDP_ARP_HARDENING_TEST_CONFIG = (
+    test_config_for_bgp_and_fboss_platform_hardening_in_conveyor(
+        test_config_name="KODIAK3X_L2_NDP_ARP_HARDENING_TEST_CONFIG",
+        **_KODIAK3X_HARDENING_PARAMS,
+        configure_induced_ecmp_2_peers=False,
+        playbooks_selected=[
+            "test_hardening_of_arp_overload_entries",
+            "test_hardening_of_mac_overload_entries",
+            "test_hardening_of_ndp_overload_with_agent_churn",
+            "test_hardening_of_ndp_overload_10x_with_table_clear",
+            "test_hardening_of_arp_overload_with_agent_churn",
+            "test_hardening_of_arp_overload_10x_with_table_clear",
+            "test_hardening_of_mac_overload_with_agent_churn",
+        ],
+    )
+)
+
+
+# ===========================================================================
 # Registry
 # ===========================================================================
 # The one symbol testconfigs/internal imports from this module; append each
@@ -382,4 +407,5 @@ KODIAK3X_TEST_CONFIGS = [
     KODIAK3X_INTERFACE_FLAP_TEST_CONFIG,
     KODIAK3X_PROCESS_RESTART_TEST_CONFIG,
     KODIAK3X_PROCESS_RESTART_NBR_FLAP_TEST_CONFIG,
+    KODIAK3X_L2_NDP_ARP_HARDENING_TEST_CONFIG,
 ]

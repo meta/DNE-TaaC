@@ -66,6 +66,20 @@ from taac.testconfigs.snake.test_test_config import (
 from taac.test_as_a_config import types as taac_types
 
 
+# OSS mode (the vendor lab) only uses explicitly listed IXIA connections.
+def _kodiak3x_direct_ixia(
+    *interfaces: str,
+) -> list[taac_types.DirectIxiaConnection]:
+    return [
+        taac_types.DirectIxiaConnection(
+            interface=interface,
+            ixia_port=kodiak3x.KODIAK3X_DUT1_IXIA_CHASSIS_PORTS[interface],
+            ixia_chassis_ip=kodiak3x.KODIAK3X_IXIA_CHASSIS_IP,
+        )
+        for interface in interfaces
+    ]
+
+
 # ===========================================================================
 # Snake tests (SNAK_002..019)
 # ===========================================================================
@@ -100,6 +114,9 @@ def _kodiak3x_snake_test_config(
         ),
         iteration=kodiak3x.KODIAK3X_SNAKE_ITERATION,
         include_link_flap_longevity=True,
+        direct_ixia_connections=_kodiak3x_direct_ixia(
+            *dict.fromkeys(interface for loop in loops for interface in loop[:2])
+        ),
     )
 
 
@@ -182,6 +199,10 @@ _KODIAK3X_HARDENING_PARAMS = {
     "bgp_induced_ecmp_group_count": kodiak3x.KODIAK3X_BGP_INDUCED_ECMP_GROUP_COUNT,
     "ixia_uplink_good_ndp_network": kodiak3x.KODIAK3X_IXIA_UPLINK_GOOD_NDP_NETWORK,
     "ixia_downlink_good_ndp_network": kodiak3x.KODIAK3X_IXIA_DOWNLINK_GOOD_NDP_NETWORK,
+    "direct_ixia_connections": _kodiak3x_direct_ixia(
+        kodiak3x.KODIAK3X_IXIA_DOWNLINK_INTERFACE,
+        kodiak3x.KODIAK3X_IXIA_UPLINK_INTERFACE,
+    ),
 }
 
 # The 2-IXIA factory takes no rogue v4 peer group.
@@ -466,6 +487,7 @@ KODIAK3X_THRIFT_HARDENING_TEST_CONFIG = create_npi_thrift_hardening_test_config(
     kitchen_sink_test_duration_s=60 * 60,
     service_restart_services=kodiak3x.KODIAK3X_SERVICE_RESTART_SERVICES,
     skip_platform_assert=True,
+    direct_ixia_connections=_KODIAK3X_HARDENING_PARAMS["direct_ixia_connections"],
 )(basset_pool="")
 
 
@@ -529,6 +551,7 @@ KODIAK3X_CPU_QUEUE_TEST_CONFIG = create_npi_cpu_queue_test_config(
     low_queue=kodiak3x.KODIAK3X_CPU_LOW_QUEUE,
     mid_queue=kodiak3x.KODIAK3X_CPU_MID_QUEUE,
     high_queue=kodiak3x.KODIAK3X_CPU_HIGH_QUEUE,
+    direct_ixia_connections=_KODIAK3X_HARDENING_PARAMS["direct_ixia_connections"],
     playbooks_selected=[
         "npi_cpu_001_lldp_mcast_to_mid_queue",
         "npi_cpu_002_bgp_cp_v6_global_dscp48_to_high_queue",
@@ -632,6 +655,10 @@ KODIAK3X_ECMP_ONLY_RESOURCE_TEST_CONFIG = test_config_for_ecmp_only_resource_tes
     prefix_limit=kodiak3x.KODIAK3X_BGP_PREFIX_LIMIT,
     asic=EcmpAsic.G200,
     pool=KODIAK3X_MAIN_ECMP_POOL,
+    direct_ixia_connections=_kodiak3x_direct_ixia(
+        kodiak3x.KODIAK3X_IXIA_UPLINK_INTERFACE,
+        kodiak3x.KODIAK3X_IXIA_ROGUE_INTERFACE,
+    ),
 )
 
 

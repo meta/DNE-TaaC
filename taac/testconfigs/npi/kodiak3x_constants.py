@@ -194,6 +194,25 @@ KODIAK3X_BGPD_RESTART_ITERATIONS = 5
 KODIAK3X_WEDGE_AGENT_RESTART_ITERATIONS = 5
 
 # ===========================================================================
+# IXIA chassis wiring
+# ===========================================================================
+# The vendor lab runs TAAC in OSS mode, which has no LLDP / optical-switch
+# discovery and requires every IXIA-facing endpoint port to be listed with its
+# chassis port. Covers every DUT1 port that any Kodiak3X config uses as an
+# IXIA endpoint.
+# TODO(kodiak3x): real chassis address and chassis ports once cabled.
+KODIAK3X_IXIA_CHASSIS_IP = "2001:db8::3001"
+KODIAK3X_DUT1_IXIA_CHASSIS_PORTS = {
+    KODIAK3X_IXIA_DOWNLINK_INTERFACE: "1/1",
+    KODIAK3X_IXIA_UPLINK_INTERFACE: "1/2",
+    KODIAK3X_IXIA_ROGUE_INTERFACE: "1/3",
+    # Snake head / tail ports.
+    "eth1/1/1": "1/4",
+    "eth1/64/1": "1/5",
+    "eth1/64/5": "1/6",
+}
+
+# ===========================================================================
 # LAG (LAG_001..021)
 # ===========================================================================
 # DUT1 (the DUT, uplink side) and DUT2 (remote, downlink side) joined by an
@@ -202,15 +221,17 @@ KODIAK3X_WEDGE_AGENT_RESTART_ITERATIONS = 5
 # Roles name the port-channel peer groups and policies; the Kodiak3 LAG
 # reference (KODIAK3_CI_CD_LAG_TEST_CONFIG) uses FAUU / FADU.
 # TODO(kodiak3x): real IXIA chassis/ports, roles and member links once cabled.
-KODIAK3X_LAG_IXIA_CHASSIS_IP = "2001:db8::3001"
+KODIAK3X_LAG_IXIA_CHASSIS_IP = KODIAK3X_IXIA_CHASSIS_IP
 KODIAK3X_LAG_UPLINK_DEVICE_NAME = KODIAK3X_DUT1_DEVICE_NAME
 KODIAK3X_LAG_DOWNLINK_DEVICE_NAME = KODIAK3X_DUT2_DEVICE_NAME
 KODIAK3X_LAG_UPLINK_ROLE = "FAUU"
 KODIAK3X_LAG_DOWNLINK_ROLE = "FADU"
 KODIAK3X_LAG_UPLINK_IXIA_INTERFACE = KODIAK3X_IXIA_DOWNLINK_INTERFACE
 KODIAK3X_LAG_DOWNLINK_IXIA_INTERFACE = "eth1/33/1"
-KODIAK3X_LAG_UPLINK_IXIA_CHASSIS_PORT = "1/1"
-KODIAK3X_LAG_DOWNLINK_IXIA_CHASSIS_PORT = "1/2"
+KODIAK3X_LAG_UPLINK_IXIA_CHASSIS_PORT = KODIAK3X_DUT1_IXIA_CHASSIS_PORTS[
+    KODIAK3X_LAG_UPLINK_IXIA_INTERFACE
+]
+KODIAK3X_LAG_DOWNLINK_IXIA_CHASSIS_PORT = "1/7"
 KODIAK3X_LAG_UPLINK_PORTCHANNEL_NAME = "Port-Channel1"
 KODIAK3X_LAG_DOWNLINK_PORTCHANNEL_NAME = "Port-Channel2"
 # 1-1: KODIAK3X_LAG_DOWNLINK_PORTCHANNEL_LINKS[i] connects to the uplink's [i].

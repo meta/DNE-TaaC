@@ -2,6 +2,7 @@
 
 # pyre-unsafe
 
+import ipaddress
 import json
 import logging
 import os
@@ -130,6 +131,50 @@ class PlatformMappingTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 "platform-mapping", await switch.async_get_platform_mapping()
             )
+
+
+class UnicastRoutesTest(unittest.IsolatedAsyncioTestCase):
+    """Agent thrift add/delete of client drop routes, one call each."""
+
+    def setUp(self):
+        self.switch = FbossSwitch("dut1", logging.getLogger(__name__))
+        self.client = mock.AsyncMock()
+        agent_client = mock.MagicMock()
+        agent_client.__aenter__ = mock.AsyncMock(return_value=self.client)
+        agent_client.__aexit__ = mock.AsyncMock(return_value=False)
+        patcher = mock.patch.object(
+            FbossSwitch,
+            "async_agent_client",
+            new_callable=mock.PropertyMock,
+            return_value=agent_client,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _prefix(ip_prefix) -> str:
+        return f"{ipaddress.ip_address(ip_prefix.ip.addr)}/{ip_prefix.prefixLength}"
+
+    async def test_add_programs_drop_routes_in_one_call(self):
+        await self.switch.async_add_unicast_routes(
+            ["2001:db8::/64", "2001:db8:0:1::/64"], 800
+        )
+
+        (client_id, routes), _ = self.client.addUnicastRoutes.await_args
+        self.assertEqual(800, client_id)
+        self.assertEqual(
+            ["2001:db8::/64", "2001:db8:0:1::/64"],
+            [self._prefix(route.dest) for route in routes],
+        )
+        self.assertEqual([[], []], [list(route.nextHops) for route in routes])
+        self.assertEqual([None, None], [route.action for route in routes])
+
+    async def test_delete_removes_the_prefixes_in_one_call(self):
+        await self.switch.async_delete_unicast_routes(["10.0.0.0/24"], 800)
+
+        (client_id, prefixes), _ = self.client.deleteUnicastRoutes.await_args
+        self.assertEqual(800, client_id)
+        self.assertEqual(["10.0.0.0/24"], [self._prefix(p) for p in prefixes])
 
 
 if __name__ == "__main__":

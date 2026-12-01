@@ -28,6 +28,7 @@ from taac.tasks.all import (
     CoopUnregisterPatchersTask,
     IxiaStopTrafficAndWaitTask,
     IxiaSyncRawSourceMacsTask,
+    ProgramAgentRoutes,
     RunCommandsOnShell,
     ScpFile,
     ValidateBgpcppUpdateGroupState,
@@ -247,6 +248,43 @@ class AristaDaemonControlTaskTest(later.unittest.TestCase):
                 for await_call in driver.async_execute_show_or_configure_cmd_on_shell.await_args_list
             ),
         )
+
+
+class ProgramAgentRoutesTest(later.unittest.TestCase):
+    async def _run(self, action: str) -> MagicMock:
+        driver = MagicMock()
+        driver.async_add_unicast_routes = AsyncMock()
+        driver.async_delete_unicast_routes = AsyncMock()
+        with patch(
+            f"{ALL_PATH}.async_get_device_driver",
+            new_callable=AsyncMock,
+            return_value=driver,
+        ):
+            await ProgramAgentRoutes(logger=MagicMock()).run(
+                {
+                    "hostname": "dut1",
+                    "client_id": "800",
+                    "prefixes": ["2001:db8::/64"],
+                    "action": action,
+                }
+            )
+        return driver
+
+    async def test_add_programs_the_prefixes_for_the_client(self) -> None:
+        driver = await self._run("add")
+        driver.async_add_unicast_routes.assert_awaited_once_with(["2001:db8::/64"], 800)
+        driver.async_delete_unicast_routes.assert_not_awaited()
+
+    async def test_delete_removes_the_prefixes_of_the_client(self) -> None:
+        driver = await self._run("delete")
+        driver.async_delete_unicast_routes.assert_awaited_once_with(
+            ["2001:db8::/64"], 800
+        )
+        driver.async_add_unicast_routes.assert_not_awaited()
+
+    async def test_unknown_action_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "'add' or 'delete'"):
+            await self._run("flush")
 
 
 class ScpFileTest(later.unittest.TestCase):

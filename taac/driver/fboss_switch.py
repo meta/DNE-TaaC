@@ -145,6 +145,7 @@ from neteng.fboss.ctrl.types import (
     FabricEndpoint,
     HwObjectType,
     InterfaceDetail,
+    IpPrefix,
     L2EntryThrift,
     LinkNeighborThrift,
     MultiSwitchRunState,
@@ -357,6 +358,16 @@ def _to_interface_state(port_status: PortStatus) -> InterfaceState:
 
 def _interface_drain_patcher_name(interface: str) -> str:
     return f"interface-drain-{interface}"
+
+
+def _ip_prefix(prefix: str) -> IpPrefix:
+    from facebook.network.Address.types import BinaryAddress
+
+    network = ip_network(prefix)
+    return IpPrefix(
+        ip=BinaryAddress(addr=network.network_address.packed),
+        prefixLength=network.prefixlen,
+    )
 
 
 class FbossSwitch(AbstractSwitch):
@@ -6036,6 +6047,23 @@ class FbossSwitch(AbstractSwitch):
     ) -> t.Sequence[UnicastRoute]:
         async with self.async_agent_client as client:
             return await client.getRouteTableByClient(client_id)
+
+    async def async_add_unicast_routes(
+        self, prefixes: t.Sequence[str], client_id: int
+    ) -> None:
+        """Program `prefixes` as drop routes of `client_id` in one agent update."""
+        routes = [UnicastRoute(dest=_ip_prefix(prefix)) for prefix in prefixes]
+        async with self.async_agent_client as client:
+            await client.addUnicastRoutes(client_id, routes)
+
+    async def async_delete_unicast_routes(
+        self, prefixes: t.Sequence[str], client_id: int
+    ) -> None:
+        """Delete `client_id`'s routes for `prefixes` in one agent update."""
+        async with self.async_agent_client as client:
+            await client.deleteUnicastRoutes(
+                client_id, [_ip_prefix(prefix) for prefix in prefixes]
+            )
 
     @memoize_on_app_overload()
     async def async_get_route_table_details(self) -> t.Sequence[RouteDetails]:

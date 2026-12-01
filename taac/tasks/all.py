@@ -1601,6 +1601,33 @@ class RunCommandsOnShell(BaseTask):
             self.logger.info(record_configured(hostname, bgpcpp_logging_config))
 
 
+class ProgramAgentRoutes(BaseTask):
+    """Add or delete drop routes of one route client through FBOSS agent thrift.
+
+    As a periodic task alternating `add` and `delete`, it makes route churn
+    that is unrelated to the route operation a check measures.
+    """
+
+    NAME = "program_agent_routes"
+
+    async def run(self, params: t.Dict[str, t.Any]) -> None:
+        hostname = params["hostname"]
+        prefixes = params["prefixes"]
+        client_id = int(params["client_id"])
+        action = params["action"]
+        driver = t.cast(t.Any, await async_get_device_driver(hostname))
+        if action == "add":
+            await driver.async_add_unicast_routes(prefixes, client_id)
+        elif action == "delete":
+            await driver.async_delete_unicast_routes(prefixes, client_id)
+        else:
+            raise ValueError(f"action must be 'add' or 'delete', got {action!r}")
+        self.logger.info(
+            f"{hostname} -- {action} {len(prefixes)} route(s) of client "
+            f"{client_id}: {prefixes[:3]}"
+        )
+
+
 class AllocateCgroupSliceMemory(BaseTask):
     NAME = "allocate_cgroup_slice_memory"
 

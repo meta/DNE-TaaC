@@ -2,6 +2,8 @@
 
 # pyre-unsafe
 import asyncio
+import ipaddress
+import itertools
 import re
 import shlex
 import time
@@ -29,6 +31,14 @@ class RouteConvergenceMetrics:
     # Batch at which the operation's cumulative route count first reached the
     # expected route count; empty when no count is expected or it was not reached.
     completion_batch_time: str = ""
+
+
+@dataclass(frozen=True)
+class AgentRoutes:
+    """Drop routes the check adds and deletes through the FBOSS agent."""
+
+    client_id: int
+    prefixes: t.Tuple[str, ...]
 
 
 class RouteConvergenceTimeHealthCheck(
@@ -59,6 +69,12 @@ class RouteConvergenceTimeHealthCheck(
         time_threshold (int): Maximum allowed time in seconds for route convergence. Default: 35
         wait_time_seconds (int): Time to wait for convergence after each toggle. Default: 60
         log_file (str): Path to the log file. Default: "/var/facebook/logs/wedge_agent.log"
+        agent_routes (dict): Instead of toggling IXIA network groups, add and
+            delete `count` drop routes of `client_id`, the first `count`
+            `/prefix_length` subnets of `network`, through FBOSS agent thrift.
+            The check adds them before the first DELETE and deletes them when
+            it ends. Example: {"client_id": 800, "network": "2001:db8::/48",
+            "prefix_length": 64, "count": 10000}
 
     Usage in test config:
         # Run 5 iterations of DELETE→ADD cycles
@@ -110,6 +126,65 @@ class RouteConvergenceTimeHealthCheck(
         Returns:
             hc_types.HealthCheckResult: The result of the health check.
         """
+        try:
+            agent_routes = self._parse_agent_routes(check_params.get("agent_routes"))
+        except (KeyError, TypeError, ValueError) as e:
+            return hc_types.HealthCheckResult(
+                status=hc_types.HealthCheckStatus.ERROR,
+                message=f"Invalid agent_routes: {e}",
+            )
+        if agent_routes is None:
+            return await self._run_cycles(obj, check_params, None)
+
+        # Agent routes stay programmed until deleted; IXIA routes leave with
+        # the IXIA session. A failed add may still have programmed them.
+        try:
+            try:
+                await self.driver.async_add_unicast_routes(
+                    agent_routes.prefixes, agent_routes.client_id
+                )
+            except Exception as e:
+                return hc_types.HealthCheckResult(
+                    status=hc_types.HealthCheckStatus.ERROR,
+                    message=f"Failed to add the agent routes: {e}",
+                )
+            return await self._run_cycles(obj, check_params, agent_routes)
+        finally:
+            try:
+                await self.driver.async_delete_unicast_routes(
+                    agent_routes.prefixes, agent_routes.client_id
+                )
+            except Exception as e:
+                self.logger.error(
+                    f"Failed to delete the {len(agent_routes.prefixes)} agent "
+                    f"routes of client {agent_routes.client_id}: {e}"
+                )
+
+    @staticmethod
+    def _parse_agent_routes(spec: t.Any) -> AgentRoutes | None:
+        if spec is None:
+            return None
+        network = ipaddress.ip_network(spec["network"])
+        count = int(spec["count"])
+        prefix_length = int(spec.get("prefix_length", network.max_prefixlen))
+        prefixes = tuple(
+            str(subnet)
+            for subnet in itertools.islice(
+                network.subnets(new_prefix=prefix_length), count
+            )
+        )
+        if count <= 0 or len(prefixes) != count:
+            raise ValueError(
+                f"{network} must hold {count} > 0 /{prefix_length} prefixes"
+            )
+        return AgentRoutes(client_id=int(spec["client_id"]), prefixes=prefixes)
+
+    async def _run_cycles(
+        self,
+        obj: TestDevice,
+        check_params: t.Dict[str, t.Any],
+        agent_routes: AgentRoutes | None,
+    ) -> hc_types.HealthCheckResult:
         # Parse parameters
         iterations = int(check_params.get("iterations", 5))
         time_threshold = int(check_params.get("time_threshold", 35))
@@ -140,21 +215,29 @@ class RouteConvergenceTimeHealthCheck(
         context_prefix = f"[{device_name}]"
 
         # Validate required params
-        if not self.ixia:
+        if agent_routes is None and not self.ixia:
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.ERROR,
                 message="IXIA client not available. Cannot perform toggle operation.",
             )
 
-        if not network_group_regex:
+        if agent_routes is None and not network_group_regex:
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.ERROR,
                 message="Missing required parameter: network_group_regex",
             )
 
+        route_source = (
+            f"network_group_regex='{network_group_regex}'"
+            if agent_routes is None
+            else (
+                f"{len(agent_routes.prefixes)} agent routes of client "
+                f"{agent_routes.client_id}"
+            )
+        )
         self.logger.info(
             f"Starting route convergence check: {iterations} iterations of DELETE→ADD, "
-            f"network_group_regex='{network_group_regex}', threshold={time_threshold}s"
+            f"{route_source}, threshold={time_threshold}s"
         )
 
         # Track results for all iterations
@@ -179,6 +262,7 @@ class RouteConvergenceTimeHealthCheck(
                     expected_route_count=expected_route_count,
                     observation_timeout_seconds=observation_timeout_seconds,
                     observation_poll_interval_seconds=observation_poll_interval_seconds,
+                    agent_routes=agent_routes,
                 )
 
                 all_results.append(
@@ -242,7 +326,7 @@ class RouteConvergenceTimeHealthCheck(
     async def _run_single_operation(
         self,
         operation_type: str,
-        network_group_regex: str,
+        network_group_regex: t.Optional[str],
         time_threshold: int,
         wait_time_seconds: int,
         log_file: str,
@@ -252,6 +336,7 @@ class RouteConvergenceTimeHealthCheck(
         expected_route_count: int | None = None,
         observation_timeout_seconds: float = 0,
         observation_poll_interval_seconds: float = 1,
+        agent_routes: AgentRoutes | None = None,
     ) -> t.Dict[str, t.Any]:
         """
         Run a single ADD or DELETE operation.
@@ -271,34 +356,15 @@ class RouteConvergenceTimeHealthCheck(
                 "message": "Failed to capture start time",
             }
 
-        # Step 2: Toggle BGP prefixes via IXIA
+        # Step 2: Toggle BGP prefixes via IXIA, or the agent routes
         enable = operation_type == "ADD"
-        action_verb = "Enabling" if enable else "Disabling"
-
-        self.logger.info(
-            f"[Iter {iteration}] {action_verb} network groups matching '{network_group_regex}'"
+        toggle_error = (
+            self._toggle_network_groups(network_group_regex, enable, iteration)
+            if agent_routes is None
+            else await self._toggle_agent_routes(agent_routes, enable, iteration)
         )
-
-        if not self.ixia:
-            return {
-                "passed": False,
-                "message": "IXIA client not available. Cannot perform toggle operation.",
-            }
-        ixia = self.ixia
-
-        try:
-            ixia.activate_deactivate_bgp_prefix(
-                active=enable,
-                network_group_name_regex=network_group_regex,
-            )
-            self.logger.info(
-                f"[Iter {iteration}] Successfully toggled network groups (active={enable})"
-            )
-        except Exception as e:
-            return {
-                "passed": False,
-                "message": f"Toggle failed: {e}",
-            }
+        if toggle_error:
+            return {"passed": False, "message": toggle_error}
 
         # Step 3: Wait for routes to converge
         self.logger.info(
@@ -379,6 +445,54 @@ class RouteConvergenceTimeHealthCheck(
             "routes": route_count,
             "message": f"{operation_type} completed in {metrics.total_state_update_time_sec:.3f}s",
         }
+
+    def _toggle_network_groups(
+        self, network_group_regex: t.Optional[str], enable: bool, iteration: int
+    ) -> t.Optional[str]:
+        """Toggle the IXIA network groups; returns an error message on failure."""
+        action_verb = "Enabling" if enable else "Disabling"
+
+        self.logger.info(
+            f"[Iter {iteration}] {action_verb} network groups matching '{network_group_regex}'"
+        )
+
+        if not self.ixia:
+            return "IXIA client not available. Cannot perform toggle operation."
+        ixia = self.ixia
+
+        try:
+            ixia.activate_deactivate_bgp_prefix(
+                active=enable,
+                network_group_name_regex=network_group_regex,
+            )
+            self.logger.info(
+                f"[Iter {iteration}] Successfully toggled network groups (active={enable})"
+            )
+        except Exception as e:
+            return f"Toggle failed: {e}"
+        return None
+
+    async def _toggle_agent_routes(
+        self, agent_routes: AgentRoutes, enable: bool, iteration: int
+    ) -> t.Optional[str]:
+        """Add or delete the agent routes; returns an error message on failure."""
+        self.logger.info(
+            f"[Iter {iteration}] {'Adding' if enable else 'Deleting'} "
+            f"{len(agent_routes.prefixes)} agent routes of client "
+            f"{agent_routes.client_id}"
+        )
+        try:
+            if enable:
+                await self.driver.async_add_unicast_routes(
+                    agent_routes.prefixes, agent_routes.client_id
+                )
+            else:
+                await self.driver.async_delete_unicast_routes(
+                    agent_routes.prefixes, agent_routes.client_id
+                )
+        except Exception as e:
+            return f"Toggle failed: {e}"
+        return None
 
     async def _observe_route_convergence_metrics(
         self,

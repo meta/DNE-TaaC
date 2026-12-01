@@ -916,3 +916,136 @@ class TestRouteConvergenceTimeHealthCheck(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metrics.total_routes_deleted, 74001)
         self.assertEqual(metrics.last_batch_time, "21:01:50.000000")
         self.assertEqual(metrics.completion_batch_time, "21:00:34.000000")
+
+    # =========================================================================
+    # Tests for agent_routes (routes toggled through the FBOSS agent)
+    # =========================================================================
+    AGENT_ROUTES = {
+        "client_id": 800,
+        "network": "2001:db8::/126",
+        "prefix_length": 128,
+        "count": 3,
+    }
+    AGENT_PREFIXES = ("2001:db8::/128", "2001:db8::1/128", "2001:db8::2/128")
+
+    async def test_run_agent_routes_toggles_without_ixia(self):
+        """Agent routes are added first, toggled DELETE then ADD, and removed."""
+        health_check = RouteConvergenceTimeHealthCheck(logger=self.logger, ixia=None)
+        health_check.driver = self.health_check.driver
+        manager = MagicMock()
+        health_check.driver.async_add_unicast_routes = AsyncMock()
+        health_check.driver.async_delete_unicast_routes = AsyncMock()
+        manager.attach_mock(health_check.driver.async_add_unicast_routes, "add")
+        manager.attach_mock(health_check.driver.async_delete_unicast_routes, "delete")
+        health_check.driver.async_run_cmd_on_shell = AsyncMock(
+            side_effect=[
+                "202601011430 14:30:00.000000",
+                "",
+                "METRICS 0 3 1 0.000000 14:30:01.000000 14:30:01.000000 14:30:01.000000",
+                "202601011430 14:30:10.000000",
+                "",
+                "METRICS 3 0 1 0.000000 14:30:12.000000 14:30:12.000000 14:30:12.000000",
+            ]
+        )
+
+        result = await health_check._run(
+            self.device,
+            self.health_check_input,
+            {
+                "agent_routes": self.AGENT_ROUTES,
+                "iterations": 1,
+                "time_threshold": 35,
+                "wait_time_seconds": 0,
+                "expected_route_count": 3,
+            },
+        )
+
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS)
+        self.assertIn("Avg ADD: 2.000s, Avg DELETE: 1.000s", result.message)
+        self.assertEqual(
+            manager.mock_calls,
+            [
+                unittest.mock.call.add(self.AGENT_PREFIXES, 800),
+                unittest.mock.call.delete(self.AGENT_PREFIXES, 800),
+                unittest.mock.call.add(self.AGENT_PREFIXES, 800),
+                unittest.mock.call.delete(self.AGENT_PREFIXES, 800),
+            ],
+        )
+
+    async def test_run_agent_routes_deleted_when_cycles_raise(self):
+        """The routes the check added are deleted even if a cycle raises."""
+        self.health_check.driver.async_add_unicast_routes = AsyncMock()
+        self.health_check.driver.async_delete_unicast_routes = AsyncMock()
+        self.health_check._run_cycles = AsyncMock(side_effect=RuntimeError("boom"))
+
+        with self.assertRaises(RuntimeError):
+            await self.health_check._run(
+                self.device,
+                self.health_check_input,
+                {"agent_routes": self.AGENT_ROUTES},
+            )
+
+        self.health_check.driver.async_delete_unicast_routes.assert_awaited_once_with(
+            self.AGENT_PREFIXES, 800
+        )
+
+    async def test_run_agent_routes_failed_add_is_error_and_cleans_up(self):
+        """A failed initial add is an ERROR, and whatever it programmed is deleted."""
+        self.health_check.driver.async_add_unicast_routes = AsyncMock(
+            side_effect=Exception("thrift timeout")
+        )
+        self.health_check.driver.async_delete_unicast_routes = AsyncMock()
+        self.health_check._run_cycles = AsyncMock()
+
+        result = await self.health_check._run(
+            self.device,
+            self.health_check_input,
+            {"agent_routes": self.AGENT_ROUTES},
+        )
+
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.ERROR)
+        self.assertIn("Failed to add the agent routes: thrift timeout", result.message)
+        self.health_check._run_cycles.assert_not_awaited()
+        self.health_check.driver.async_delete_unicast_routes.assert_awaited_once_with(
+            self.AGENT_PREFIXES, 800
+        )
+
+    async def test_run_agent_routes_too_many_for_network_is_error(self):
+        """A network too small for `count` is a config error, not a toggle."""
+        self.health_check.driver.async_add_unicast_routes = AsyncMock()
+
+        result = await self.health_check._run(
+            self.device,
+            self.health_check_input,
+            {"agent_routes": {**self.AGENT_ROUTES, "count": 5}},
+        )
+
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.ERROR)
+        self.assertIn("Invalid agent_routes", result.message)
+        self.health_check.driver.async_add_unicast_routes.assert_not_awaited()
+
+    async def test_run_single_operation_agent_route_toggle_failure(self):
+        """A failed agent route update fails the operation like an IXIA one."""
+        self.health_check.driver.async_run_cmd_on_shell = AsyncMock(
+            return_value="202601011430 14:30:00.000000"
+        )
+        self.health_check.driver.async_delete_unicast_routes = AsyncMock(
+            side_effect=Exception("PERMISSION DENIED")
+        )
+
+        result = await self.health_check._run_single_operation(
+            operation_type="DELETE",
+            network_group_regex=None,
+            time_threshold=35,
+            wait_time_seconds=0,
+            log_file="/var/facebook/logs/wedge_agent.log",
+            start_time_file="/tmp/toggle_start_time",
+            iteration=1,
+            agent_routes=RouteConvergenceTimeHealthCheck._parse_agent_routes(
+                self.AGENT_ROUTES
+            ),
+        )
+
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["message"], "Toggle failed: PERMISSION DENIED")
+        self.mock_ixia.activate_deactivate_bgp_prefix.assert_not_called()

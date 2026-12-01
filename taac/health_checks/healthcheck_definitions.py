@@ -2892,27 +2892,37 @@ def create_l2_entry_threshold_check(
 
 
 def create_route_convergence_time_check(
-    network_group_regex: str,
+    network_group_regex: str | None,
     iterations: int = 5,
     time_threshold: int = 35,
     wait_time_seconds: int = 60,
     expected_route_count: int | None = None,
     observation_timeout_seconds: int = 15,
     observation_poll_interval_seconds: float = 1,
+    agent_routes: t.Mapping[str, t.Any] | None = None,
 ) -> PointInTimeHealthCheck:
     """ROUTE_CONVERGENCE_TIME_CHECK — DELETE/ADD-cycle BGP convergence check.
 
     Performs `iterations` DELETE→ADD cycles via IXIA toggles and analyzes
     wedge_agent.log to assert each operation completes within `time_threshold` s.
+    With `agent_routes` ({"client_id", "network", "prefix_length", "count"}),
+    the cycles add and delete those routes through the FBOSS agent instead of
+    toggling the IXIA network groups matching `network_group_regex`.
     """
-    check_params = {
-        "network_group_regex": network_group_regex,
-        "iterations": iterations,
-        "time_threshold": time_threshold,
-        "wait_time_seconds": wait_time_seconds,
-        "observation_timeout_seconds": observation_timeout_seconds,
-        "observation_poll_interval_seconds": observation_poll_interval_seconds,
-    }
+    check_params: t.Dict[str, t.Any] = {}
+    if network_group_regex is not None:
+        check_params["network_group_regex"] = network_group_regex
+    check_params.update(
+        {
+            "iterations": iterations,
+            "time_threshold": time_threshold,
+            "wait_time_seconds": wait_time_seconds,
+            "observation_timeout_seconds": observation_timeout_seconds,
+            "observation_poll_interval_seconds": observation_poll_interval_seconds,
+        }
+    )
+    if agent_routes is not None:
+        check_params["agent_routes"] = dict(agent_routes)
     if expected_route_count is not None:
         check_params["expected_route_count"] = expected_route_count
     return PointInTimeHealthCheck(

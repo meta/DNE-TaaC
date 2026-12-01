@@ -1064,6 +1064,41 @@ def create_eos_bgp_prefix_list_task(
     )
 
 
+def create_program_agent_routes_task(
+    hostname: str,
+    prefixes: t.List[str],
+    client_id: int,
+    action: str,
+    set_outer_hostname: bool = False,
+) -> Task:
+    """Add or delete drop routes of route client `client_id` through FBOSS agent thrift.
+
+    Args:
+        hostname: Device to program (always serialized into params dict)
+        prefixes: Route prefixes, e.g. ["2001:db8::/64"]
+        client_id: FBOSS route ClientID that owns the routes
+        action: "add" or "delete"
+        set_outer_hostname: If True, also set Task.hostname (the outer Thrift field).
+
+    Returns:
+        Task object running `program_agent_routes`
+    """
+    return Task(
+        task_name="program_agent_routes",
+        hostname=hostname if set_outer_hostname else None,
+        params=Params(
+            json_params=json.dumps(
+                {
+                    "hostname": hostname,
+                    "client_id": client_id,
+                    "prefixes": prefixes,
+                    "action": action,
+                }
+            )
+        ),
+    )
+
+
 def create_run_commands_on_shell_task(
     hostname: str,
     cmds: t.List[str],

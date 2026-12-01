@@ -10,7 +10,7 @@ reservation (run with --skip-basset-reservation).
 Classes of tests:
     - Snake tests (SNAK_002..019)                  <-- implemented below
     - Interface flaps (INTF_001..006)              <-- implemented below
-    - Process restart & crash simulation (PRCS)    (TODO)
+    - Process restart & crash simulation (PRCS)    <-- implemented below
     - L2/NDP/ARP hardening (LNAR)                  (TODO)
     - Thrift hardening (THRF)                      (TODO)
     - CPU queue: Generic FE + BE (CPUQ)            (TODO)
@@ -20,6 +20,20 @@ Classes of tests:
 """
 
 from ixia.ixia import types as ixia_types
+from taac.health_checks.healthcheck_definitions import (
+    create_bgp_session_establish_check,
+    create_port_state_check,
+)
+from taac.playbooks.playbook_definitions import (
+    BGP_RESTART_SERVICE_CHECK,
+    create_gtsw_service_restart_nbr_uplink_flap_playbook,
+    create_gtsw_warmboot_nbr_uplink_flap_playbook,
+    get_critical_services_single_box_playbooks,
+    QSFP_SERVICE_RESTART_SERVICE_CHECK,
+)
+from taac.testconfigs.fboss_solution_tests.fboss_bgp_and_platform_hardening_conveyor import (
+    test_config_for_bgp_and_fboss_platform_hardening_in_conveyor,
+)
 from taac.testconfigs.fboss_solution_tests.test_config_for_2_ixia_bgp_and_fboss_platform_hardening_in_conveyor import (
     test_config_for_2_ixia_bgp_and_fboss_platform_hardening_in_conveyor,
 )
@@ -187,6 +201,177 @@ KODIAK3X_INTERFACE_FLAP_TEST_CONFIG = (
 
 
 # ===========================================================================
+# Process restart & crash simulation (PRCS)
+# ===========================================================================
+# Single-DUT service lifecycle cases from the critical-services builder, so
+# every case runs its own iteration count and all are enabled: 15x agent /
+# hw_agent coldboot and agent / sw_agent / hw_agent crash (PRCS_008..012), 25x
+# for the remaining restarts, crashes, paired restarts and qsfp_service
+# warmboot combinations. Open/R cases (PRCS_007 / 016) are not applicable.
+# PRCS_011 is the fboss_sw_agent crash and PRCS_022 the qsfp_service + agent
+# warmboot. The induced-ECMP-2 peers are only used by the ECMP overload
+# playbooks; left configured they would never establish and hold bgpd to the
+# full EoR timer after every ungraceful restart.
+_KODIAK3X_PRCS_15X_PLAYBOOKS = {
+    "test_agent_coldboot",
+    "test_fboss_hw_agent_0_coldboot",
+    "test_agent_crash",
+    "test_fboss_sw_agent_crash",
+    "test_fboss_hw_agent_0_crash",
+}
+_KODIAK3X_PRCS_25X_PLAYBOOKS = {
+    "test_agent_warmboot",
+    "test_fboss_sw_agent_warmboot",
+    "test_agent_warmboot_wedge_and_sw_agent",
+    "test_bgpd_restart",
+    "test_qsfp_service_restart",
+    "test_fsdb_restart",
+    "test_bgpd_crash",
+    "test_qsfp_service_crash",
+    "test_fsdb_crash",
+    "test_qsfp_service_warmboot_and_agent_coldboot",
+    "test_qsfp_service_and_agent_warmboot",
+    "test_qsfp_service_warmboot_and_tx_flap",
+    "test_qsfp_service_warmboot_and_reset",
+    "test_bgpd_and_fsdb_restart",
+    "test_agent_and_fsdb_restart",
+    "test_agent_and_qsfp_service_restart",
+}
+
+
+def _kodiak3x_prcs_playbooks(
+    iteration: int, names: set[str]
+) -> list[taac_types.Playbook]:
+    return [
+        playbook
+        for playbook in get_critical_services_single_box_playbooks(
+            iteration=iteration,
+            ixia_rogue_ic_parent_network_v6=kodiak3x.KODIAK3X_IXIA_ROGUE_IC_PARENT_NETWORK_V6,
+            ixia_rogue_ic_parent_network_v4=kodiak3x.KODIAK3X_IXIA_ROGUE_IC_PARENT_NETWORK_V4,
+        )
+        if playbook.name in names
+    ]
+
+
+KODIAK3X_PROCESS_RESTART_TEST_CONFIG = (
+    test_config_for_bgp_and_fboss_platform_hardening_in_conveyor(
+        test_config_name="KODIAK3X_PROCESS_RESTART_TEST_CONFIG",
+        **_KODIAK3X_HARDENING_PARAMS,
+        configure_induced_ecmp_2_peers=False,
+        playbooks=_kodiak3x_prcs_playbooks(25, _KODIAK3X_PRCS_25X_PLAYBOOKS)
+        + _kodiak3x_prcs_playbooks(15, _KODIAK3X_PRCS_15X_PLAYBOOKS),
+    )
+)
+
+
+# PRCS_017..020 / 025: DUT1 warmboot / qsfp_service restart / bgpd restart while
+# neighbour DUT2 rapid-flaps its links toward DUT1. The 72B and 9000B variants
+# pin the conveyor's L3 traffic items to one frame size; every playbook sets an
+# override because they share one IXIA session.
+_KODIAK3X_L3_TRAFFIC_ITEMS = [
+    f"{kodiak3x.KODIAK3X_DUT1_DEVICE_NAME.upper()}_{suffix}"
+    for suffix in (
+        "V6_LAYER3_TRAFFIC_DOWNLINK_AND_UPLINK",
+        "V6_DIRECTIONAL_TRAFFIC_BETWEEN_DOWNLINK_AND_UPLINK",
+        "V4_DIRECTIONAL_TRAFFIC_BETWEEN_DOWNLINK_AND_UPLINK",
+    )
+]
+_FRAME_SIZE_72_TO_9000 = ixia_types.FrameSize(
+    type=ixia_types.FrameSizeType.RANDOM,
+    random_min=72,
+    random_max=9000,
+)
+
+
+def _kodiak3x_frame_size_override(
+    frame_size: ixia_types.FrameSize,
+) -> dict[str, taac_types.TrafficItemSettings]:
+    return {
+        name: taac_types.TrafficItemSettings(frame_size_settings=frame_size)
+        for name in _KODIAK3X_L3_TRAFFIC_ITEMS
+    }
+
+
+_KODIAK3X_NBR_FLAP_ARGS = {
+    "nbr_device_name": kodiak3x.KODIAK3X_NBR_FLAP_DEVICE_NAME,
+    "iteration": kodiak3x.KODIAK3X_NBR_FLAP_PLAYBOOK_ITERATIONS,
+    "nbr_uplink_neighbor_pattern": kodiak3x.KODIAK3X_NBR_UPLINK_NEIGHBOR_PATTERN,
+    "per_iteration_flap_sec": kodiak3x.KODIAK3X_NBR_FLAP_PER_ITERATION_SEC,
+    "longevity_sec": kodiak3x.KODIAK3X_NBR_FLAP_LONGEVITY_SEC,
+}
+
+_KODIAK3X_PROCESS_RESTART_NBR_FLAP_BASE = (
+    test_config_for_bgp_and_fboss_platform_hardening_in_conveyor(
+        test_config_name="KODIAK3X_PROCESS_RESTART_NBR_FLAP_TEST_CONFIG",
+        **_KODIAK3X_HARDENING_PARAMS,
+        configure_induced_ecmp_2_peers=False,
+        playbooks=[
+            *(
+                create_gtsw_warmboot_nbr_uplink_flap_playbook(
+                    **_KODIAK3X_NBR_FLAP_ARGS,
+                    playbook_name=playbook_name,
+                    traffic_items_to_configure=_kodiak3x_frame_size_override(
+                        frame_size
+                    ),
+                )
+                for playbook_name, frame_size in (
+                    ("test_warmboot_nbr_uplink_flap", _FRAME_SIZE_72_TO_9000),
+                    (
+                        "test_warmboot_nbr_uplink_flap_72b",
+                        ixia_types.FrameSize(
+                            type=ixia_types.FrameSizeType.FIXED, fixed_size=72
+                        ),
+                    ),
+                    (
+                        "test_warmboot_nbr_uplink_flap_9000b",
+                        ixia_types.FrameSize(
+                            type=ixia_types.FrameSizeType.FIXED, fixed_size=9000
+                        ),
+                    ),
+                )
+            ),
+            create_gtsw_service_restart_nbr_uplink_flap_playbook(
+                **_KODIAK3X_NBR_FLAP_ARGS,
+                playbook_name="test_qsfp_restart_nbr_uplink_flap",
+                service=taac_types.Service.QSFP_SERVICE,
+                restart_service_check=QSFP_SERVICE_RESTART_SERVICE_CHECK,
+                convergence_services=[
+                    taac_types.Service.QSFP_SERVICE,
+                    taac_types.Service.AGENT,
+                    taac_types.Service.BGP,
+                ],
+                service_label="qsfp_service",
+                extra_post_flap_checks=[create_port_state_check()],
+                traffic_items_to_configure=_kodiak3x_frame_size_override(
+                    _FRAME_SIZE_72_TO_9000
+                ),
+            ),
+            create_gtsw_service_restart_nbr_uplink_flap_playbook(
+                **_KODIAK3X_NBR_FLAP_ARGS,
+                playbook_name="test_bgp_restart_nbr_uplink_flap",
+                service=taac_types.Service.BGP,
+                restart_service_check=BGP_RESTART_SERVICE_CHECK,
+                convergence_services=[taac_types.Service.BGP, taac_types.Service.AGENT],
+                service_label="bgpd",
+                extra_post_flap_checks=[create_bgp_session_establish_check()],
+                traffic_items_to_configure=_kodiak3x_frame_size_override(
+                    _FRAME_SIZE_72_TO_9000
+                ),
+            ),
+        ],
+    )
+)
+# DUT2 joins as a non-DUT endpoint: it is flapped and health-checked, but the
+# runner only iterates DUT endpoints, so the playbooks run once against DUT1.
+KODIAK3X_PROCESS_RESTART_NBR_FLAP_TEST_CONFIG = _KODIAK3X_PROCESS_RESTART_NBR_FLAP_BASE(
+    endpoints=[
+        *_KODIAK3X_PROCESS_RESTART_NBR_FLAP_BASE.endpoints,
+        taac_types.Endpoint(name=kodiak3x.KODIAK3X_NBR_FLAP_DEVICE_NAME, dut=False),
+    ]
+)
+
+
+# ===========================================================================
 # Registry
 # ===========================================================================
 # The one symbol testconfigs/internal imports from this module; append each
@@ -195,4 +380,6 @@ KODIAK3X_TEST_CONFIGS = [
     KODIAK3X_SNAKE_800G_TEST_CONFIG,
     KODIAK3X_SNAKE_400G_TEST_CONFIG,
     KODIAK3X_INTERFACE_FLAP_TEST_CONFIG,
+    KODIAK3X_PROCESS_RESTART_TEST_CONFIG,
+    KODIAK3X_PROCESS_RESTART_NBR_FLAP_TEST_CONFIG,
 ]

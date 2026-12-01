@@ -116,6 +116,13 @@ _PLAYBOOK_EXPECTED_RESTARTED_SERVICES = {
     + ["openr"],
     "test_hardening_of_mac_overload_with_agent_churn": WEDGE_AGENT_BINDS_TO_CASCADE
     + ["openr"],
+    # Disruption + neighbour uplink-flap playbooks
+    # (create_gtsw_*_nbr_uplink_flap_playbook).
+    "test_warmboot_nbr_uplink_flap": WEDGE_AGENT_BINDS_TO_CASCADE + ["openr"],
+    "test_warmboot_nbr_uplink_flap_72b": WEDGE_AGENT_BINDS_TO_CASCADE + ["openr"],
+    "test_warmboot_nbr_uplink_flap_9000b": WEDGE_AGENT_BINDS_TO_CASCADE + ["openr"],
+    "test_qsfp_restart_nbr_uplink_flap": ["qsfp_service"],
+    "test_bgp_restart_nbr_uplink_flap": ["bgpd"],
 }
 
 # This can be narrower than the restart allowlist: a dependent service may be

@@ -153,3 +153,14 @@ KODIAK3X_NBR_FLAP_DEVICE_NAME = KODIAK3X_DUT2_DEVICE_NAME
 KODIAK3X_NBR_FLAP_PORTS = ["eth1/9/1", "eth1/10/1", "eth1/11/1", "eth1/12/1"]
 KODIAK3X_UPLINK_FLAP_ITERATIONS = 50
 KODIAK3X_UPLINK_FLAP_INTERVAL_S = 8
+
+# ===========================================================================
+# Process restart & crash simulation (PRCS)
+# ===========================================================================
+# PRCS_017..020 / 025: DUT1 disruption followed by DUT2 flapping its links
+# toward DUT1, three passes of a 600s flap budget plus a 300s settle. DUT2's
+# links are selected at run time from its LLDP table by DUT1's system name.
+KODIAK3X_NBR_UPLINK_NEIGHBOR_PATTERN = f"{KODIAK3X_DUT1_DEVICE_NAME.split('.')[0]}*"
+KODIAK3X_NBR_FLAP_PLAYBOOK_ITERATIONS = 3
+KODIAK3X_NBR_FLAP_PER_ITERATION_SEC = 600 // KODIAK3X_NBR_FLAP_PLAYBOOK_ITERATIONS
+KODIAK3X_NBR_FLAP_LONGEVITY_SEC = 300

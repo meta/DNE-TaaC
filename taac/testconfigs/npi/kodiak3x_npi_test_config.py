@@ -14,7 +14,7 @@ Classes of tests:
     - L2/NDP/ARP hardening (LNAR)                  <-- implemented below
     - Thrift hardening (THRF)                      <-- implemented below
     - CPU queue: Generic FE + BE (CPUQ)            <-- implemented below
-    - BGP hardening (BGPH)                         (TODO)
+    - BGP hardening (BGPH)                         <-- implemented below
     - DLB and ECMP hardening (DLEH)                (TODO)
     - LAG                                          (TODO)
 """
@@ -45,6 +45,9 @@ from taac.testconfigs.npi.cpu_queue_test_config import (
 )
 from taac.testconfigs.npi.thrift_hardening_test_config import (
     create_npi_thrift_hardening_test_config,
+)
+from taac.testconfigs.routing.factories.bgp_dc_chronos_node import (
+    build_bgp_dc_test_config,
 )
 from taac.testconfigs.snake.test_test_config import (
     gen_snake_test_config,
@@ -558,6 +561,36 @@ KODIAK3X_CPU_QUEUE_TEST_CONFIG = create_npi_cpu_queue_test_config(
 
 
 # ===========================================================================
+# BGP hardening (BGPH_001..013)
+# ===========================================================================
+# DUT1 BGP-DC longevity suite at the default NPI timing profile: the ten
+# chronos longevity playbooks plus the extended local-pref churn, bgpd crash
+# and NDP device-group toggle cases.
+KODIAK3X_BGP_HARDENING_TEST_CONFIG = build_bgp_dc_test_config(
+    test_config_name="KODIAK3X_BGP_HARDENING_TEST_CONFIG",
+    **_KODIAK3X_HARDENING_PARAMS,
+    ixia_rogue_interface=kodiak3x.KODIAK3X_IXIA_ROGUE_INTERFACE,
+    basset_pool="",
+    include_extended_bgp_hardening_playbooks=True,
+    playbooks_selected=[
+        "test_longevity_prefix_flap_all_prefixes",
+        "test_longevity_activate_deactivate_all_prefixes",
+        "test_bgp_longevity_local_pref_churn",
+        "test_longevity_session_flap_all_prefixes",
+        "test_longevity_prefix_flap_all_prefixes_plus_bgp_restart",
+        "test_longevity_session_flap_all_prefixes_plus_bgp_restart",
+        "test_longevity_rogue_prefix_session_enable",
+        "test_longevity_no_prefix_no_session_flap",
+        "test_longevity_continuous_toggle_device_group",
+        "test_longevity_frequent_best_path_computation",
+        "test_longevity_cold_start_with_prefix_and_session_oscillations",
+        "test_bgp_longevity_bgpd_crash",
+        "test_bgp_longevity_ndp_device_group_toggle",
+    ],
+)
+
+
+# ===========================================================================
 # Registry
 # ===========================================================================
 # The one symbol testconfigs/internal imports from this module; append each
@@ -571,4 +604,5 @@ KODIAK3X_TEST_CONFIGS = [
     KODIAK3X_L2_NDP_ARP_HARDENING_TEST_CONFIG,
     KODIAK3X_THRIFT_HARDENING_TEST_CONFIG,
     KODIAK3X_CPU_QUEUE_TEST_CONFIG,
+    KODIAK3X_BGP_HARDENING_TEST_CONFIG,
 ]

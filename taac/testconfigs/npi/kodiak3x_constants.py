@@ -65,6 +65,7 @@ KODIAK3X_ROGUE_PEER_COUNT = 8
 KODIAK3X_REMOTE_DOWNLINK_AS_4BYTE = 7001
 KODIAK3X_REMOTE_UPLINK_AS_4BYTE = 4260310998
 KODIAK3X_REMOTE_ROGUE_AS_4BYTE = 2500
+KODIAK3X_REMOTE_AS_4_BYTE_STEP = 1
 KODIAK3X_IS_UPLINK_PEER_CONFED = "False"
 KODIAK3X_IS_DOWNLINK_PEER_CONFED = "False"
 KODIAK3X_IS_ROGUE_PEER_CONFED = "False"
@@ -164,3 +165,18 @@ KODIAK3X_NBR_UPLINK_NEIGHBOR_PATTERN = f"{KODIAK3X_DUT1_DEVICE_NAME.split('.')[0
 KODIAK3X_NBR_FLAP_PLAYBOOK_ITERATIONS = 3
 KODIAK3X_NBR_FLAP_PER_ITERATION_SEC = 600 // KODIAK3X_NBR_FLAP_PLAYBOOK_ITERATIONS
 KODIAK3X_NBR_FLAP_LONGEVITY_SEC = 300
+
+# ===========================================================================
+# Thrift hardening (THRF_001..006)
+# ===========================================================================
+# Services the postcheck ServiceRestartHealthCheck monitors. Open/R is not run
+# on this platform (PRCS_007 / 016 are not applicable).
+# TODO(kodiak3x): confirm against the services the Kodiak3X image runs.
+KODIAK3X_SERVICE_RESTART_SERVICES = [
+    "bgpd",
+    "fboss_hw_agent@0",
+    "fboss_sw_agent",
+    "fsdb",
+    "qsfp_service",
+    "wedge_agent",
+]

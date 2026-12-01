@@ -12,7 +12,7 @@ Classes of tests:
     - Interface flaps (INTF_001..006)              <-- implemented below
     - Process restart & crash simulation (PRCS)    <-- implemented below
     - L2/NDP/ARP hardening (LNAR)                  <-- implemented below
-    - Thrift hardening (THRF)                      (TODO)
+    - Thrift hardening (THRF)                      <-- implemented below
     - CPU queue: Generic FE + BE (CPUQ)            (TODO)
     - BGP hardening (BGPH)                         (TODO)
     - DLB and ECMP hardening (DLEH)                (TODO)
@@ -39,6 +39,9 @@ from taac.testconfigs.fboss_solution_tests.test_config_for_2_ixia_bgp_and_fboss_
 )
 from taac.testconfigs.npi import (  # oss-rewrite-touch
     kodiak3x_constants as kodiak3x,
+)
+from taac.testconfigs.npi.thrift_hardening_test_config import (
+    create_npi_thrift_hardening_test_config,
 )
 from taac.testconfigs.snake.test_test_config import (
     gen_snake_test_config,
@@ -397,6 +400,59 @@ KODIAK3X_L2_NDP_ARP_HARDENING_TEST_CONFIG = (
 
 
 # ===========================================================================
+# Thrift hardening (THRF_001..006)
+# ===========================================================================
+# DUT1: kitchen-sink thrift get/set for 1hr, a 4hr thrift-stress + qsfp flap
+# baseline, and 1hr wedge_agent / bgpd / qsfp_service / fsdb restart variants
+# at a 5 minute cadence. The factory falls back to the dne.test pool for an
+# empty `basset_pool`, so the pool is cleared on the built config. The live
+# netwhoami platform assertion is skipped until DUT1 is in inventory.
+KODIAK3X_THRIFT_HARDENING_TEST_CONFIG = create_npi_thrift_hardening_test_config(
+    test_config_name="KODIAK3X_THRIFT_HARDENING_TEST_CONFIG",
+    device_name=kodiak3x.KODIAK3X_DUT1_DEVICE_NAME,
+    local_mac_address=kodiak3x.KODIAK3X_DUT1_LOCAL_MAC_ADDRESS,
+    ixia_downlink_interface=kodiak3x.KODIAK3X_IXIA_DOWNLINK_INTERFACE,
+    ixia_uplink_interface=kodiak3x.KODIAK3X_IXIA_UPLINK_INTERFACE,
+    peergroup_uplink_mimic_v6=kodiak3x.KODIAK3X_PEERGROUP_UPLINK_MIMIC_V6,
+    peergroup_uplink_mimic_v4=kodiak3x.KODIAK3X_PEERGROUP_UPLINK_MIMIC_V4,
+    peergroup_downlink_mimic_v6=kodiak3x.KODIAK3X_PEERGROUP_DOWNLINK_MIMIC_V6,
+    peergroup_downlink_mimic_v4=kodiak3x.KODIAK3X_PEERGROUP_DOWNLINK_MIMIC_V4,
+    route_map_uplink_ingress=kodiak3x.KODIAK3X_ROUTE_MAP_UPLINK_INGRESS,
+    route_map_uplink_egress=kodiak3x.KODIAK3X_ROUTE_MAP_UPLINK_EGRESS,
+    route_map_downlink_ingress=kodiak3x.KODIAK3X_ROUTE_MAP_DOWNLINK_INGRESS,
+    route_map_downlink_egress=kodiak3x.KODIAK3X_ROUTE_MAP_DOWNLINK_EGRESS,
+    ixia_downlink_ic_parent_network_v6=kodiak3x.KODIAK3X_IXIA_DOWNLINK_IC_PARENT_NETWORK_V6,
+    ixia_uplink_ic_parent_network_v6=kodiak3x.KODIAK3X_IXIA_UPLINK_IC_PARENT_NETWORK_V6,
+    ixia_downlink_ic_parent_network_v4=kodiak3x.KODIAK3X_IXIA_DOWNLINK_IC_PARENT_NETWORK_V4,
+    ixia_uplink_ic_parent_network_v4=kodiak3x.KODIAK3X_IXIA_UPLINK_IC_PARENT_NETWORK_V4,
+    unique_prefix_limit=kodiak3x.KODIAK3X_BGP_PREFIX_LIMIT,
+    per_peer_max_route_limit=kodiak3x.KODIAK3X_PER_PEER_MAX_ROUTE_LIMIT,
+    downlink_peer_count=kodiak3x.KODIAK3X_DOWNLINK_PEER_COUNT,
+    uplink_peer_count=kodiak3x.KODIAK3X_UPLINK_PEER_COUNT,
+    remote_uplink_as_4byte=kodiak3x.KODIAK3X_REMOTE_UPLINK_AS_4BYTE,
+    remote_downlink_as_4byte=kodiak3x.KODIAK3X_REMOTE_DOWNLINK_AS_4BYTE,
+    remote_as_4_byte_step=kodiak3x.KODIAK3X_REMOTE_AS_4_BYTE_STEP,
+    is_uplink_peer_confed=kodiak3x.KODIAK3X_IS_UPLINK_PEER_CONFED,
+    is_downlink_peer_confed=kodiak3x.KODIAK3X_IS_DOWNLINK_PEER_CONFED,
+    ixia_downlink_prefix_count_v6=kodiak3x.KODIAK3X_IXIA_DOWNLINK_PREFIX_COUNT_V6,
+    ixia_uplink_prefix_count_v6=kodiak3x.KODIAK3X_IXIA_UPLINK_PREFIX_COUNT_V6,
+    ixia_downlink_prefix_count_v4=kodiak3x.KODIAK3X_IXIA_DOWNLINK_PREFIX_COUNT_V4,
+    ixia_uplink_prefix_count_v4=kodiak3x.KODIAK3X_IXIA_UPLINK_PREFIX_COUNT_V4,
+    ixia_downlink_communities=kodiak3x.KODIAK3X_IXIA_DOWNLINK_COMMUNITIES,
+    ixia_uplink_communities=kodiak3x.KODIAK3X_IXIA_UPLINK_COMMUNITIES,
+    uplink_peer_tag=kodiak3x.KODIAK3X_UPLINK_PEER_TAG,
+    downlink_peer_tag=kodiak3x.KODIAK3X_DOWNLINK_PEER_TAG,
+    test_duration_s=4 * 60 * 60,
+    restart_test_duration_s=60 * 60,
+    restart_period_s=300,
+    include_kitchen_sink=True,
+    kitchen_sink_test_duration_s=60 * 60,
+    service_restart_services=kodiak3x.KODIAK3X_SERVICE_RESTART_SERVICES,
+    skip_platform_assert=True,
+)(basset_pool="")
+
+
+# ===========================================================================
 # Registry
 # ===========================================================================
 # The one symbol testconfigs/internal imports from this module; append each
@@ -408,4 +464,5 @@ KODIAK3X_TEST_CONFIGS = [
     KODIAK3X_PROCESS_RESTART_TEST_CONFIG,
     KODIAK3X_PROCESS_RESTART_NBR_FLAP_TEST_CONFIG,
     KODIAK3X_L2_NDP_ARP_HARDENING_TEST_CONFIG,
+    KODIAK3X_THRIFT_HARDENING_TEST_CONFIG,
 ]

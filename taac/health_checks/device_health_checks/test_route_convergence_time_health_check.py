@@ -1,6 +1,10 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 # pyre-unsafe
+import asyncio
+import os
+import shutil
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -107,6 +111,24 @@ class TestRouteConvergenceTimeHealthCheck(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.total_routes_deleted, 5000)
         self.assertEqual(result.num_batches, 10)
         self.assertAlmostEqual(result.total_state_update_time_sec, 8.5, places=4)
+
+    def test_parse_awk_output_completion_time(self):
+        """Test parsing the batch that reached the expected route count."""
+        output = (
+            "METRICS 40002 0 5 87.136000 15:33:07.292000 15:34:34.428000 "
+            "15:33:14.608000"
+        )
+        result = self.health_check._parse_awk_output(output, "ADD")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.last_batch_time, "15:34:34.428000")
+        self.assertEqual(result.completion_batch_time, "15:33:14.608000")
+
+    def test_parse_awk_output_completion_not_reached(self):
+        """Test a '-' completion field leaves the completion time empty."""
+        output = "METRICS 500 0 1 0.000000 14:30:05.000000 14:30:05.000000 -"
+        result = self.health_check._parse_awk_output(output, "ADD")
+        self.assertIsNotNone(result)
+        self.assertEqual(result.completion_batch_time, "")
 
     # =========================================================================
     # Tests for _run (async)
@@ -694,3 +716,203 @@ class TestRouteConvergenceTimeHealthCheck(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertIsNone(metrics)
+
+    # =========================================================================
+    # Tests for ending the measurement at the expected route count
+    # =========================================================================
+    async def test_run_single_operation_ignores_adds_after_expected_count(self):
+        """Trailing 1-route adds after the expected count must not end the window.
+
+        Mirrors R51 test_non_contiguous_coldboot_64 on fsw004.p001.f01.qzd1:
+        40000 BGP routes were installed by 15:33:14.608, then two Open/R
+        1-route adds at 15:34:34 were reported as a 94.486s ADD.
+        """
+        self.health_check.driver.async_run_cmd_on_shell = AsyncMock(
+            side_effect=[
+                "202611191532 15:32:59.942000",
+                "",
+                "METRICS 40002 0 5 87.136000 15:33:07.292000 15:34:34.428000 "
+                "15:33:14.608000",
+            ]
+        )
+
+        result = await self.health_check._run_single_operation(
+            operation_type="ADD",
+            network_group_regex=".*NON_CONTIGUOUS.*",
+            time_threshold=90,
+            wait_time_seconds=0,
+            log_file="/var/facebook/logs/wedge_agent.log",
+            start_time_file="/tmp/toggle_start_time",
+            iteration=1,
+            expected_route_count=40000,
+            observation_timeout_seconds=0,
+        )
+
+        self.assertTrue(result["passed"])
+        self.assertAlmostEqual(result["time"], 14.666, places=3)
+        self.assertEqual(result["routes"], 40002)
+
+    async def test_run_single_operation_without_expected_count_uses_last_batch(self):
+        """Without an expected count the window still ends at the last batch."""
+        self.health_check.driver.async_run_cmd_on_shell = AsyncMock(
+            side_effect=[
+                "202611191532 15:32:59.942000",
+                "",
+                "METRICS 40002 0 5 87.136000 15:33:07.292000 15:34:34.428000 -",
+            ]
+        )
+
+        result = await self.health_check._run_single_operation(
+            operation_type="ADD",
+            network_group_regex=".*NON_CONTIGUOUS.*",
+            time_threshold=90,
+            wait_time_seconds=0,
+            log_file="/var/facebook/logs/wedge_agent.log",
+            start_time_file="/tmp/toggle_start_time",
+            iteration=1,
+        )
+
+        self.assertFalse(result["passed"])
+        self.assertIn("94.486s > 90s", result["message"])
+
+    async def test_get_route_convergence_metrics_targets_remaining_count_per_file(
+        self,
+    ):
+        """Each file is asked for the count still missing after earlier files."""
+        self.health_check.driver.async_run_cmd_on_shell = AsyncMock(
+            side_effect=[
+                # Archive: 30000 of 40000 routes, target not reached
+                "METRICS 30000 0 2 3.000000 10:00:01.000000 10:00:04.000000 -",
+                # Live log: reaches the remaining 10000, then a trailing add
+                "METRICS 10001 0 2 70.000000 10:00:05.000000 10:01:15.000000 "
+                "10:00:05.000000",
+            ]
+        )
+
+        metrics = await self.health_check._get_route_convergence_metrics(
+            log_files=[
+                "/var/facebook/logs/fboss/archive/wedge_agent.log-202601011000.gz",
+                "/var/facebook/logs/wedge_agent.log",
+            ],
+            operation_type="ADD",
+            start_time_str="10:00:00",
+            time_threshold=90,
+            expected_route_count=40000,
+        )
+
+        cmds = [
+            call.args[0]
+            for call in self.health_check.driver.async_run_cmd_on_shell.await_args_list
+        ]
+        self.assertIn('-v target="40000"', cmds[0])
+        self.assertIn('-v target="10000"', cmds[1])
+        self.assertIsNotNone(metrics)
+        self.assertEqual(metrics.total_routes_added, 40001)
+        self.assertEqual(metrics.last_batch_time, "10:01:15.000000")
+        self.assertEqual(metrics.completion_batch_time, "10:00:05.000000")
+
+    def test_merge_metrics_keeps_earlier_completion(self):
+        """A completion reached in an earlier file is kept after merging."""
+        base = RouteConvergenceMetrics(
+            total_routes_added=1000,
+            num_batches=1,
+            first_batch_time="10:00:00.100000",
+            last_batch_time="10:00:00.100000",
+            completion_batch_time="10:00:00.100000",
+        )
+        extra = RouteConvergenceMetrics(
+            total_routes_added=1,
+            num_batches=1,
+            first_batch_time="10:01:20.000000",
+            last_batch_time="10:01:20.000000",
+        )
+
+        merged = self.health_check._merge_metrics(base, extra)
+
+        self.assertEqual(merged.last_batch_time, "10:01:20.000000")
+        self.assertEqual(merged.completion_batch_time, "10:00:00.100000")
+
+    async def _run_awk_on_log(self, lines: list[str], build_cmd) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = os.path.join(tmp, "wedge_agent.log")
+            with open(log_file, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            proc = await asyncio.create_subprocess_shell(
+                build_cmd(log_file), stdout=asyncio.subprocess.PIPE
+            )
+            out, _ = await proc.communicate()
+        return out.decode()
+
+    async def test_add_awk_command_reports_completion_batch(self):
+        """Run the real ADD AWK pipeline on R51 wedge_agent.log lines."""
+        if shutil.which("awk") is None or shutil.which("zcat") is None:
+            self.skipTest("awk/zcat not available")
+        prefix = "RouteUpdateWrapper.cpp:139]"
+        lines = [
+            f"I1119 15:32:58.100000 1 {prefix} Routes added: 7 Routes deleted: 0",
+            f"I1119 15:33:07.292000 1 {prefix} Routes added: 4354 Routes deleted: 0",
+            f"I1119 15:33:10.372000 1 {prefix} Routes added: 15324 Routes deleted: 0",
+            f"I1119 15:33:14.608000 1 {prefix} Routes added: 20322 Routes deleted: 0",
+            f"I1119 15:34:34.026000 1 {prefix} Routes added: 1 Routes deleted: 0",
+            f"I1119 15:34:34.428000 1 {prefix} Routes added: 1 Routes deleted: 0",
+        ]
+
+        out = await self._run_awk_on_log(
+            lines,
+            lambda log_file: self.health_check._build_add_awk_command(
+                log_file, "15:32:59.942000", 90, target_route_count=40000
+            ),
+        )
+        metrics = self.health_check._parse_awk_output(out, "ADD")
+
+        self.assertIsNotNone(metrics)
+        self.assertEqual(metrics.total_routes_added, 40002)
+        self.assertEqual(metrics.num_batches, 5)
+        self.assertEqual(metrics.last_batch_time, "15:34:34.428000")
+        self.assertEqual(metrics.completion_batch_time, "15:33:14.608000")
+
+    async def test_add_awk_command_without_target_reports_no_completion(self):
+        """Without a target the real ADD AWK pipeline reports '-'."""
+        if shutil.which("awk") is None or shutil.which("zcat") is None:
+            self.skipTest("awk/zcat not available")
+        prefix = "RouteUpdateWrapper.cpp:139]"
+        lines = [
+            f"I1119 15:33:07.292000 1 {prefix} Routes added: 4354 Routes deleted: 0",
+            f"I1119 15:34:34.428000 1 {prefix} Routes added: 1 Routes deleted: 0",
+        ]
+
+        out = await self._run_awk_on_log(
+            lines,
+            lambda log_file: self.health_check._build_add_awk_command(
+                log_file, "15:32:59.942000", 90
+            ),
+        )
+        metrics = self.health_check._parse_awk_output(out, "ADD")
+
+        self.assertIsNotNone(metrics)
+        self.assertEqual(metrics.last_batch_time, "15:34:34.428000")
+        self.assertEqual(metrics.completion_batch_time, "")
+
+    async def test_delete_awk_command_reports_completion_batch(self):
+        """Run the real DELETE AWK pipeline with a trailing 1-route delete."""
+        if shutil.which("awk") is None or shutil.which("zcat") is None:
+            self.skipTest("awk/zcat not available")
+        prefix = "RouteUpdateWrapper.cpp:139]"
+        lines = [
+            f"I1119 21:00:30.000000 1 {prefix} Routes added: 0 Routes deleted: 37000",
+            f"I1119 21:00:34.000000 1 {prefix} Routes added: 0 Routes deleted: 37000",
+            f"I1119 21:01:50.000000 1 {prefix} Routes added: 0 Routes deleted: 1",
+        ]
+
+        out = await self._run_awk_on_log(
+            lines,
+            lambda log_file: self.health_check._build_delete_awk_command(
+                log_file, "21:00:20.000000", 90, target_route_count=74000
+            ),
+        )
+        metrics = self.health_check._parse_awk_output(out, "DELETE")
+
+        self.assertIsNotNone(metrics)
+        self.assertEqual(metrics.total_routes_deleted, 74001)
+        self.assertEqual(metrics.last_batch_time, "21:01:50.000000")
+        self.assertEqual(metrics.completion_batch_time, "21:00:34.000000")

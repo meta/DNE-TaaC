@@ -26,6 +26,9 @@ class RouteConvergenceMetrics:
     total_state_update_time_sec: float = 0.0
     first_batch_time: str = ""
     last_batch_time: str = ""
+    # Batch at which the operation's cumulative route count first reached the
+    # expected route count; empty when no count is expected or it was not reached.
+    completion_batch_time: str = ""
 
 
 class RouteConvergenceTimeHealthCheck(
@@ -350,8 +353,11 @@ class RouteConvergenceTimeHealthCheck(
                 ),
             }
 
+        # RouteUpdateWrapper lines carry no client, so later unrelated adds or
+        # deletes (e.g. Open/R background churn) must not extend the window.
+        end_batch_time = metrics.completion_batch_time or metrics.last_batch_time
         metrics.total_state_update_time_sec = self._elapsed_seconds(
-            start_time_str, metrics.last_batch_time
+            start_time_str, end_batch_time
         )
 
         if metrics.total_state_update_time_sec > time_threshold:
@@ -397,6 +403,7 @@ class RouteConvergenceTimeHealthCheck(
                 start_time_str=start_time_str,
                 time_threshold=time_threshold,
                 start_stamp=start_stamp,
+                expected_route_count=expected_route_count,
             )
             route_count = self._route_count(latest_metrics, operation_type)
             if latest_metrics is not None and (
@@ -514,6 +521,7 @@ class RouteConvergenceTimeHealthCheck(
         start_time_str: t.Optional[str],
         time_threshold: int,
         start_stamp: t.Optional[str] = None,
+        expected_route_count: t.Optional[int] = None,
     ) -> t.Optional[RouteConvergenceMetrics]:
         """
         Parse the given log files and calculate route convergence metrics.
@@ -530,6 +538,9 @@ class RouteConvergenceTimeHealthCheck(
             operation_type: "ADD" or "DELETE"
             start_time_str: Optional HH:MM:SS string to filter logs from
             time_threshold: Time threshold for display in output
+            expected_route_count: Optional route count that completes the
+                operation; each file is asked for the batch that reaches the
+                count still missing after the earlier files.
 
         Returns:
             RouteConvergenceMetrics object, or None if no operations found in
@@ -538,6 +549,13 @@ class RouteConvergenceTimeHealthCheck(
         aggregated: t.Optional[RouteConvergenceMetrics] = None
 
         for log_file in log_files:
+            target_route_count = None
+            if expected_route_count is not None:
+                target_route_count = max(
+                    expected_route_count
+                    - self._route_count(aggregated, operation_type),
+                    0,
+                )
             # The driver selects a file stream for Classic/NSPAWN and a
             # service journal for native NetOS. FBOSS messages retain their
             # glog timestamps, so the AWK parser remains common.
@@ -552,6 +570,7 @@ class RouteConvergenceTimeHealthCheck(
                     start_time_str,
                     time_threshold,
                     log_source_command=log_source_command,
+                    target_route_count=target_route_count,
                 )
             else:
                 cmd = self._build_delete_awk_command(
@@ -559,6 +578,7 @@ class RouteConvergenceTimeHealthCheck(
                     start_time_str,
                     time_threshold,
                     log_source_command=log_source_command,
+                    target_route_count=target_route_count,
                 )
 
             # pyrefly: ignore [missing-attribute]
@@ -590,19 +610,23 @@ class RouteConvergenceTimeHealthCheck(
         start_time_str: t.Optional[str],
         time_threshold: int,
         log_source_command: t.Optional[str] = None,
+        target_route_count: t.Optional[int] = None,
     ) -> str:
         """
         Build AWK command for ADD operation analysis.
 
         Parses RouteUpdateWrapper.cpp for route counts and SwSwitch.cpp for timing.
-        Only counts batches where routes_added > 0.
+        Only counts batches where routes_added > 0. With a positive
+        `target_route_count`, also reports the batch whose cumulative count
+        first reaches it ("-" when not reached).
         """
         start_time = start_time_str or "00:00:00"
+        target = target_route_count or 0
 
         source_command = log_source_command or self._default_log_source_command(
             log_file
         )
-        return f"""{source_command} | awk -v start="{start_time}" -v threshold="{time_threshold}" '
+        return f"""{source_command} | awk -v start="{start_time}" -v threshold="{time_threshold}" -v target="{target}" '
 function time_to_sec(t) {{
     split(t, a, ":");
     split(a[3], b, ".");
@@ -610,7 +634,7 @@ function time_to_sec(t) {{
 }}
 BEGIN {{
     total_added=0; total_deleted=0; batches=0;
-    first_ts=""; last_ts=""; start_sec=time_to_sec(start)
+    first_ts=""; last_ts=""; done_ts=""; start_sec=time_to_sec(start)
 }}
 /RouteUpdateWrapper.cpp.*Routes added:/ {{
     if (match($0, /[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\\.[0-9]+/)) {{
@@ -623,7 +647,8 @@ BEGIN {{
                     batches++;
                     if (first_ts == "") first_ts = ts;
                     last_ts = ts;
-                    total_added += added
+                    total_added += added;
+                    if (target > 0 && done_ts == "" && total_added >= target) done_ts = ts
                 }}
             }}
             if (match($0, /Routes deleted: [0-9]+/)) {{
@@ -636,7 +661,7 @@ BEGIN {{
 END {{
     if (batches > 0) {{
         wall_clock_time = time_to_sec(last_ts) - time_to_sec(first_ts);
-        printf "METRICS %d %d %d %.6f %s %s\\n", total_added, total_deleted, batches, wall_clock_time, first_ts, last_ts
+        printf "METRICS %d %d %d %.6f %s %s %s\\n", total_added, total_deleted, batches, wall_clock_time, first_ts, last_ts, (done_ts == "" ? "-" : done_ts)
     }} else {{
         print "NONE"
     }}
@@ -648,19 +673,23 @@ END {{
         start_time_str: t.Optional[str],
         time_threshold: int,
         log_source_command: t.Optional[str] = None,
+        target_route_count: t.Optional[int] = None,
     ) -> str:
         """
         Build AWK command for DELETE operation analysis.
 
         Parses RouteUpdateWrapper.cpp for route counts and SwSwitch.cpp for timing.
-        Only counts batches where routes_deleted > 0.
+        Only counts batches where routes_deleted > 0. With a positive
+        `target_route_count`, also reports the batch whose cumulative count
+        first reaches it ("-" when not reached).
         """
         start_time = start_time_str or "00:00:00"
+        target = target_route_count or 0
 
         source_command = log_source_command or self._default_log_source_command(
             log_file
         )
-        return f"""{source_command} | awk -v start="{start_time}" -v threshold="{time_threshold}" '
+        return f"""{source_command} | awk -v start="{start_time}" -v threshold="{time_threshold}" -v target="{target}" '
 function time_to_sec(t) {{
     split(t, a, ":");
     split(a[3], b, ".");
@@ -668,7 +697,7 @@ function time_to_sec(t) {{
 }}
 BEGIN {{
     total_added=0; total_deleted=0; batches=0;
-    first_ts=""; last_ts=""; start_sec=time_to_sec(start)
+    first_ts=""; last_ts=""; done_ts=""; start_sec=time_to_sec(start)
 }}
 /RouteUpdateWrapper.cpp.*Routes added:/ {{
     if (match($0, /[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\\.[0-9]+/)) {{
@@ -681,7 +710,8 @@ BEGIN {{
                     batches++;
                     if (first_ts == "") first_ts = ts;
                     last_ts = ts;
-                    total_deleted += deleted
+                    total_deleted += deleted;
+                    if (target > 0 && done_ts == "" && total_deleted >= target) done_ts = ts
                 }}
             }}
             if (match($0, /Routes added: [0-9]+/)) {{
@@ -694,7 +724,7 @@ BEGIN {{
 END {{
     if (batches > 0) {{
         wall_clock_time = time_to_sec(last_ts) - time_to_sec(first_ts);
-        printf "METRICS %d %d %d %.6f %s %s\\n", total_added, total_deleted, batches, wall_clock_time, first_ts, last_ts
+        printf "METRICS %d %d %d %.6f %s %s %s\\n", total_added, total_deleted, batches, wall_clock_time, first_ts, last_ts, (done_ts == "" ? "-" : done_ts)
     }} else {{
         print "NONE"
     }}
@@ -707,7 +737,7 @@ END {{
         Parse the AWK command output into RouteConvergenceMetrics.
 
         Expected format:
-            METRICS <added> <deleted> <batches> <time_sec> <first_ts> <last_ts>
+            METRICS <added> <deleted> <batches> <time_sec> <first_ts> <last_ts> [<completion_ts>|-]
             or
             NONE
 
@@ -726,6 +756,7 @@ END {{
         try:
             parts = output.split()
             if len(parts) >= 7:
+                completion = parts[7] if len(parts) >= 8 and parts[7] != "-" else ""
                 return RouteConvergenceMetrics(
                     total_routes_added=int(parts[1]),
                     total_routes_deleted=int(parts[2]),
@@ -733,6 +764,7 @@ END {{
                     total_state_update_time_sec=float(parts[4]),
                     first_batch_time=parts[5],
                     last_batch_time=parts[6],
+                    completion_batch_time=completion,
                 )
         except (ValueError, IndexError) as e:
             self.logger.warning(f"Failed to parse AWK output: {output}, error: {e}")
@@ -841,4 +873,7 @@ END {{
             total_state_update_time_sec=wall,
             first_batch_time=first,
             last_batch_time=last,
+            completion_batch_time=(
+                base.completion_batch_time or extra.completion_batch_time
+            ),
         )

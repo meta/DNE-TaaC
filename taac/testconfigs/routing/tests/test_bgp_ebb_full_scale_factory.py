@@ -1568,10 +1568,12 @@ class GatewayGateScopeTest(unittest.TestCase):
     def test_state_guard_matches_registered_scale(self) -> None:
         for name, config in self.gated.items():
             with self.subTest(config=name):
-                self.assertEqual(
-                    name in _FY27_CANARY_NAMES,
-                    bool(_state_guard_tasks(config)),
-                )
+                guards = _state_guard_tasks(config)
+                if name in _FY27_CANARY_NAMES:
+                    self.assertIn(("setup", "routing_component_snapshot"), guards)
+                    self.assertIn(("teardown", "routing_component_restore"), guards)
+                else:
+                    self.assertEqual([("setup", "state_guard_arm")], guards)
 
 
 _STATE_GUARD_ACTIONS = frozenset(
@@ -2419,10 +2421,13 @@ class EbbFy27SupportedNonUgFactoryTest(unittest.TestCase):
         pre_ixia = [
             task for task in self.config.setup_tasks or [] if not task.ixia_needed
         ]
-        self.assertEqual(setup, [action(task) for task in pre_ixia[: len(setup)]])
         self.assertEqual(
-            ["interface_config_restore", "routing_component_restore"],
-            [action(task) for task in (self.config.teardown_tasks or [])[-2:]],
+            ["verify_openr_standalone_link"] * 2 + setup,
+            [action(task) for task in pre_ixia[: len(setup) + 2]],
+        )
+        self.assertEqual(
+            "routing_component_restore",
+            action((self.config.teardown_tasks or [])[-1]),
         )
 
     def test_cases_build_in_non_ug_selection_order(self) -> None:
@@ -2880,12 +2885,157 @@ class NrqebScopedRestoreRegistrationsTest(unittest.TestCase):
                         for p in teardown
                         if p.get("action") == "interface_config_restore"
                     ]
-                    self.assertEqual(2, len(restores))
-                    self.assertTrue(
-                        all(
-                            p["incremental"]
-                            and p["expected_channel_group"] == 100300 + number
-                            for p in restores
-                        )
+                    self.assertEqual([], restores)
+
+
+class StandingOpenRFullScaleTest(unittest.TestCase):
+    def test_nrq_pairs_only_read_the_owned_standing_link(self) -> None:
+        expected = {
+            6: (7, "Ethernet3/1/1", 100306, 100, 100),
+            7: (6, "Ethernet3/2/1", 100307, 63, 100),
+            8: (9, "Ethernet3/1/1", 100308, 63, 100),
+            9: (8, "Ethernet3/2/1", 100309, 100, 100),
+        }
+        for n, (partner, interface, poc, ug, non_ug) in expected.items():
+            dut, helper = f"nrqeb{n:03d}.ash6", f"nrqeb{partner:03d}.ash6"
+            for variant, count in (("UG", ug), ("NO_UG", non_ug)):
+                config = getattr(
+                    cicd_ebb_int_tc,
+                    f"NRQEB{n:03d}_STAGE1_FULL_SCALE_TEST_CONFIG_{variant}",
+                )
+                with self.subTest(config=config.name):
+                    self._assert_lifecycle(config, dut, helper, interface, poc, count)
+        config = adhoc_fibagent_qualification_traffic.NRQEB009_EBB16_FIBAGENT_QUALIFICATION_TRAFFIC_UG_ADHOC
+        self._assert_lifecycle(
+            config, "nrqeb009.ash6", "nrqeb008.ash6", "Ethernet3/2/1", 100309, 63
+        )
+
+    def _assert_lifecycle(
+        self,
+        config: taac_types.TestConfig,
+        dut: str,
+        helper: str,
+        interface: str,
+        poc: int,
+        count: int,
+    ) -> None:
+        self.assertIn(TESTBED_ISOLATION_BYPASS_TAG, config.tags or [])
+        setup = list(config.setup_tasks or [])
+        teardown = list(config.teardown_tasks or [])
+        link_checks, arm = setup[:2], setup[2]
+        self.assertEqual([dut, helper], [task.hostname for task in link_checks])
+        for task, peer in zip(link_checks, (helper, dut), strict=True):
+            params = _json_params(task.params)
+            self.assertEqual("eos_compiler_lifecycle", task.task_name)
+            self.assertFalse(task.ixia_needed)
+            self.assertEqual("verify_openr_standalone_link", params["action"])
+            self.assertEqual(
+                (peer, interface, poc),
+                (
+                    params["peer_hostname"],
+                    params["interface"],
+                    params["port_channel_id"],
+                ),
+            )
+        self.assertEqual("eos_compiler_lifecycle", arm.task_name)
+        self.assertEqual(dut, arm.hostname)
+        self.assertFalse(arm.ixia_needed)
+        arm_params = _json_params(arm.params)
+        self.assertEqual("state_guard_arm", arm_params["action"])
+        self.assertEqual(
+            [
+                {
+                    "kind": "standing_openr",
+                    "operation_id": _json_params(task.params)["operation_id"],
+                }
+                for task in link_checks
+            ],
+            arm_params["snapshots"],
+        )
+        self._assert_no_link_mutations((*setup[2:], *teardown), dut)
+        (inject,) = [
+            _json_params(task.params)
+            for task in setup
+            if task.task_name == "openr_route_action"
+        ]
+        (withdraw,) = [
+            _json_params(task.params)
+            for task in teardown
+            if task.task_name == "openr_route_action"
+        ]
+        self.assertEqual(inject.pop("action"), "inject")
+        self.assertEqual(withdraw.pop("action"), "delete")
+        self.assertEqual(inject, withdraw)
+        self.assertEqual(count, inject["count"])
+        self.assertEqual(dut, inject["hostname"])
+        self.assertEqual(f"po{poc}", inject["local_link"]["ifName"])
+
+    def test_characteristics_keep_isolation_bypass_and_no_standing_mutations(
+        self,
+    ) -> None:
+        configs = [
+            value
+            for name, value in vars(cicd_ebb_int_tc).items()
+            if name.startswith(tuple(f"NRQEB{i:03d}_SC" for i in range(6, 10)))
+            and isinstance(value, taac_types.TestConfig)
+        ]
+        self.assertEqual(8, len(configs))
+        for config in configs:
+            with self.subTest(config=config.name):
+                self.assertIn(TESTBED_ISOLATION_BYPASS_TAG, config.tags or [])
+                self._assert_no_link_mutations(
+                    (*(config.setup_tasks or ()), *(config.teardown_tasks or ())),
+                    next(ep.name for ep in config.endpoints if ep.dut),
+                )
+
+    def _assert_no_link_mutations(
+        self, tasks: t.Iterable[taac_types.Task], dut: str
+    ) -> None:
+        for task in tasks:
+            params = _json_params(task.params)
+            self.assertLessEqual(
+                {
+                    host
+                    for host in (
+                        task.hostname,
+                        params.get("hostname"),
+                        params.get("device_name"),
                     )
-                    self.assertEqual(1, sum(p["hostname"] == dut for p in restores))
+                    if host
+                },
+                {dut},
+            )
+            self.assertNotIn(
+                task.task_name, {"backup_running_config", "restore_running_config"}
+            )
+            self.assertNotIn(
+                params.get("action"),
+                {
+                    "interface_config_snapshot",
+                    "interface_config_restore",
+                },
+            )
+            if params.get("action") in {"physical_apply", "physical_restore"}:
+                self.assertTrue(params.get("scoped_interface_restore"), task)
+            self.assertFalse(params.get("restore_from_backup"))
+            if params.get("action") == "routing_component_snapshot":
+                scope = params["routing_config_scope"]
+                self.assertTrue(scope["interfaces"])
+                self.assertTrue(
+                    all(
+                        name.startswith(("Ethernet3/35/", "Ethernet3/36/"))
+                        for name in scope["interfaces"]
+                    )
+                )
+            if params.get("action") == "routing_component_snapshot":
+                # Protected names are deny-list metadata, not write targets.
+                params["routing_config_scope"].pop("protected_interfaces", None)
+            if task.task_name != "openr_route_action":
+                serialized = json.dumps(params).lower()
+                for forbidden in (
+                    "ethernet3/1/1",
+                    "ethernet3/2/1",
+                    "port-channel10030",
+                    "configure replace",
+                ):
+                    self.assertNotIn(forbidden, serialized)

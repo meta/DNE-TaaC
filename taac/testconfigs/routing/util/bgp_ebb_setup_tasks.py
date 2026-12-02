@@ -653,18 +653,11 @@ def _get_legacy_openr_setup_tasks(
     profile: BgpPlusPlusProfile,
     openr_standalone_link: OpenRStandaloneLink | None = None,
 ) -> t.List[Task]:
-    """
-    Configure OpenR Port-Channel and inject routes if profile requires it.
+    """Verify the standing link before injecting routes on its owner.
 
-    Only runs when profile is BGP_PLUS_PLUS_WITH_OPEN_R.
-
-    Args:
-        device_name: Device hostname
-        profile: BGP++ profile
-        openr_standalone_link: Owned OpenR link and its reserved helper endpoint
-
-    Returns:
-        List of Task objects for OpenR setup (empty if not needed)
+    Only runs with the BGP_PLUS_PLUS_WITH_OPEN_R profile. Physical inventory
+    supplies both endpoints; this workload does not configure or reserve the
+    helper.
     """
     if profile != BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R:
         return []
@@ -1399,7 +1392,12 @@ def get_common_setup_tasks(
         assert ixia_interface_mimic_bgp_mon is not None, (
             "include_bgp_mon=True requires ixia_interface_mimic_bgp_mon"
         )
-    setup_tasks: t.List[Task] = []
+    standalone_tasks = _get_legacy_openr_setup_tasks(
+        device_name=device_name,
+        profile=profile,
+        openr_standalone_link=openr_standalone_link,
+    )
+    setup_tasks = [task for task in standalone_tasks if not task.ixia_needed]
 
     # Disable BgpTcpdump daemon before any setup
     # This daemon is not needed for conveyor testing and can interfere.
@@ -1480,13 +1478,7 @@ def get_common_setup_tasks(
     )
 
     # 5. OpenR setup (conditional on profile)
-    setup_tasks.extend(
-        _get_legacy_openr_setup_tasks(
-            device_name=device_name,
-            profile=profile,
-            openr_standalone_link=openr_standalone_link,
-        )
-    )
+    setup_tasks.extend(task for task in standalone_tasks if task.ixia_needed)
 
     # 6. Flush iptables
     setup_tasks.extend(_get_iptables_flush_tasks(device_name=device_name))
@@ -1743,7 +1735,12 @@ def get_update_packing_setup_tasks(  # noqa: C901
     if ebgp_peer_count == 0 and ibgp_peer_count == 0:
         raise ValueError("at least one IXIA peer count must be positive")
 
-    setup_tasks: t.List[Task] = []
+    standalone_tasks = _get_legacy_openr_setup_tasks(
+        device_name=device_name,
+        profile=profile,
+        openr_standalone_link=openr_standalone_link,
+    )
+    setup_tasks = [task for task in standalone_tasks if not task.ixia_needed]
 
     # Disable BgpTcpdump daemon before any setup
     # This daemon is not needed for conveyor testing and can interfere.
@@ -2024,13 +2021,7 @@ def get_update_packing_setup_tasks(  # noqa: C901
         )
 
     # 6. OpenR setup (conditional on profile)
-    setup_tasks.extend(
-        _get_legacy_openr_setup_tasks(
-            device_name=device_name,
-            profile=profile,
-            openr_standalone_link=openr_standalone_link,
-        )
-    )
+    setup_tasks.extend(task for task in standalone_tasks if task.ixia_needed)
 
     # 7. Flush iptables
     setup_tasks.extend(_get_iptables_flush_tasks(device_name=device_name))

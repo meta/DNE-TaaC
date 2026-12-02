@@ -10,10 +10,14 @@ import typing as t
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from taac.abstractions.physical_inventory import (
+    get_openr_standalone_interface_claims,
+    openr_standalone_claim_hostname,
+    PhysicalInventory,
+)
 from taac.abstractions.topology.model import (
     OpenRInjectionPlan,
     OpenRMode,
-    OpenRStandaloneEndpoint,
     OpenRStandaloneLink,
 )
 from taac.constants import (
@@ -24,6 +28,7 @@ from taac.constants import (
 )
 from taac.task_definitions import (
     create_configure_bgpcpp_startup_task,
+    create_eos_compiler_lifecycle_task,
     create_openr_route_action_task,
     create_run_commands_on_shell_task,
 )
@@ -455,20 +460,9 @@ class EbbScopedRoutingConfigParams(t.TypedDict, total=False):
 def ebb_scoped_routing_config(
     inventory: object, interfaces: t.Iterable[str], bgp_asn: int
 ) -> EbbScopedRoutingConfigParams:
-    reciprocal = getattr(inventory, "reciprocal_openr_link", None)
-    if reciprocal is None:
+    protected = standing_openr_interfaces(inventory)
+    if not protected:
         return {}
-    owned = getattr(inventory, "openr_standalone_link", None)
-    if not isinstance(owned, OpenRStandaloneLink) or not isinstance(
-        reciprocal, OpenRStandaloneLink
-    ):
-        raise ValueError("Scoped EOS restore requires both modeled Open/R links")
-    protected = {
-        owned.owner.member_interface,
-        owned.interface_name,
-        reciprocal.helper.member_interface,
-        reciprocal.interface_name,
-    }
     names = list(dict.fromkeys(interfaces))
     overlap = protected.intersection(names)
     if overlap:
@@ -484,41 +478,55 @@ def ebb_scoped_routing_config(
     }
 
 
-def _openr_port_channel_command(
-    link: OpenRStandaloneLink,
-    endpoint: OpenRStandaloneEndpoint,
-    peer: OpenRStandaloneEndpoint,
-) -> str:
-    return (
-        "configure\n"
-        f"default interface {endpoint.member_interface}\n"
-        "!\n"
-        f"interface {link.interface_name}\n"
-        f"description OPENR_STANDALONE_TO_{peer.hostname}\n"
-        "load-interval 5\n"
-        "mtu 9192\n"
-        "no switchport\n"
-        f"ip address {endpoint.ipv4_cidr}\n"
-        f"ipv6 address {endpoint.ipv6_cidr}\n"
-        f"ipv6 address {endpoint.link_local_cidr} link-local\n"
-        "ipv6 nd ra disabled\n"
-        "!\n"
-        f"interface {endpoint.member_interface}\n"
-        "no shutdown\n"
-        "mtu 9000\n"
-        f"speed {link.speed}\n"
-        "no switchport\n"
-        "ipv6 enable\n"
-        "ipv6 address auto-config\n"
-        "ipv6 nd ra rx accept default-route\n"
-        f"channel-group {link.port_channel_id} mode active\n"
-        "end"
+def standing_openr_interfaces(inventory: object) -> frozenset[str]:
+    name = getattr(inventory, "device_name", None)
+    if not isinstance(name, str):
+        return frozenset()
+    claims = get_openr_standalone_interface_claims(
+        inventory if isinstance(inventory, PhysicalInventory) else None
     )
+    return claims.get(openr_standalone_claim_hostname(name), frozenset())
+
+
+def get_persistent_openr_link_checks(link: OpenRStandaloneLink) -> list[Task]:
+    checks = [
+        create_eos_compiler_lifecycle_task(
+            hostname=endpoint.hostname,
+            action="verify_openr_standalone_link",
+            operation_id=f"standing_openr:{link.port_channel_id}:{endpoint.hostname}",
+            peer_hostname=peer.hostname,
+            interface=endpoint.member_interface,
+            port_channel_id=link.port_channel_id,
+            ipv4_cidr=endpoint.ipv4_cidr,
+            ipv6_cidr=endpoint.ipv6_cidr,
+            link_local_cidr=endpoint.link_local_cidr,
+        )
+        for endpoint, peer in ((link.owner, link.helper), (link.helper, link.owner))
+    ]
+    # On a failed preflight, the existing runner contract skips DUT task
+    # teardown for unarmed setup. Reservation and IXIA cleanup stay separate.
+    return [
+        *checks,
+        create_eos_compiler_lifecycle_task(
+            hostname=link.owner.hostname,
+            action="state_guard_arm",
+            operation_id=f"standing_openr:{link.port_channel_id}:armed",
+            snapshots=[
+                {
+                    "kind": "standing_openr",
+                    "operation_id": f"standing_openr:{link.port_channel_id}:{endpoint.hostname}",
+                }
+                for endpoint in (link.owner, link.helper)
+            ],
+        ),
+    ]
 
 
 def get_openr_standalone_setup_tasks(
     link: OpenRStandaloneLink,
     injection: OpenRInjectionPlan | None = None,
+    *,
+    check_persistent_link: bool = True,
 ) -> list[Task]:
     """Render the standardized EOS standalone link and KvStore sequence.
 
@@ -537,17 +545,7 @@ def get_openr_standalone_setup_tasks(
     """
     plan = injection or DEFAULT_OPENR_STANDALONE_INJECTION
     return [
-        create_run_commands_on_shell_task(
-            hostname=endpoint.hostname,
-            cmds=[_openr_port_channel_command(link, endpoint, peer)],
-            set_outer_hostname=True,
-            ixia_needed=True,
-        )
-        for endpoint, peer in (
-            (link.helper, link.owner),
-            (link.owner, link.helper),
-        )
-    ] + [
+        *(get_persistent_openr_link_checks(link) if check_persistent_link else ()),
         create_openr_route_action_task(
             device_name=link.owner.hostname,
             action=OpenRRouteAction.INJECT.value,
@@ -559,7 +557,7 @@ def get_openr_standalone_setup_tasks(
             step=plan.step,
             ixia_needed=True,
             set_outer_hostname=True,
-        )
+        ),
     ]
 
 
@@ -575,9 +573,8 @@ def get_openr_standalone_teardown_tasks(
 
     This renderer does not itself delete every injected KvStore key. The
     withdrawal task carries no ``delete_count``, so the runtime applies its
-    own default, and the effective cleanup boundary remains the Open/R daemon
-    stop plus the port-channel teardown below. That behavior predates the
-    scale parameterization and is deliberately unchanged by it.
+    own default. Open/R daemon stop remains the effective cleanup boundary;
+    the standing member and port-channel are not run-owned configuration.
 
     Args:
         link: Owner/helper standalone link to tear down.
@@ -598,27 +595,6 @@ def get_openr_standalone_teardown_tasks(
         ixia_needed=True,
         set_outer_hostname=True,
     )
-    link_cleanup = []
-    for endpoint in (link.owner, link.helper):
-        link_cleanup.append(
-            create_run_commands_on_shell_task(
-                hostname=endpoint.hostname,
-                cmds=[
-                    "configure\n"
-                    f"interface {endpoint.member_interface}\n"
-                    f"no channel-group {link.port_channel_id}\n"
-                    "no ipv6 nd ra rx accept default-route\n"
-                    "no ipv6 address auto-config\n"
-                    "no ipv6 enable\n"
-                    "!\n"
-                    f"no interface {link.interface_name}\n"
-                    "end"
-                ],
-                set_outer_hostname=True,
-                ixia_needed=True,
-            )
-        )
     return OpenRStandaloneTeardownTasks(
-        route_withdrawal=route_withdrawal,
-        link_cleanup=tuple(link_cleanup),
+        route_withdrawal=route_withdrawal, link_cleanup=()
     )

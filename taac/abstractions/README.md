@@ -354,8 +354,9 @@ lowering path:
 | Field | Consumer role |
 |---|---|
 | `openr_configerator_path` | Deployment task that symlinks the OpenR config into `/etc/openr_config` on the DUT. |
-| `openr_standalone_link.owner` | Port-Channel configuration on the owner DUT; admin-up on the owner-side member. |
-| `openr_standalone_link.helper` | Far-side member bring-up on the peer DUT so the Port-Channel is operational. The helper does NOT run OpenR. |
+| `openr_standalone_link.owner` | Owns one port-channel and the synthetic Open/R state for that link. |
+| `openr_standalone_link.helper` | Supplies far-end physical/LACP reachability only; it does not form a real Open/R adjacency on the link. The same device can own a separate link in another job. |
+| `openr_standalone_link` | Both ends are standing lab infrastructure, not owned by the test. Normal qualification verifies the endpoints read-only and never provisions or deconfigures them. |
 | `openr_standalone_link.kv_link(endpoint)` | Adjacency payload used by the standalone synthetic-injection sequence to build `adj:<DUT>`, `adj:<node.*>`, and `prefix:<node.*>` KvStore keys. |
 
 **Reference implementation (EBB BGP++).** The current EOS BGP++ lowering is
@@ -433,10 +434,8 @@ reaches it first.
 Scale parameterization does **not** make teardown delete every injected
 KvStore key, and nothing here should be read as claiming it does. The
 withdrawal task passes no `delete_count`, so the runtime applies its own
-default; the effective cleanup boundary is still stopping the Open/R daemon
-and tearing down the port channel, exactly as before. Making teardown
-withdraw each injected key explicitly is separate work with its own
-behavioral risk, and is deliberately not part of this parameterization.
+default. The effective synthetic-state cleanup boundary is stopping the
+owner's Open/R daemon. Standing links stay configured. This does not change per-key withdrawal.
 
 Two capacity notes, because both have been misapplied to this path:
 
@@ -461,9 +460,17 @@ Framework contract enforced by every consumer of `OpenRStandaloneLink`:
 - **`owner ≠ helper`**, and owner and helper share the same network on
   each address family (`/31` IPv4, `/127` global IPv6, `/64` IPv6
   link-local within `fe80::/10`).
-- **Owner is the authoritative "who may destroy this" field.** Future
-  teardown tasks scope their deconfigure operations to the owner's
-  Port-Channel only; the peer DUT's inventory retains its own link.
+- **A standing link is never job-owned config.** The compiler checks both
+  ends via read-only EOS observations and does not snapshot/restore them as
+  test resources. Where EBB uses a routing-component state guard, it restores
+  the run's IXIA interfaces and routing sections, not the whole running config.
+  Missing or drifted standing state blocks the job; bootstrap and repair are
+  separate, lab-owner-controlled changes.
+  The runtime check verifies device identity, expected active LACP membership,
+  line protocol, and the expected addressing lines. The peer description is
+  not observed cable identity. Lab adoption must separately prove the actual
+  far-end port and LACP peer, speed, MTU, and the complete intended addressing
+  (including absence of unintended extra addresses) at both ends.
 
 Testbed families that use STANDALONE add their own naming conventions
 for `port_channel_id` (e.g. the EBB BAG family's `po1003NN → bag0NN`

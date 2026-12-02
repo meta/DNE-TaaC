@@ -2,6 +2,8 @@
 # pyre-strict
 """DICE physical inventory model and concrete testbed inventories."""
 
+from collections.abc import Iterable
+
 from taac.abstractions.physical_interface_semantics import (
     PhysicalInterfaceProfile,
     PhysicalLinkRate,
@@ -39,6 +41,7 @@ from taac.abstractions.physical_inventory.routing_ebb_testbed import (
     NRQEB009_ASH6,
     NRQEB010_ASH6,
 )
+from taac.abstractions.topology.model import OpenRStandaloneLink
 
 __all__ = (
     "BAG002_SNC1",
@@ -69,3 +72,51 @@ __all__ = (
     "SSW_ELBERT_QZD1",
     "VALID_USAGES",
 )
+
+
+def openr_standalone_claim_hostname(hostname: str) -> str:
+    return (
+        hostname.rstrip(".")
+        .casefold()
+        .removesuffix(".tfbnw.net")
+        .removesuffix(".facebook.com")
+    )
+
+
+def build_openr_standalone_interface_claims(
+    links: Iterable[OpenRStandaloneLink],
+) -> dict[str, frozenset[str]]:
+    """Index both ends of every declared link, including helper-only hosts."""
+    by_host: dict[str, dict[str, OpenRStandaloneLink]] = {}
+    for link in links:
+        owner = openr_standalone_claim_hostname(link.owner.hostname)
+        helper = openr_standalone_claim_hostname(link.helper.hostname)
+        if owner == helper:
+            raise ValueError(f"Standing Open/R endpoints alias the same host: {owner}")
+        for host, endpoint in ((owner, link.owner), (helper, link.helper)):
+            claims = by_host.setdefault(host, {})
+            for interface in (endpoint.member_interface, link.interface_name):
+                previous = claims.setdefault(interface, link)
+                if previous != link:
+                    raise ValueError(
+                        f"Conflicting standing Open/R claim for {host}:{interface}"
+                    )
+    return {host: frozenset(interfaces) for host, interfaces in by_host.items()}
+
+
+def get_openr_standalone_interface_claims(
+    bound_inventory: PhysicalInventory | None = None,
+) -> dict[str, frozenset[str]]:
+    """Project registered owner links plus the explicitly bound inventory."""
+    inventories = [
+        globals()[name]
+        for name in __all__
+        if isinstance(globals()[name], PhysicalInventory)
+    ]
+    if bound_inventory is not None:
+        inventories.append(bound_inventory)
+    return build_openr_standalone_interface_claims(
+        link
+        for inventory in inventories
+        if (link := inventory.openr_standalone_link) is not None
+    )

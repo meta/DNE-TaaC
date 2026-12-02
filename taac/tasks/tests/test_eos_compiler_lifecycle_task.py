@@ -3408,3 +3408,389 @@ end
                         self.assertNotIn("configure replace", commands)
                         self.assertNotIn("configure session", commands)
                         self.assertIn("configure terminal", commands)
+
+
+class StandingOpenRLinkLifecycleTest(TestCase):
+    @staticmethod
+    def _preflight_params() -> dict[str, object]:
+        return {
+            "action": "verify_openr_standalone_link",
+            "operation_id": "standing-openr:007",
+            "hostname": "nrqeb007.ash6",
+            "peer_hostname": "nrqeb006.ash6",
+            "interface": "Ethernet3/2/1",
+            "port_channel_id": 100307,
+            "ipv4_cidr": "192.0.2.1/31",
+            "ipv6_cidr": "2001:db8::1/127",
+            "link_local_cidr": "fe80::1/64",
+        }
+
+    async def test_preflight_timeout_is_not_config_drift(self) -> None:
+        async def slow_read(_command: str) -> None:
+            await asyncio.sleep(0)
+
+        endpoint = "nrqeb007.ash6 Port-Channel100307/Ethernet3/2/1 toward nrqeb006.ash6"
+        for budget, read, expected in (
+            (0, slow_read, "exceeded the 0s preflight deadline"),
+            (
+                60,
+                TimeoutError(),
+                "EOS read timed out before the 60s preflight deadline",
+            ),
+            (
+                60,
+                ConnectionError("FCR read unavailable"),
+                "EOS readback failed (ConnectionError: FCR read unavailable)",
+            ),
+        ):
+            with self.subTest(expected=expected):
+                driver = AsyncMock()
+                driver.async_execute_show_json_on_shell.side_effect = read
+                with (
+                    patch(f"{_MODULE}.async_get_device_driver", return_value=driver),
+                    patch(
+                        f"{_MODULE}._STANDING_OPENR_PREFLIGHT_TIMEOUT_SECONDS", budget
+                    ),
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    await EosCompilerLifecycleTask().run(self._preflight_params())
+                message = str(raised.exception)
+                self.assertIn(endpoint, message)
+                self.assertIn(expected, message)
+                self.assertIn("reachability", message)
+                self.assertNotIn("bootstrap", message)
+                self.assertNotIn("repair", message)
+                self.assertEqual(
+                    [call.async_execute_show_json_on_shell("show hostname | json")],
+                    driver.mock_calls,
+                )
+
+    async def test_preflight_is_read_only_and_fails_closed(self) -> None:
+        params = self._preflight_params()
+        member, channel = "Ethernet3/2/1", "Port-Channel100307"
+        correct = {
+            "activePorts": {member: {}},
+            "inactivePorts": {},
+            "inactiveLag": False,
+        }
+        for identity, state, line_protocol, group, reason in (
+            ("nrqeb007", correct, "up", 100307, ""),
+            ("nrqeb006", correct, "up", 100307, "wrong EOS hostname"),
+            ("nrqeb007", None, "down", 100307, "port-channel is missing"),
+            (
+                "nrqeb007",
+                {"activePorts": {}, "inactiveLag": True},
+                "down",
+                100307,
+                "sole active LACP member",
+            ),
+            (
+                "nrqeb007",
+                {"activePorts": {"Ethernet3/1/1": {}}},
+                "up",
+                100307,
+                "sole active LACP member",
+            ),
+            ("nrqeb007", correct, "down", 100307, "line protocol is not up"),
+            ("nrqeb007", correct, "up", 100306, "channel-group 100307 mode active"),
+        ):
+            with self.subTest(reason=reason):
+                driver = AsyncMock()
+                driver.async_execute_show_json_on_shell.side_effect = [
+                    {"hostname": identity},
+                    {"interfaces": {channel: {"lineProtocolStatus": line_protocol}}},
+                ]
+                driver.async_get_port_channel_detailed_info.return_value = {
+                    "portChannels": {channel: state} if state is not None else {},
+                }
+                driver.async_execute_show_or_configure_cmd_on_shell.side_effect = [
+                    f"interface {member}\n   channel-group {group} mode active",
+                    f"interface {channel}\n   description OPENR_STANDALONE_TO_nrqeb006.ash6\n"
+                    "   no switchport\n   ip address 192.0.2.1/31\n"
+                    "   ipv6 address 2001:db8::1/127\n   ipv6 address fe80::1/64 link-local",
+                ]
+                with patch(
+                    f"{_MODULE}.async_get_device_driver", return_value=driver
+                ) as get_driver:
+                    task = EosCompilerLifecycleTask()
+                    if reason:
+                        with self.assertRaisesRegex(
+                            RuntimeError,
+                            f"nrqeb007.ash6 {channel}/{member}.*{reason}.*will not repair",
+                        ):
+                            await task.run(params)
+                    else:
+                        await task.run(params)
+                    get_driver.assert_awaited_once_with("nrqeb007.ash6")
+                for (
+                    args,
+                    kwargs,
+                ) in (
+                    driver.async_execute_show_or_configure_cmd_on_shell.await_args_list
+                ):
+                    self.assertIn(
+                        args[0],
+                        (
+                            f"show running-config interface {member}",
+                            f"show running-config interface {channel}",
+                        ),
+                    )
+                    self.assertEqual({}, kwargs)
+
+    async def test_failed_standing_preflight_cannot_arm_dut_teardown(self) -> None:
+        params = self._preflight_params()
+        for state in (None, {"activePorts": {}, "inactiveLag": True}):
+            with self.subTest(state=state):
+                driver = AsyncMock()
+                driver.async_execute_show_json_on_shell.return_value = {
+                    "hostname": "nrqeb007"
+                }
+                driver.async_get_port_channel_detailed_info.return_value = {
+                    "portChannels": {}
+                    if state is None
+                    else {"Port-Channel100307": state}
+                }
+                task = EosCompilerLifecycleTask()
+                with patch(f"{_MODULE}.async_get_device_driver", return_value=driver):
+                    with self.assertRaisesRegex(RuntimeError, "failed preflight"):
+                        await task.run(params)
+                    with self.assertRaisesRegex(
+                        RuntimeError, "standing link preflight has not succeeded"
+                    ):
+                        await task.run(
+                            {
+                                "action": "state_guard_arm",
+                                "hostname": "nrqeb007.ash6",
+                                "operation_id": "arm:test",
+                                "snapshots": [
+                                    {
+                                        "kind": "standing_openr",
+                                        "operation_id": params["operation_id"],
+                                    }
+                                ],
+                            }
+                        )
+                self.assertEqual(
+                    [
+                        call.async_execute_show_json_on_shell("show hostname | json"),
+                        call.async_get_port_channel_detailed_info(),
+                    ],
+                    driver.mock_calls,
+                )
+
+
+class StandingOpenRScopedNativePhysicalTest(TestCase):
+    async def test_scoped_physical_restore_preserves_other_interfaces(self) -> None:
+        driver = AsyncMock()
+        target = "Ethernet3/35/1"
+        baseline = lifecycle_module._InterfaceSection(
+            target, "physical", True, ("description IXIA baseline",)
+        )
+        current = lifecycle_module._InterfaceSection(
+            target, "physical", True, ("description IXIA workload",)
+        )
+        apply = {
+            **_physical_params("scoped-native", target),
+            "scoped_interface_restore": True,
+        }
+        restore = {
+            "action": "scoped_physical_restore",
+            "hostname": "dut.example.com",
+            "operations": [{"operation_id": "scoped-native", "interface": target}],
+        }
+        driver.async_execute_show_or_configure_cmd_on_shell.side_effect = [
+            "",
+            _readback(target),
+            "",
+        ]
+        task = EosCompilerLifecycleTask()
+        with (
+            patch(f"{_MODULE}.async_get_device_driver", return_value=driver),
+            patch(
+                f"{_MODULE}._read_interface_sections",
+                side_effect=[(baseline,), (baseline,), (current,), (baseline,)],
+            ) as read,
+            patch(f"{_MODULE}.arista_utils.save_running_config") as whole_snapshot,
+            patch(f"{_MODULE}.arista_utils.restore_running_config") as whole_restore,
+        ):
+            await task.run(
+                {
+                    "action": "scoped_physical_snapshot",
+                    "hostname": "dut.example.com",
+                    "operation_id": "scoped-native",
+                    "interface": target,
+                }
+            )
+            await task.run(apply)
+            await task.run(restore)
+        whole_snapshot.assert_not_called()
+        whole_restore.assert_not_called()
+        self.assertEqual(
+            [call(driver, ((target, "physical"),))] * 4, read.await_args_list
+        )
+        self.assertEqual(
+            f"enable\nconfigure terminal\ndefault interface {target}\ninterface {target}\ndescription IXIA baseline\nend",
+            driver.async_execute_show_or_configure_cmd_on_shell.await_args.args[0],
+        )
+
+    async def test_scoped_physical_restore_continues_after_readback_mismatch(
+        self,
+    ) -> None:
+        first, second = "Ethernet3/35/1", "Ethernet3/35/2"
+        baseline = {
+            target: lifecycle_module._InterfaceSection(
+                target, "physical", True, ("description IXIA baseline",)
+            )
+            for target in (first, second)
+        }
+        workload = {
+            target: lifecycle_module._InterfaceSection(
+                target, "physical", True, ("description IXIA workload",)
+            )
+            for target in (first, second)
+        }
+        for second_matches in (True, False):
+            with self.subTest(second_matches=second_matches):
+                await self._assert_scoped_restore_attempts_both(
+                    first, second, baseline, workload, second_matches
+                )
+
+    async def _assert_scoped_restore_attempts_both(
+        self,
+        first: str,
+        second: str,
+        baseline: dict[str, lifecycle_module._InterfaceSection],
+        workload: dict[str, lifecycle_module._InterfaceSection],
+        second_matches: bool,
+    ) -> None:
+        driver = AsyncMock()
+        cli = driver.async_execute_show_or_configure_cmd_on_shell
+        cli.return_value = ""
+        hostname = "dut.example.com"
+        task = EosCompilerLifecycleTask()
+        operations = [
+            {"operation_id": f"scoped-native:{target}", "interface": target}
+            for target in (first, second)
+        ]
+        second_readback = baseline[second] if second_matches else workload[second]
+        with (
+            patch(f"{_MODULE}.async_get_device_driver", return_value=driver),
+            patch(
+                f"{_MODULE}._read_interface_sections",
+                side_effect=[
+                    (baseline[first],),
+                    (baseline[second],),
+                    (workload[first],),
+                    (workload[first],),
+                    (workload[second],),
+                    (second_readback,),
+                ],
+            ) as read,
+        ):
+            for operation in operations:
+                await task.run(
+                    {
+                        "action": "scoped_physical_snapshot",
+                        "hostname": hostname,
+                        **operation,
+                    }
+                )
+            expected_error = RuntimeError if second_matches else ExceptionGroup
+            with self.assertRaises(expected_error) as raised:
+                await task.run(
+                    {
+                        "action": "scoped_physical_restore",
+                        "hostname": hostname,
+                        "operations": operations,
+                    }
+                )
+        errors = (
+            raised.exception.exceptions
+            if isinstance(raised.exception, ExceptionGroup)
+            else (raised.exception,)
+        )
+        self.assertEqual(
+            [
+                f"Scoped physical restore mismatch for {target}"
+                for target in ((first,) if second_matches else (first, second))
+            ],
+            [str(error) for error in errors],
+        )
+        self.assertEqual(
+            [
+                call(driver, ((target, "physical"),))
+                for target in (first, second, first, first, second, second)
+            ],
+            read.await_args_list,
+        )
+        self.assertEqual(2, cli.await_count)
+        self.assertIn(f"default interface {second}\n", cli.await_args_list[1].args[0])
+
+    async def test_scoped_physical_restore_rechecks_baseline_after_cancellation(
+        self,
+    ) -> None:
+        target = "Ethernet3/35/1"
+        baseline = lifecycle_module._InterfaceSection(
+            target, "physical", True, ("description IXIA baseline",)
+        )
+        workload = lifecycle_module._InterfaceSection(
+            target, "physical", True, ("description IXIA workload",)
+        )
+        writes_started = asyncio.Event()
+        driver = AsyncMock()
+
+        async def write(_command: str) -> str:
+            if not writes_started.is_set():
+                writes_started.set()
+                await asyncio.Future()
+            return ""
+
+        cli = driver.async_execute_show_or_configure_cmd_on_shell
+        cli.side_effect = write
+        task = EosCompilerLifecycleTask()
+        with (
+            patch(f"{_MODULE}.async_get_device_driver", return_value=driver) as acquire,
+            patch(
+                f"{_MODULE}._read_interface_sections",
+                side_effect=[(baseline,), (workload,), (workload,), (baseline,)],
+            ) as read,
+            patch(f"{_MODULE}.arista_utils.restore_running_config") as whole_restore,
+        ):
+            await task.run(
+                {
+                    "action": "scoped_physical_snapshot",
+                    "hostname": "dut.example.com",
+                    "operation_id": "scoped-native",
+                    "interface": target,
+                }
+            )
+            restore = {
+                "action": "scoped_physical_restore",
+                "hostname": "dut.example.com",
+                "operations": [{"operation_id": "scoped-native", "interface": target}],
+            }
+            with self.assertRaisesRegex(
+                RuntimeError, "No matching scoped physical snapshot"
+            ):
+                await task.run({**restore, "hostname": "other-dut.example.com"})
+            acquire.assert_awaited_once_with("dut.example.com")
+            cli.assert_not_awaited()
+
+            running = asyncio.create_task(task.run(restore))
+            try:
+                await asyncio.wait_for(writes_started.wait(), timeout=5)
+                running.cancel("caller cancelled during incremental write")
+                with self.assertRaisesRegex(asyncio.CancelledError, "caller cancelled"):
+                    await asyncio.wait_for(running, timeout=5)
+            finally:
+                if not running.done():
+                    running.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await running
+
+        whole_restore.assert_not_called()
+        self.assertEqual(
+            [call(driver, ((target, "physical"),))] * 4, read.await_args_list
+        )
+        self.assertEqual(2, cli.await_count)
+        self.assertEqual(cli.await_args_list[0], cli.await_args_list[1])

@@ -427,7 +427,7 @@ class _TeardownTaskFailureGroup(ExceptionGroup):
 
 
 _TERMINAL_RESTORE_ACTIONS = frozenset(
-    {"routing_component_restore", "interface_config_restore"}
+    {"routing_component_restore", "interface_config_restore", "scoped_physical_restore"}
 )
 
 

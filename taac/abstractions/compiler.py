@@ -76,7 +76,9 @@ from taac.abstractions.eos_bgpcpp_setup_tasks import (
     get_bgpcpp_startup_tasks_for_openr_mode,
     get_openr_standalone_setup_tasks,
     get_openr_standalone_teardown_tasks,
+    get_persistent_openr_link_checks,
     OpenRStandaloneTeardownTasks,
+    standing_openr_interfaces,
 )
 from taac.abstractions.topology.model import (
     BgpPeerGroup,
@@ -308,6 +310,74 @@ def _validate_bound_provenance_for_compile(bound: BoundTopology) -> None:
         raise TopologyValidationError(bound.logical_topology.name, issues)
 
 
+def _validate_standing_openr_bindings(bound: BoundTopology) -> None:
+    protected = standing_openr_interfaces(bound.physical_inventory)
+    overlap = protected.intersection(
+        (
+            *bound.interfaces.values(),
+            *(group.a_interface for group in bound.device_groups),
+        )
+    )
+    if overlap:
+        raise TopologyValidationError(
+            bound.logical_topology.name,
+            [
+                ValidationIssue(
+                    path="interfaces",
+                    code="standing_openr_interface_overlap",
+                    message=f"DUT binding targets standing Open/R interfaces: {sorted(overlap)}",
+                )
+            ],
+        )
+
+
+def _scope_native_physical_lifecycle(
+    bound: BoundTopology, artifacts: CompiledTaacArtifacts
+) -> CompiledTaacArtifacts:
+    if not standing_openr_interfaces(bound.physical_inventory):
+        return artifacts
+
+    def scope(task: taac_types.Task) -> taac_types.Task:
+        if task.task_name != "eos_compiler_lifecycle" or task.params is None:
+            return task
+        params = json.loads(task.params.json_params or "{}")
+        action = params.get("action")
+        if action not in {"physical_apply", "physical_restore"}:
+            return task
+        if action == "physical_apply":
+            params["scoped_interface_restore"] = True
+        else:
+            params["action"] = "scoped_physical_restore"
+        return task(params=task.params(json_params=json.dumps(params, sort_keys=True)))
+
+    snapshots = []
+    for task in artifacts.setup_tasks:
+        if task.task_name != "eos_compiler_lifecycle" or task.params is None:
+            continue
+        params = json.loads(task.params.json_params or "{}")
+        if params.get("action") == "physical_apply":
+            snapshots.append(
+                create_eos_compiler_lifecycle_task(
+                    hostname=params["hostname"],
+                    action="scoped_physical_snapshot",
+                    operation_id=params["operation_id"],
+                    interface=params["interface"],
+                )
+            )
+    if not snapshots:
+        return artifacts
+    arm = _state_guard_arm_task(
+        device_name=t.cast(str, snapshots[0].hostname),
+        operation_namespace="standing_dut_physical",
+        snapshots=snapshots,
+    )
+    return replace(
+        artifacts,
+        setup_tasks=[*snapshots, arm, *(scope(task) for task in artifacts.setup_tasks)],
+        teardown_tasks=[scope(task) for task in artifacts.teardown_tasks],
+    )
+
+
 def _validate_route_attributes_for_compile(
     bound: BoundTopology,
     *,
@@ -502,6 +572,32 @@ def _artifacts_to_ixia_setup_profile(
     )
 
 
+def _scoped_restore_signatures(artifacts: CompiledTaacArtifacts) -> tuple[object, ...]:
+    signatures = []
+    for task in artifacts.setup_tasks:
+        if task.task_name != "eos_compiler_lifecycle" or task.params is None:
+            continue
+        params = json.loads(task.params.json_params or "{}")
+        action = params.get("action")
+        if action == "routing_component_snapshot" and "routing_config_scope" in params:
+            scope = params["routing_config_scope"]
+        elif action == "scoped_physical_snapshot":
+            scope = params["interface"]
+        else:
+            continue
+        signatures.append(
+            (
+                action,
+                task.hostname,
+                params.get("hostname"),
+                params.get("operation_id"),
+                task.ixia_needed,
+                scope,
+            )
+        )
+    return tuple(signatures)
+
+
 def _validate_profile_equivalence(
     primary_bound: BoundTopology,
     primary: CompiledTaacArtifacts,
@@ -509,6 +605,15 @@ def _validate_profile_equivalence(
     secondary: CompiledTaacArtifacts,
 ) -> None:
     issues: list[ValidationIssue] = []
+    # The runner only captures pre-IXIA state from the first candidate.
+    if _scoped_restore_signatures(primary) != _scoped_restore_signatures(secondary):
+        issues.append(
+            ValidationIssue(
+                path="secondary_ixia_profile.setup_tasks",
+                code="ixia_profile_scoped_restore_mismatch",
+                message="Primary and fallback IXIA profiles must capture the same routing restore scope before either can mutate the DUT",
+            )
+        )
     if tuple(group.spec for group in primary_bound.device_groups) != tuple(
         group.spec for group in secondary_bound.device_groups
     ):
@@ -4304,9 +4409,20 @@ def _eos_bgpcpp_openr_inputs(bound: BoundTopology) -> _EosBgpCppOpenRInputs:
 
     standalone_link = None
     if mode is OpenRMode.STANDALONE:
-        standalone_link = device_config.openr_standalone_link or getattr(
-            physical_inventory, "openr_standalone_link", None
-        )
+        standalone_link = getattr(physical_inventory, "openr_standalone_link", None)
+        override = device_config.openr_standalone_link
+        if (
+            override is not None
+            and standalone_link is not None
+            and override != standalone_link
+        ):
+            issues.append(
+                ValidationIssue(
+                    path="device_config.openr_standalone_link",
+                    code="openr_standalone_inventory_mismatch",
+                    message="Open/R standalone link differs from the physical inventory; reconcile it before running",
+                )
+            )
         if standalone_link is None:
             issues.append(
                 ValidationIssue(
@@ -4314,18 +4430,21 @@ def _eos_bgpcpp_openr_inputs(bound: BoundTopology) -> _EosBgpCppOpenRInputs:
                     code="missing_openr_standalone_input",
                     message=(
                         "OpenR STANDALONE mode requires a typed owner/helper link "
-                        "from device config or PhysicalInventory"
+                        "in PhysicalInventory; normal qualification does not provision it"
                     ),
                 )
             )
-        elif standalone_link.owner.hostname != device_name:
+        elif (
+            not isinstance(standalone_link, OpenRStandaloneLink)
+            or standalone_link.owner.hostname != device_name
+        ):
             issues.append(
                 ValidationIssue(
                     path="device_config.openr_standalone_link.owner.hostname",
                     code="invalid_openr_standalone_owner",
                     message=(
                         "OpenR standalone link owner must match the physical DUT; "
-                        f"got {standalone_link.owner.hostname!r} for {device_name!r}"
+                        f"invalid link owner for {device_name!r}"
                     ),
                 )
             )
@@ -4387,21 +4506,29 @@ def _eos_bgpcpp_openr_daemon_tasks(inputs: _EosBgpCppOpenRInputs) -> list:
     ]
 
 
-def _eos_bgpcpp_openr_tail_tasks(inputs: _EosBgpCppOpenRInputs) -> list:
+def _eos_bgpcpp_openr_tail_tasks(
+    inputs: _EosBgpCppOpenRInputs, *, check_persistent_link: bool = True
+) -> list:
     if inputs.mode is OpenRMode.STANDALONE:
         assert inputs.standalone_link is not None
         return get_openr_standalone_setup_tasks(
             inputs.standalone_link,
             injection=inputs.injection,
+            check_persistent_link=check_persistent_link,
         )
     return []
 
 
 def _eos_bgpcpp_openr_setup_tasks(inputs: _EosBgpCppOpenRInputs) -> list:
     return [
+        *(
+            get_persistent_openr_link_checks(inputs.standalone_link)
+            if inputs.standalone_link is not None
+            else ()
+        ),
         *_eos_bgpcpp_openr_config_tasks(inputs),
         *_eos_bgpcpp_openr_daemon_tasks(inputs),
-        *_eos_bgpcpp_openr_tail_tasks(inputs),
+        *_eos_bgpcpp_openr_tail_tasks(inputs, check_persistent_link=False),
     ]
 
 
@@ -5139,7 +5266,6 @@ def _eos_bgpcpp_teardown_plan(
     _, state_guard_restores = _ebb_full_scale_state_guard_tasks(
         device_name=hostname,
         operation_namespace=_ebb_full_scale_state_guard_namespace(bound),
-        openr_inputs=openr_inputs,
         scoped_config=(
             _ebb_full_scale_scoped_config(bound, _ebb_full_scale_setup_args(bound))
             if _ebb_full_scale_state_guard_namespace(bound) is not None
@@ -5207,6 +5333,7 @@ class ProfileFreeEosBgpCppCompiler(TopologyCompiler):
     """EOS BGP++ compiler that prefers native profile-free artifacts."""
 
     def compile(self, bound: BoundTopology) -> CompiledTaacArtifacts:
+        _validate_standing_openr_bindings(bound)
         compatibility_compilers = (
             (_is_profile_free_bounded_ecmp, _preserve_bounded_ecmp_task_artifacts),
             (
@@ -5251,12 +5378,18 @@ class ProfileFreeEosBgpCppCompiler(TopologyCompiler):
             or any(group.ixia_children for group in bound.device_groups)
         ):
             return _compile_native_ebb_full_scale_with_legacy_tasks(bound)
+        config = bound.device_config or bound.logical_topology.device_config
+        if (
+            config.openr_mode is OpenRMode.STANDALONE
+            and not _is_profile_free_ebb_full_scale(bound)
+        ):
+            return EosBgpCppCompiler().compile(bound)
         native_artifacts = compile_profile_free_eos_if_supported(bound)
         if native_artifacts is None:
             return EosBgpCppCompiler().compile(bound)
         if _is_profile_free_ebb_full_scale(bound):
             return _preserve_ebb_full_scale_task_artifacts(bound, native_artifacts)
-        return native_artifacts
+        return _scope_native_physical_lifecycle(bound, native_artifacts)
 
 
 class ProfileFreeEosShadowParityError(RuntimeError):
@@ -5270,6 +5403,7 @@ class EosBgpCppCompiler(TopologyCompiler):
         return self.build_device_plan(bound).render()
 
     def build_device_plan(self, bound: BoundTopology) -> EosBgpCppDevicePlan:
+        _validate_standing_openr_bindings(bound)
         _validate_bound_provenance_for_compile(bound)
         _validate_route_attributes_for_compile(bound)
         _validate_legacy_peer_prefix_activation_support(bound)
@@ -5513,10 +5647,11 @@ class EosBgpCppCompiler(TopologyCompiler):
         state_guard_snapshots, _ = _ebb_full_scale_state_guard_tasks(
             device_name=args.interfaces.device_name,
             operation_namespace=args.device_state_guard_namespace,
-            openr_inputs=openr_inputs,
             scoped_config=_ebb_full_scale_scoped_config(bound, args),
         )
+        link = openr_inputs.standalone_link
         native_pre_ixia_tasks = [
+            *(get_persistent_openr_link_checks(link) if link is not None else ()),
             *state_guard_snapshots,
             *_ebb_full_scale_pre_ixia_setup_tasks(args.interfaces),
         ]
@@ -5540,7 +5675,9 @@ class EosBgpCppCompiler(TopologyCompiler):
             bound, native_interface_plan, args.interfaces
         )
         native_setup_tail_tasks = _ebb_full_scale_setup_tail_tasks(args)
-        openr_tail_tasks = _eos_bgpcpp_openr_tail_tasks(openr_inputs)
+        openr_tail_tasks = _eos_bgpcpp_openr_tail_tasks(
+            openr_inputs, check_persistent_link=False
+        )
         route_mutation_task = create_invoke_ixia_api_task(
             api_name="configure_formulaic_bgp_routes",
             args_dict={"mutations": _ebb_route_mutations(bound)},
@@ -6495,56 +6632,9 @@ def _ebb_device_state_guard_tasks(
     return setup_tasks, teardown_tasks
 
 
-class _OwnedLinkRestoreParams(t.TypedDict, total=False):
-    incremental: bool
-    expected_channel_group: int
-
-
-def _openr_endpoint_state_guard_tasks(
-    *,
-    link: OpenRStandaloneLink,
-    operation_namespace: str,
-    owner_side: bool = False,
-    incremental: bool = False,
-) -> tuple[t.Any, t.Any]:
-    endpoint = link.owner if owner_side else link.helper
-    role = "owner" if owner_side else "helper"
-    operation_id = (
-        f"{operation_namespace}:openr_{role}_link:{endpoint.hostname}:"
-        f"{link.interface_name}"
-    )
-    return (
-        create_eos_compiler_lifecycle_task(
-            hostname=endpoint.hostname,
-            action="interface_config_snapshot",
-            operation_id=operation_id,
-            interfaces=[
-                {"name": endpoint.member_interface, "kind": "physical"},
-                {"name": link.interface_name, "kind": "port_channel"},
-            ],
-            **(
-                _OwnedLinkRestoreParams(expected_channel_group=link.port_channel_id)
-                if incremental
-                else _OwnedLinkRestoreParams()
-            ),
-        ),
-        create_eos_compiler_lifecycle_task(
-            hostname=endpoint.hostname,
-            action="interface_config_restore",
-            operation_id=operation_id,
-            **(
-                _OwnedLinkRestoreParams(
-                    incremental=True, expected_channel_group=link.port_channel_id
-                )
-                if incremental
-                else _OwnedLinkRestoreParams()
-            ),
-        ),
-    )
-
-
 _STATE_GUARD_SNAPSHOT_KINDS = {
     "routing_component_snapshot": "routing_component",
+    "scoped_physical_snapshot": "scoped_physical",
     "routing_config_snapshot": "routing_config",
     "interface_config_snapshot": "interface_config",
 }
@@ -6600,7 +6690,6 @@ def _ebb_full_scale_state_guard_tasks(
     *,
     device_name: str,
     operation_namespace: str | None,
-    openr_inputs: _EosBgpCppOpenRInputs,
     scoped_config: EbbScopedRoutingConfigParams | None = None,
 ) -> tuple[list[t.Any], list[t.Any]]:
     if operation_namespace is None:
@@ -6611,24 +6700,6 @@ def _ebb_full_scale_state_guard_tasks(
         symlink_aware_files=_EBB_FULL_SCALE_STATE_GUARD_FILES,
         scoped_config=scoped_config,
     )
-    link = openr_inputs.standalone_link
-    if link is not None:
-        helper_snapshot, helper_restore = _openr_endpoint_state_guard_tasks(
-            link=link,
-            operation_namespace=operation_namespace,
-            incremental=bool(scoped_config),
-        )
-        snapshots = [*snapshots, helper_snapshot]
-        restores = [helper_restore, *restores]
-        if scoped_config:
-            owner_snapshot, owner_restore = _openr_endpoint_state_guard_tasks(
-                link=link,
-                operation_namespace=operation_namespace,
-                owner_side=True,
-                incremental=True,
-            )
-            snapshots.append(owner_snapshot)
-            restores.insert(1, owner_restore)
     # Teardown may mutate the devices only once every snapshot exists.
     arm = _state_guard_arm_task(
         device_name=device_name,

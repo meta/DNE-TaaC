@@ -239,6 +239,7 @@ FSW003_P003_QZD1_INTERFACE_FLAP_TEST_CONFIG = (
         uplink_interfaces_to_flap=FSW003_P003_QZD1_UPLINK_INTERFACES,
         uplink_flap_iterations=_INTERFACE_FLAP_ITERATIONS,
         uplink_flap_interval_s=8,
+        precheck_packet_loss_clear_stats=True,
         playbooks_selected=[
             "test_flap_1_uplink_port",
             "test_flap_half_uplink_ports",

@@ -168,6 +168,7 @@ class TestSetupOrchestrator:
         self.test_bed_chunker: t.Any = None
         self.test_topology: TestTopology = None  # pyre-ignore[8]
         self._chef_paused_devices: t.List[str] = []
+        self._coop_checked_devices: t.List[str] = []
 
         self.devices_under_test: t.List[str] = [
             endpoint.name
@@ -982,7 +983,8 @@ class TestSetupOrchestrator:
         """
         Internal (Meta) test setup path:
         1. Reserve devices in Basset; heal Coop file ownership, remove TAAC
-           patchers earlier runs left in COOP and pause Chef on them
+           patchers earlier runs left in COOP (and the copies COOP keeps of
+           them) and pause Chef on them
         2. Create test bed from Skynet/NetWhoAmI topology discovery
         3. Isolate test bed connectivity
         4. Update packages (FBOSS agent, BGP, etc.)
@@ -991,6 +993,7 @@ class TestSetupOrchestrator:
         from taac.internal.internal_utils import (
             async_pause_chef,
             async_remove_leaked_taac_coop_patchers,
+            async_remove_taac_coop_patcher_copies,
             async_reserve_devices_in_basset,
             async_restart_coop_if_not_coop_owned,
             update_devices_with_desired_packages,
@@ -1037,7 +1040,11 @@ class TestSetupOrchestrator:
             _log("\033[2m[SETUP] Phase 1: Skipping Basset reservation\033[0m")
 
         await async_restart_coop_if_not_coop_owned(test_device_names, self.logger)
+        self._coop_checked_devices = list(test_device_names)
         await async_remove_leaked_taac_coop_patchers(test_device_names, self.logger)
+        await async_remove_taac_coop_patcher_copies(
+            test_device_names, self.logger, "SETUP"
+        )
 
         try:
             self._chef_paused_devices = await async_pause_chef(
@@ -1256,12 +1263,14 @@ class TestSetupOrchestrator:
     ) -> None:
         """
         Internal (Meta) teardown path:
-        1. Restore test bed connectivity
+        1. Restore test bed connectivity and remove the copies COOP keeps of
+           TAAC patchers unregistered during the run
         2. Resume Chef and release Basset reservation
         3. IXIA teardown
         """
         from taac.internal.internal_utils import (
             async_release_devices_in_basset,
+            async_remove_taac_coop_patcher_copies,
             async_resume_chef,
         )
 
@@ -1271,6 +1280,12 @@ class TestSetupOrchestrator:
                 await self.test_bed_chunker.async_restore_test_bed_connectivity()
             except Exception as error:
                 errors.append(error)
+
+        if self._coop_checked_devices:
+            await async_remove_taac_coop_patcher_copies(
+                self._coop_checked_devices, self.logger, "TEARDOWN"
+            )
+            self._coop_checked_devices = []
 
         if self._chef_paused_devices:
             try:

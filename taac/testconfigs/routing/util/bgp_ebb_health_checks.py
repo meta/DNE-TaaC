@@ -1,5 +1,6 @@
 # pyre-unsafe
 import dataclasses
+import json
 import typing as t
 
 from taac.constants import Gigabyte
@@ -598,6 +599,33 @@ def create_standard_postchecks(
         )
 
     return postchecks
+
+
+EXPECTED_RECOVERED_RESOURCE_MNEMONICS: tuple[str, ...] = (
+    "FEC_RESOURCE",
+    "ROUTING_MPLS_TUNNEL_RESOURCE",
+)
+
+
+def allow_expected_recovered_resource_logs(
+    check: PointInTimeHealthCheck,
+) -> PointInTimeHealthCheck:
+    """Tolerate an EOS resource-full log the same window recovered from.
+
+    A workload that builds wide intermediate nexthop groups can transiently
+    overflow a hardware resource table and recover within seconds. The
+    system-log check still fails on a resource that stays full.
+    """
+    if check.check_id != "bgp_time_bound_check" or check.check_params is None:
+        return check
+    params = check.check_params
+    json_params = json.loads(params.json_params or "{}")
+    if not json_params.get("check_system_logs"):
+        return check
+    json_params["allowed_recovered_resource_mnemonics"] = list(
+        EXPECTED_RECOVERED_RESOURCE_MNEMONICS
+    )
+    return check(check_params=params(json_params=json.dumps(json_params)))
 
 
 def create_standard_snapshot_checks(

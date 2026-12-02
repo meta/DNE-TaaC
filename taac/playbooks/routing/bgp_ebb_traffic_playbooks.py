@@ -16,14 +16,13 @@ from taac.steps.step_definitions import (
     create_longevity_step,
     create_validation_step,
 )
+from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
+    allow_expected_recovered_resource_logs,
+)
 from taac.health_check.health_check import types as hc_types
 from taac.test_as_a_config import types as taac_types
 
 
-_EXPECTED_RECOVERED_RESOURCE_MNEMONICS = (
-    "FEC_RESOURCE",
-    "ROUTING_MPLS_TUNNEL_RESOURCE",
-)
 _STORM_PACKET_LOSS_THRESHOLD_PERCENT = "0.1"
 # Non-storm stages are recorded for attribution only; 100% loss can never
 # exceed this, so the check always passes while still logging the loss.
@@ -187,21 +186,6 @@ def _configure_storm_for_traffic(
     return copied_stages
 
 
-def _allow_expected_recovered_resource_logs(
-    check: taac_types.PointInTimeHealthCheck,
-) -> taac_types.PointInTimeHealthCheck:
-    if check.check_id != "bgp_time_bound_check" or check.check_params is None:
-        return check
-    params = check.check_params
-    json_params = json.loads(params.json_params or "{}")
-    if not json_params.get("check_system_logs"):
-        return check
-    json_params["allowed_recovered_resource_mnemonics"] = list(
-        _EXPECTED_RECOVERED_RESOURCE_MNEMONICS
-    )
-    return check(check_params=params(json_params=json.dumps(json_params)))
-
-
 def get_bgp_ebb_nexthop_group_count_threshold_traffic_playbook(
     control_plane_playbook: taac_types.Playbook,
     *,
@@ -343,7 +327,7 @@ def get_bgp_ebb_nexthop_group_count_threshold_traffic_playbook(
         ],
         prechecks=[],
         postchecks=[
-            _allow_expected_recovered_resource_logs(check)
+            allow_expected_recovered_resource_logs(check)
             for check in (control_plane_playbook.postchecks or [])
         ],
         cleanup_steps=[

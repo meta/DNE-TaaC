@@ -135,6 +135,7 @@ from taac.testconfigs.routing.util.bgp_ebb_check_profiles import (
     RUNTIME_UPDATE_EXACT_PEER_GROUP_NAMES,
 )
 from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
+    allow_expected_recovered_resource_logs,
     BgpMonScope,
 )
 from taac.testconfigs.routing.util.bgp_ebb_periodic_tasks import (
@@ -3198,7 +3199,13 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
                 min_samples=nexthop_group_min_samples,
             ),
         ],
-        postchecks=soak_checks.postchecks,
+        postchecks=[
+            # Staged restoration still briefly overflows FecLevel2 on a wide
+            # enough prefix set, and EOS reports that recovery in the same
+            # window. See `restoration_stage_prefix_count` above.
+            allow_expected_recovered_resource_logs(check)
+            for check in soak_checks.postchecks
+        ],
         stages=_characterized(
             [
                 create_bgp_nhg_random_storm_stage(

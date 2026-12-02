@@ -160,9 +160,9 @@ class BgpEbbTrafficPlaybookTest(unittest.TestCase):
         traffic_check_params = traffic_system_log_check.check_params
         if original_check_params is None or traffic_check_params is None:
             self.fail("EBB16 system-log checks have no parameters")
-        self.assertNotIn(
-            "allowed_recovered_resource_mnemonics",
+        self.assertEqual(
             json.loads(original_check_params.json_params or "{}"),
+            json.loads(traffic_check_params.json_params or "{}"),
         )
         self.assertEqual(
             ["FEC_RESOURCE", "ROUTING_MPLS_TUNNEL_RESOURCE"],
@@ -170,6 +170,37 @@ class BgpEbbTrafficPlaybookTest(unittest.TestCase):
                 "allowed_recovered_resource_mnemonics"
             ],
         )
+
+    def test_control_plane_tolerates_recovered_resource_system_logs(self) -> None:
+        control_plane = _control_plane_playbook()
+
+        system_log_check = next(
+            check
+            for check in control_plane.postchecks or []
+            if check.check_id == "bgp_time_bound_check"
+        )
+        check_params = system_log_check.check_params
+        if check_params is None:
+            self.fail("EBB16 system-log check has no parameters")
+        json_params = json.loads(check_params.json_params or "{}")
+
+        self.assertTrue(json_params["check_system_logs"])
+        self.assertEqual(
+            ["FEC_RESOURCE", "ROUTING_MPLS_TUNNEL_RESOURCE"],
+            json_params["allowed_recovered_resource_mnemonics"],
+        )
+
+    def test_control_plane_other_postchecks_keep_their_parameters(self) -> None:
+        control_plane = _control_plane_playbook()
+
+        for check in control_plane.postchecks or []:
+            if check.check_id == "bgp_time_bound_check":
+                continue
+            params = check.check_params
+            self.assertNotIn(
+                "allowed_recovered_resource_mnemonics",
+                json.loads((params.json_params if params else None) or "{}"),
+            )
 
     def test_per_stage_loss_snapshots_record_and_restart_traffic(self) -> None:
         traffic = get_bgp_ebb_nexthop_group_count_threshold_traffic_playbook(

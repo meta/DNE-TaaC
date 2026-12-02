@@ -2825,3 +2825,67 @@ class EbbPlaneDrainQuiescenceScaleTest(unittest.TestCase):
                 self.assertEqual(20, payload["quiescence_window_seconds"])
                 self.assertEqual(600, payload["max_convergence_time_seconds"])
                 self.assertEqual(5, payload["poll_interval_seconds"])
+
+
+class NrqebScopedRestoreRegistrationsTest(unittest.TestCase):
+    def test_registered_full_scale_routing_restore_scope(self) -> None:
+        for number in range(6, 10):
+            dut = f"nrqeb{number:03d}.ash6"
+            for variant in ("UG", "NO_UG"):
+                name = f"NRQEB{number:03d}_STAGE1_FULL_SCALE_TEST_CONFIG_{variant}"
+                config = getattr(cicd_ebb_int_tc, name)
+                with self.subTest(config=name):
+                    guarded = variant == "NO_UG" or number in (6, 9)
+                    setup = [
+                        _json_params(task.params) for task in config.setup_tasks or ()
+                    ]
+                    teardown = [
+                        _json_params(task.params)
+                        for task in config.teardown_tasks or ()
+                    ]
+                    snapshot = [
+                        p
+                        for p in setup
+                        if p.get("action") == "routing_component_snapshot"
+                    ]
+                    self.assertEqual(int(guarded), len(snapshot))
+                    if not guarded:
+                        self.assertFalse(
+                            any(
+                                p.get("action") == "interface_config_restore"
+                                for p in teardown
+                            )
+                        )
+                        continue
+                    (component,) = snapshot
+                    first_channel = 100306 if number < 8 else 100308
+                    scope = component["routing_config_scope"]
+                    self.assertEqual(
+                        {
+                            "Ethernet3/1/1",
+                            "Ethernet3/2/1",
+                            f"Port-Channel{first_channel}",
+                            f"Port-Channel{first_channel + 1}",
+                        },
+                        set(scope["protected_interfaces"]),
+                    )
+                    self.assertTrue(
+                        set(scope["interfaces"]).isdisjoint(
+                            scope["protected_interfaces"]
+                        )
+                    )
+                    self.assertEqual(dut, component["hostname"])
+                    restores = [
+                        p
+                        for p in teardown
+                        if p.get("action") == "interface_config_restore"
+                    ]
+                    self.assertEqual(2, len(restores))
+                    self.assertTrue(
+                        all(
+                            p["incremental"]
+                            and p["expected_channel_group"] == 100300 + number
+                            for p in restores
+                        )
+                    )
+                    self.assertEqual(1, sum(p["hostname"] == dut for p in restores))

@@ -105,6 +105,8 @@ class PhysicalInventory:
 
     # ─── Explicit network role ────────────────────────────────────────────
     network_role: NetworkRole | None = None
+    # The other DUT's link terminates on this DUT but is not run-owned here.
+    reciprocal_openr_link: OpenRStandaloneLink | None = None
 
     @property
     def ixia_chassis_ip(self) -> str:
@@ -152,6 +154,20 @@ class PhysicalInventory:
                 f"PhysicalInventory {self.device_name}: basset_pool must be nonempty"
             )
         _validate_physical_interface_profiles(self)
+        reciprocal = self.reciprocal_openr_link
+        if reciprocal is not None:
+            owned = self.openr_standalone_link
+            if (
+                owned is None
+                or owned.owner.hostname != self.device_name
+                or reciprocal.helper.hostname != self.device_name
+                or owned.helper.hostname != reciprocal.owner.hostname
+                or owned.interface_name == reciprocal.interface_name
+                or owned.owner.member_interface == reciprocal.helper.member_interface
+            ):
+                raise ValueError(
+                    f"{self.device_name}: invalid reciprocal Open/R link inventory"
+                )
         if self.network_role is not None and not isinstance(
             self.network_role, NetworkRole
         ):

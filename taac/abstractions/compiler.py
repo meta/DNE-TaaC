@@ -71,6 +71,8 @@ from taac.abstractions.eos_bgpcpp_device_plan import (
 from taac.abstractions.eos_bgpcpp_setup_tasks import (
     create_bgpcpp_logging_setup_task,
     create_bgpcpp_peer_replacement_tasks,
+    ebb_scoped_routing_config,
+    EbbScopedRoutingConfigParams,
     get_bgpcpp_startup_tasks_for_openr_mode,
     get_openr_standalone_setup_tasks,
     get_openr_standalone_teardown_tasks,
@@ -5138,6 +5140,11 @@ def _eos_bgpcpp_teardown_plan(
         device_name=hostname,
         operation_namespace=_ebb_full_scale_state_guard_namespace(bound),
         openr_inputs=openr_inputs,
+        scoped_config=(
+            _ebb_full_scale_scoped_config(bound, _ebb_full_scale_setup_args(bound))
+            if _ebb_full_scale_state_guard_namespace(bound) is not None
+            else {}
+        ),
     )
     tasks.extend(state_guard_restores)
     return TeardownPlan(
@@ -5507,6 +5514,7 @@ class EosBgpCppCompiler(TopologyCompiler):
             device_name=args.interfaces.device_name,
             operation_namespace=args.device_state_guard_namespace,
             openr_inputs=openr_inputs,
+            scoped_config=_ebb_full_scale_scoped_config(bound, args),
         )
         native_pre_ixia_tasks = [
             *state_guard_snapshots,
@@ -6434,6 +6442,7 @@ def _ebb_device_state_guard_tasks(
     device_name: str,
     operation_namespace: str,
     symlink_aware_files: t.Sequence[tuple[str, str]] = (),
+    scoped_config: EbbScopedRoutingConfigParams | None = None,
 ) -> tuple[list[t.Any], list[t.Any]]:
     component_operation_id = f"{operation_namespace}:routing_component"
     guarded_files = [
@@ -6453,6 +6462,11 @@ def _ebb_device_state_guard_tasks(
             daemon_names=[*BGPCPP_DAEMONS, "BgpTcpdump"],
             directory_paths=list(_EBB_STATE_GUARD_DIRECTORIES),
             firewall_chains=list(_EBB_STATE_GUARD_FIREWALL_CHAINS),
+            **(
+                scoped_config
+                if scoped_config is not None
+                else EbbScopedRoutingConfigParams()
+            ),
         ),
         *(
             create_eos_compiler_lifecycle_task(
@@ -6481,37 +6495,50 @@ def _ebb_device_state_guard_tasks(
     return setup_tasks, teardown_tasks
 
 
-def _openr_helper_state_guard_tasks(
+class _OwnedLinkRestoreParams(t.TypedDict, total=False):
+    incremental: bool
+    expected_channel_group: int
+
+
+def _openr_endpoint_state_guard_tasks(
     *,
     link: OpenRStandaloneLink,
     operation_namespace: str,
+    owner_side: bool = False,
+    incremental: bool = False,
 ) -> tuple[t.Any, t.Any]:
-    """Guard only the helper's end of the link.
-
-    The helper is another binding's DUT, so restoring its whole running
-    config would also revert that device's own pre-existing test state. This
-    scoping does not make reciprocal bindings safe to run concurrently: each
-    DUT guard still restores the whole DUT running config.
-    """
-    helper = link.helper
+    endpoint = link.owner if owner_side else link.helper
+    role = "owner" if owner_side else "helper"
     operation_id = (
-        f"{operation_namespace}:openr_helper_link:{helper.hostname}:"
+        f"{operation_namespace}:openr_{role}_link:{endpoint.hostname}:"
         f"{link.interface_name}"
     )
     return (
         create_eos_compiler_lifecycle_task(
-            hostname=helper.hostname,
+            hostname=endpoint.hostname,
             action="interface_config_snapshot",
             operation_id=operation_id,
             interfaces=[
-                {"name": helper.member_interface, "kind": "physical"},
+                {"name": endpoint.member_interface, "kind": "physical"},
                 {"name": link.interface_name, "kind": "port_channel"},
             ],
+            **(
+                _OwnedLinkRestoreParams(expected_channel_group=link.port_channel_id)
+                if incremental
+                else _OwnedLinkRestoreParams()
+            ),
         ),
         create_eos_compiler_lifecycle_task(
-            hostname=helper.hostname,
+            hostname=endpoint.hostname,
             action="interface_config_restore",
             operation_id=operation_id,
+            **(
+                _OwnedLinkRestoreParams(
+                    incremental=True, expected_channel_group=link.port_channel_id
+                )
+                if incremental
+                else _OwnedLinkRestoreParams()
+            ),
         ),
     )
 
@@ -6549,6 +6576,16 @@ def _state_guard_arm_task(
     )
 
 
+def _ebb_full_scale_scoped_config(
+    bound: BoundTopology, args: _EbbFullScaleSetupArgs
+) -> EbbScopedRoutingConfigParams:
+    return ebb_scoped_routing_config(
+        bound.physical_inventory,
+        (name for name, _ in _ebb_ixia_interface_descriptions(args.interfaces)),
+        args.bgp_asn,
+    )
+
+
 def _ebb_full_scale_state_guard_namespace(bound: BoundTopology) -> str | None:
     if (
         bound.logical_topology.legacy_profile != _EBB_FULL_SCALE_PROFILE
@@ -6564,6 +6601,7 @@ def _ebb_full_scale_state_guard_tasks(
     device_name: str,
     operation_namespace: str | None,
     openr_inputs: _EosBgpCppOpenRInputs,
+    scoped_config: EbbScopedRoutingConfigParams | None = None,
 ) -> tuple[list[t.Any], list[t.Any]]:
     if operation_namespace is None:
         return [], []
@@ -6571,15 +6609,26 @@ def _ebb_full_scale_state_guard_tasks(
         device_name=device_name,
         operation_namespace=operation_namespace,
         symlink_aware_files=_EBB_FULL_SCALE_STATE_GUARD_FILES,
+        scoped_config=scoped_config,
     )
-    if openr_inputs.mode is OpenRMode.STANDALONE:
-        assert openr_inputs.standalone_link is not None
-        helper_snapshot, helper_restore = _openr_helper_state_guard_tasks(
-            link=openr_inputs.standalone_link,
+    link = openr_inputs.standalone_link
+    if link is not None:
+        helper_snapshot, helper_restore = _openr_endpoint_state_guard_tasks(
+            link=link,
             operation_namespace=operation_namespace,
+            incremental=bool(scoped_config),
         )
         snapshots = [*snapshots, helper_snapshot]
         restores = [helper_restore, *restores]
+        if scoped_config:
+            owner_snapshot, owner_restore = _openr_endpoint_state_guard_tasks(
+                link=link,
+                operation_namespace=operation_namespace,
+                owner_side=True,
+                incremental=True,
+            )
+            snapshots.append(owner_snapshot)
+            restores.insert(1, owner_restore)
     # Teardown may mutate the devices only once every snapshot exists.
     arm = _state_guard_arm_task(
         device_name=device_name,
@@ -6599,6 +6648,11 @@ def _compile_ingress_peer_scale_artifacts(
     state_guard_setup, state_guard_teardown = _ebb_device_state_guard_tasks(
         device_name=args.device_name,
         operation_namespace="ebb_sc4",
+        scoped_config=ebb_scoped_routing_config(
+            bound.physical_inventory,
+            (args.ebgp_interface, args.ibgp_interface),
+            args.bgp_asn,
+        ),
     )
     phases = _characteristic_setup_phases(
         bound,
@@ -7001,6 +7055,11 @@ def _compile_route_churn_scale_artifacts(
     state_guard_setup, state_guard_teardown = _ebb_device_state_guard_tasks(
         device_name=args.device_name,
         operation_namespace="ebb_sc6",
+        scoped_config=ebb_scoped_routing_config(
+            bound.physical_inventory,
+            (args.ebgp_interface, args.ibgp_interface),
+            args.bgp_asn,
+        ),
     )
     startup_override = create_configure_bgpcpp_startup_task(
         hostname=args.device_name,

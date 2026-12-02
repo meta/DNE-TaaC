@@ -448,6 +448,42 @@ def get_bgpcpp_startup_tasks_for_openr_mode(
     ]
 
 
+class EbbScopedRoutingConfigParams(t.TypedDict, total=False):
+    routing_config_scope: dict[str, object]
+
+
+def ebb_scoped_routing_config(
+    inventory: object, interfaces: t.Iterable[str], bgp_asn: int
+) -> EbbScopedRoutingConfigParams:
+    reciprocal = getattr(inventory, "reciprocal_openr_link", None)
+    if reciprocal is None:
+        return {}
+    owned = getattr(inventory, "openr_standalone_link", None)
+    if not isinstance(owned, OpenRStandaloneLink) or not isinstance(
+        reciprocal, OpenRStandaloneLink
+    ):
+        raise ValueError("Scoped EOS restore requires both modeled Open/R links")
+    protected = {
+        owned.owner.member_interface,
+        owned.interface_name,
+        reciprocal.helper.member_interface,
+        reciprocal.interface_name,
+    }
+    names = list(dict.fromkeys(interfaces))
+    overlap = protected.intersection(names)
+    if overlap:
+        raise ValueError(
+            f"IXIA restore scope overlaps modeled Open/R interfaces: {sorted(overlap)}"
+        )
+    return {
+        "routing_config_scope": {
+            "interfaces": names,
+            "protected_interfaces": sorted(protected),
+            "bgp_asn": bgp_asn,
+        }
+    }
+
+
 def _openr_port_channel_command(
     link: OpenRStandaloneLink,
     endpoint: OpenRStandaloneEndpoint,

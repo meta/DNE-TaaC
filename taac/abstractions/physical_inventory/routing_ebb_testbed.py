@@ -164,6 +164,25 @@ _NRQEB006_OPENR_LINK = OpenRStandaloneLink(
     speed="400g",
 )
 
+_NRQEB007_OPENR_LINK = OpenRStandaloneLink(
+    port_channel_id=100307,
+    owner=OpenRStandaloneEndpoint(
+        hostname="nrqeb007.ash6",
+        member_interface="Ethernet3/2/1",
+        ipv4_cidr="10.217.7.7/31",
+        ipv6_cidr="2620:0:1cff:dead:bef1:100:13:3071/127",
+        link_local_cidr="fe80::100:307:1/64",
+    ),
+    helper=OpenRStandaloneEndpoint(
+        hostname="nrqeb006.ash6",
+        member_interface="Ethernet3/2/1",
+        ipv4_cidr="10.217.7.6/31",
+        ipv6_cidr="2620:0:1cff:dead:bef1:100:13:3070/127",
+        link_local_cidr="fe80::100:307:0/64",
+    ),
+    speed="400g",
+)
+
 NRQEB006_ASH6 = PhysicalInventory(
     device_name="nrqeb006.ash6",
     basset_pool="routing.qual",
@@ -188,26 +207,8 @@ NRQEB006_ASH6 = PhysicalInventory(
     bgpcpp_configerator_path=_EBB_BGPCPP_PATH,
     openr_configerator_path="taac/ebb_ci_cd_configs/nrqeb006_ash6_openr_config",
     openr_standalone_link=_NRQEB006_OPENR_LINK,
+    reciprocal_openr_link=_NRQEB007_OPENR_LINK,
     peer_groups=_ebb_peer_groups(),
-)
-
-_NRQEB007_OPENR_LINK = OpenRStandaloneLink(
-    port_channel_id=100307,
-    owner=OpenRStandaloneEndpoint(
-        hostname="nrqeb007.ash6",
-        member_interface="Ethernet3/2/1",
-        ipv4_cidr="10.217.7.7/31",
-        ipv6_cidr="2620:0:1cff:dead:bef1:100:13:3071/127",
-        link_local_cidr="fe80::100:307:1/64",
-    ),
-    helper=OpenRStandaloneEndpoint(
-        hostname="nrqeb006.ash6",
-        member_interface="Ethernet3/2/1",
-        ipv4_cidr="10.217.7.6/31",
-        ipv6_cidr="2620:0:1cff:dead:bef1:100:13:3070/127",
-        link_local_cidr="fe80::100:307:0/64",
-    ),
-    speed="400g",
 )
 
 NRQEB007_ASH6 = PhysicalInventory(
@@ -234,6 +235,7 @@ NRQEB007_ASH6 = PhysicalInventory(
     bgpcpp_configerator_path=_EBB_BGPCPP_PATH,
     openr_configerator_path="taac/ebb_ci_cd_configs/nrqeb007_ash6_openr_config",
     openr_standalone_link=_NRQEB007_OPENR_LINK,
+    reciprocal_openr_link=_NRQEB006_OPENR_LINK,
     peer_groups=_ebb_peer_groups(),
 )
 
@@ -255,6 +257,25 @@ _NRQEB008_OPENR_LINK = OpenRStandaloneLink(
         ipv4_cidr="10.217.8.9/31",
         ipv6_cidr="2620:0:1cff:dead:bef1:100:13:3081/127",
         link_local_cidr="fe80::100:308:1/64",
+    ),
+    speed="400g",
+)
+
+_NRQEB009_OPENR_LINK = OpenRStandaloneLink(
+    port_channel_id=100309,
+    owner=OpenRStandaloneEndpoint(
+        hostname="nrqeb009.ash6",
+        member_interface="Ethernet3/2/1",
+        ipv4_cidr="10.217.9.9/31",
+        ipv6_cidr="2620:0:1cff:dead:bef1:100:13:3091/127",
+        link_local_cidr="fe80::100:309:1/64",
+    ),
+    helper=OpenRStandaloneEndpoint(
+        hostname="nrqeb008.ash6",
+        member_interface="Ethernet3/2/1",
+        ipv4_cidr="10.217.9.8/31",
+        ipv6_cidr="2620:0:1cff:dead:bef1:100:13:3090/127",
+        link_local_cidr="fe80::100:309:0/64",
     ),
     speed="400g",
 )
@@ -283,26 +304,8 @@ NRQEB008_ASH6 = PhysicalInventory(
     bgpcpp_configerator_path=_EBB_BGPCPP_PATH,
     openr_configerator_path="taac/ebb_ci_cd_configs/nrqeb008_ash6_openr_config",
     openr_standalone_link=_NRQEB008_OPENR_LINK,
+    reciprocal_openr_link=_NRQEB009_OPENR_LINK,
     peer_groups=_ebb_peer_groups(),
-)
-
-_NRQEB009_OPENR_LINK = OpenRStandaloneLink(
-    port_channel_id=100309,
-    owner=OpenRStandaloneEndpoint(
-        hostname="nrqeb009.ash6",
-        member_interface="Ethernet3/2/1",
-        ipv4_cidr="10.217.9.9/31",
-        ipv6_cidr="2620:0:1cff:dead:bef1:100:13:3091/127",
-        link_local_cidr="fe80::100:309:1/64",
-    ),
-    helper=OpenRStandaloneEndpoint(
-        hostname="nrqeb008.ash6",
-        member_interface="Ethernet3/2/1",
-        ipv4_cidr="10.217.9.8/31",
-        ipv6_cidr="2620:0:1cff:dead:bef1:100:13:3090/127",
-        link_local_cidr="fe80::100:309:0/64",
-    ),
-    speed="400g",
 )
 
 NRQEB009_ASH6 = PhysicalInventory(
@@ -329,6 +332,7 @@ NRQEB009_ASH6 = PhysicalInventory(
     bgpcpp_configerator_path=_EBB_BGPCPP_PATH,
     openr_configerator_path="taac/ebb_ci_cd_configs/nrqeb009_ash6_openr_config",
     openr_standalone_link=_NRQEB009_OPENR_LINK,
+    reciprocal_openr_link=_NRQEB008_OPENR_LINK,
     peer_groups=_ebb_peer_groups(),
 )
 

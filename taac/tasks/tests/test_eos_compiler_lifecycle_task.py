@@ -2985,3 +2985,426 @@ class EosCompilerLifecycleTaskTest(TestCase):
                 await task.run(
                     _routing_component_params("routing_component_acknowledge")
                 )
+
+
+_PROTECTED_OPENR_INTERFACES: list[str] = [
+    "Ethernet3/1/1",
+    "Ethernet3/2/1",
+    "Port-Channel100306",
+    "Port-Channel100307",
+]
+
+
+def _scoped_readback(command: str, running_config: str) -> str:
+    script = base64.b64decode(shlex.split(command)[3])
+    output = io.StringIO()
+    with (
+        patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                [], 0, running_config.encode(), b""
+            ),
+        ),
+        contextlib.redirect_stdout(output),
+    ):
+        exec(script, {})
+    return output.getvalue()
+
+
+def _route_scope(asn: int, interface: str = "Ethernet3/35/1") -> dict[str, object]:
+    return {
+        "interfaces": [interface],
+        "bgp_asn": asn,
+        "protected_interfaces": _PROTECTED_OPENR_INTERFACES,
+    }
+
+
+class ScopedEbbRestoreTest(TestCase):
+    async def test_managed_daemon_exec_trailing_spaces_preserved(self) -> None:
+        openr = "   exec /usr/sbin/run_openr.sh "
+        bgpcpp = "   exec /usr/sbin/run_bgpcpp.sh "
+        config = f"daemon Openr\n{openr}\n!\ndaemon Bgpcpp\n{bgpcpp}\n!\nend\n"
+        drift = config.replace("!\ndaemon", "   shutdown\n!\ndaemon", 1)
+        outputs = iter((config, drift, config.replace(openr, openr.rstrip())))
+        driver = AsyncMock()
+
+        def execute(command: str) -> str:
+            if command.startswith("enable\nconfigure terminal\n"):
+                return ""
+            return _scoped_readback(command, next(outputs))
+
+        cli = driver.async_execute_show_or_configure_cmd_on_shell
+        cli.side_effect = execute
+        snapshot = await lifecycle_module._snapshot_scoped_routing_config(
+            driver, _route_scope(65007), ("Openr", "Bgpcpp")
+        )
+        self.assertEqual((openr,), snapshot.sections["daemon Openr"])
+        self.assertEqual((bgpcpp,), snapshot.sections["daemon Bgpcpp"])
+        with self.assertRaisesRegex(RuntimeError, "restore mismatch.*daemon Openr"):
+            await lifecycle_module._restore_scoped_routing_config(driver, snapshot)
+        self.assertEqual(
+            f"enable\nconfigure terminal\nno daemon Openr\ndaemon Openr\n{openr[3:]}\nexit\nend",
+            cli.await_args_list[2].args[0],
+        )
+
+    def test_daemon_whitespace_exception_is_limited_to_exec_spaces(self) -> None:
+        for header, line in (
+            ("daemon Openr", "   exec /usr/sbin/run_openr.sh\t"),
+            ("daemon Openr", "   exec  "),
+            ("daemon Openr", "   shutdown "),
+            ("interface Ethernet3/35/1", "   description IXIA "),
+        ):
+            with self.subTest(header=header, line=line):
+                with self.assertRaises(RuntimeError):
+                    lifecycle_module._validate_routing_section(header, (line,))
+
+    async def test_managed_acl_restores_by_sequence_without_replaying_comments(
+        self,
+    ) -> None:
+        header = "ipv6 access-list aiv6-control-plane-acl"
+        baseline = f"""{header}
+   !! Netstate
+   !! Open/R - Thrift / KVStore exchanges
+   !! Open/R - Neighbor Discovery / Spark exchanges
+   !! Snapshot Agent
+   !! local_drainer
+   !! GNMI Port
+   !! Device Versioner - Thrift
+   counters per-entry
+   10 permit icmpv6 any any
+   20 permit ipv6 any any tracked
+   170 permit tcp any eq bgp any
+!
+interface Ethernet3/35/1
+   !! IXIA annotation
+   description IXIA-baseline
+!
+end
+"""
+        drift = baseline.replace("   counters per-entry\n", "").replace(
+            "   10 permit icmpv6 any any\n   20 permit ipv6 any any tracked\n",
+            "   10 deny icmpv6 any any\n   30 permit udp any any eq bfd hop-limit eq 255\n",
+        )
+        for comment_drift in (False, True):
+            with self.subTest(comment_drift=comment_drift):
+                current = drift
+                if comment_drift:
+                    current = drift.replace("!! Netstate", "!! new annotation").replace(
+                        "IXIA-baseline", "IXIA-workload"
+                    )
+                outputs = iter((baseline, current, baseline))
+                driver = AsyncMock()
+                writes: list[str] = []
+
+                def execute(
+                    command: str,
+                    writes: list[str] = writes,
+                    outputs: Iterator[str] = outputs,
+                ) -> str:
+                    if command.startswith("enable\nconfigure terminal\n"):
+                        writes.append(command)
+                        return ""
+                    return _scoped_readback(command, next(outputs))
+
+                driver.async_execute_show_or_configure_cmd_on_shell.side_effect = (
+                    execute
+                )
+                snapshot = await lifecycle_module._snapshot_scoped_routing_config(
+                    driver, _route_scope(65007), ()
+                )
+                self.assertEqual(
+                    tuple(baseline.splitlines()[1:12]), snapshot.sections[header]
+                )
+                self.assertEqual(
+                    ("   !! IXIA annotation", "   description IXIA-baseline"),
+                    snapshot.sections["interface Ethernet3/35/1"],
+                )
+                if comment_drift:
+                    with self.assertRaisesRegex(RuntimeError, "comment drift"):
+                        await lifecycle_module._restore_scoped_routing_config(
+                            driver, snapshot
+                        )
+                    self.assertEqual([], writes)
+                    continue
+                await lifecycle_module._restore_scoped_routing_config(driver, snapshot)
+                self.assertEqual(
+                    [
+                        f"enable\nconfigure terminal\n{header}\nno 10\nno 30\n"
+                        "10 permit icmpv6 any any\n20 permit ipv6 any any tracked\n"
+                        "counters per-entry\nexit\nend"
+                    ],
+                    writes,
+                )
+
+    async def test_scoped_snapshot_rejects_unsafe_mode_comments(self) -> None:
+        for comment in ("!", "!!x\x1b", "!!x\v", "!!x\ry"):
+            with self.subTest(comment=comment):
+                self.assertFalse(
+                    lifecycle_module._is_replayable_interface_line(comment)
+                )
+                driver = AsyncMock()
+                config = f"ipv6 access-list aiv6-control-plane-acl\n   {comment}\nend"
+                driver.async_execute_show_or_configure_cmd_on_shell.side_effect = (
+                    lambda command, config=config: _scoped_readback(command, config)
+                )
+                with self.assertRaisesRegex(RuntimeError, "configuration|restoration"):
+                    await lifecycle_module._snapshot_scoped_routing_config(
+                        driver, _route_scope(65007), ()
+                    )
+
+    def test_interface_comment_is_replayed_in_original_position(self) -> None:
+        target = "Ethernet3/35/1"
+        lines = ("description IXIA-baseline", "!! x", "no shutdown")
+        section = lifecycle_module._InterfaceSection(target, "physical", True, lines)
+        self.assertEqual(
+            (section,),
+            lifecycle_module._validated_interface_sections(
+                lifecycle_module._section_records((section,)), "test"
+            ),
+        )
+        self.assertEqual(
+            (f"default interface {target}", f"interface {target}", *lines),
+            lifecycle_module._interface_restore_commands((section,)),
+        )
+
+    def test_scoped_reset_replays_daemon_and_interface_comments_in_order(self) -> None:
+        for header, reset, first, last in (
+            ("daemon Openr", "no", "exec /usr/sbin/run_openr.sh ", "no shutdown"),
+            (
+                "interface Ethernet3/35/1",
+                "default",
+                "description IXIA-baseline",
+                "no shutdown",
+            ),
+        ):
+            with self.subTest(header=header):
+                baseline = (f"   {first}", "   !! x", f"   {last}")
+                current = (*baseline[:2], "   shutdown")
+                self.assertEqual(
+                    (f"{reset} {header}", header, first, "!! x", last, "exit"),
+                    lifecycle_module._routing_section_restore_commands(
+                        header, baseline, current
+                    ),
+                )
+
+    async def test_scoped_readback_never_sends_other_sections(self) -> None:
+        driver = AsyncMock()
+        states = (
+            "interface Ethernet3/35/1\n   description IXIA-baseline\n!\n"
+            "interface Ethernet3/2/1\n   description private-other-link\nend"
+        )
+        observed = []
+
+        async def execute(command: str) -> str:
+            output = _scoped_readback(command, states)
+            observed.append(output)
+            return output
+
+        driver.async_execute_show_or_configure_cmd_on_shell.side_effect = execute
+        result = await lifecycle_module._snapshot_scoped_routing_config(
+            driver, _route_scope(65007), ()
+        )
+        self.assertEqual(
+            ("   description IXIA-baseline",),
+            result.sections["interface Ethernet3/35/1"],
+        )
+        (output,) = observed
+        self.assertNotIn("private-other-link", output)
+        self.assertNotIn("Ethernet3/2/1", output)
+        self.assertNotIn("Port-Channel", output)
+
+    async def test_scoped_restore_rejects_bad_readback(self) -> None:
+        driver = AsyncMock()
+        for output in (
+            "",
+            "taac-scoped-running-config:{bad json}",
+            "taac-scoped-running-config:{}",
+        ):
+            with self.subTest(output=output):
+                driver.async_execute_show_or_configure_cmd_on_shell.return_value = (
+                    output
+                )
+                with self.assertRaisesRegex(
+                    RuntimeError, "readback is (missing or ambiguous|malformed)"
+                ):
+                    await lifecycle_module._snapshot_scoped_routing_config(
+                        driver, _route_scope(65007), ()
+                    )
+
+    async def test_unconfigured_protected_member_cannot_be_scoped(self) -> None:
+        driver = AsyncMock()
+        with self.assertRaisesRegex(
+            ValueError, "scope overlaps modeled Open/R interfaces.*Ethernet3/2/1"
+        ):
+            await lifecycle_module._snapshot_scoped_routing_config(
+                driver, _route_scope(65007, "Ethernet3/2/1"), ()
+            )
+        driver.async_execute_show_or_configure_cmd_on_shell.assert_not_called()
+
+    async def test_owned_end_rejects_wrong_saved_or_current_channel_group(self) -> None:
+        driver = AsyncMock()
+        good = (
+            lifecycle_module._InterfaceSection(
+                "Ethernet3/2/1", "physical", True, ("channel-group 100307 mode active",)
+            ),
+            lifecycle_module._InterfaceSection(
+                "Port-Channel100307", "port_channel", True, ()
+            ),
+        )
+        wrong = (
+            lifecycle_module._InterfaceSection(
+                "Ethernet3/2/1", "physical", True, ("channel-group 100306 mode active",)
+            ),
+            good[1],
+        )
+        for saved, current in ((wrong, good), (good, wrong)):
+            task = EosCompilerLifecycleTask()
+            task._data["interface_config_snapshot:owned"] = {
+                "interfaces": lifecycle_module._section_records(saved)
+            }
+            with (
+                patch(f"{_MODULE}.async_get_device_driver", return_value=driver),
+                patch(f"{_MODULE}._read_interface_sections", return_value=current),
+                self.assertRaisesRegex(
+                    RuntimeError, "conflicts with owned Port-Channel100307"
+                ),
+            ):
+                await task.run(
+                    {
+                        "action": "interface_config_restore",
+                        "hostname": "nrqeb007.ash6",
+                        "operation_id": "owned",
+                        "incremental": True,
+                        "expected_channel_group": 100307,
+                    }
+                )
+            driver.async_execute_show_or_configure_cmd_on_shell.assert_not_called()
+
+    async def test_either_reciprocal_job_can_restore_first_after_helper_drift(
+        self,
+    ) -> None:
+        for first in (6, 7):
+            with self.subTest(first=first):
+                order = (first, 13 - first)
+                drivers = {n: AsyncMock() for n in order}
+                snapshots = {}
+                baselines = {}
+                for n in order:
+                    # 006 owns po100306; 007 owns po100307. At snapshot the
+                    # other's helper endpoint is missing on 006, and already
+                    # configured (with a different old description) on 007.
+                    foreign = (
+                        ""
+                        if n == 6
+                        else "interface Ethernet3/1/1\n   channel-group 100306 mode active\n!\n"
+                        "interface Port-Channel100306\n   description old\n!\n"
+                    )
+                    baseline = (
+                        "interface Ethernet3/35/1\n   description IXIA-baseline\n!\n"
+                        f"{foreign}router bgp 6500{n}\n   router-id 192.0.2.1\nend"
+                    )
+                    baselines[n] = baseline
+                    driver = drivers[n]
+                    driver.async_execute_show_or_configure_cmd_on_shell.side_effect = (
+                        lambda command, baseline=baseline: _scoped_readback(
+                            command, baseline
+                        )
+                    )
+                    snapshots[
+                        n
+                    ] = await lifecycle_module._snapshot_scoped_routing_config(
+                        driver,
+                        _route_scope(65000 + n),
+                        (),
+                    )
+                for n in order:
+                    foreign_id = 100300 + 13 - n
+                    foreign_member = f"Ethernet3/{2 if n == 6 else 1}/1"
+                    if n == 6:
+                        final = baselines[n].replace(
+                            "router bgp",
+                            f"interface {foreign_member}\n   channel-group {foreign_id} mode active\n!\n"
+                            f"interface Port-Channel{foreign_id}\n   description new\n!\nrouter bgp",
+                        )
+                    else:
+                        final = baselines[n].replace(
+                            "description old", "description new"
+                        )
+                    current = final.replace("IXIA-baseline", "IXIA-workload").replace(
+                        "   router-id", "   shutdown\n   router-id"
+                    )
+                    own_member = f"Ethernet3/{1 if n == 6 else 2}/1"
+                    own_poc = f"Port-Channel10030{n}"
+                    own_sections = (
+                        lifecycle_module._InterfaceSection(
+                            own_member,
+                            "physical",
+                            True,
+                            ("description original member",),
+                        ),
+                        lifecycle_module._InterfaceSection(
+                            own_poc, "port_channel", True, ("description original PoC",)
+                        ),
+                    )
+                    task = EosCompilerLifecycleTask(hostname=f"nrqeb{n:03}")
+                    task._data[f"interface_config_snapshot:local-{n}"] = {
+                        "interfaces": lifecycle_module._section_records(own_sections)
+                    }
+                    show = drivers[n].async_execute_show_or_configure_cmd_on_shell
+                    after_first_read = final.replace(
+                        "description new", "description new-during-restore"
+                    )
+                    outputs = iter((current, after_first_read))
+
+                    def execute(command: str, outputs: Iterator[str] = outputs) -> str:
+                        if command.startswith("enable\nconfigure terminal\n"):
+                            return ""
+                        return _scoped_readback(command, next(outputs))
+
+                    show.side_effect = execute
+                    own_current = (
+                        lifecycle_module._InterfaceSection(
+                            own_member, "physical", True, ()
+                        ),
+                        lifecycle_module._InterfaceSection(
+                            own_poc, "port_channel", False, ()
+                        ),
+                    )
+                    with (
+                        patch(
+                            f"{_MODULE}.async_get_device_driver",
+                            return_value=drivers[n],
+                        ),
+                        patch(
+                            f"{_MODULE}._read_interface_sections",
+                            side_effect=(own_current, own_sections),
+                        ),
+                    ):
+                        await task.run(
+                            {
+                                "action": "interface_config_restore",
+                                "hostname": f"nrqeb{n:03}",
+                                "operation_id": f"local-{n}",
+                                "incremental": True,
+                                "expected_channel_group": 100300 + n,
+                            }
+                        )
+                    await lifecycle_module._restore_scoped_routing_config(
+                        drivers[n], snapshots[n]
+                    )
+                    interface_commands = show.await_args_list[1].args[0]
+                    self.assertIn(
+                        f"{own_member}\ndescription original member", interface_commands
+                    )
+                    self.assertIn(
+                        f"{own_poc}\ndescription original PoC", interface_commands
+                    )
+                    routing_commands = show.await_args_list[3].args[0]
+                    self.assertIn("description IXIA-baseline", routing_commands)
+                    self.assertIn(f"router bgp 6500{n}\nno shutdown", routing_commands)
+                    for commands in (interface_commands, routing_commands):
+                        self.assertNotIn(foreign_member, commands)
+                        self.assertNotIn(f"Port-Channel{foreign_id}", commands)
+                        self.assertNotIn("configure replace", commands)
+                        self.assertNotIn("configure session", commands)
+                        self.assertIn("configure terminal", commands)

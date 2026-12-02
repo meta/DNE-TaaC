@@ -1473,6 +1473,11 @@ class TaacRunner:
             with suppress_console_logs(self.logger):
                 await self._async_run_oss_setup_tasks()
 
+        if not TAAC_OSS:
+            async with self._monitored_section("Coop /tmp heal"):
+                with suppress_console_logs(self.logger):
+                    await self.test_setup_orchestrator.async_restart_coop_if_tmp_unusable()
+
         log_section("PRE-IXIA SETUP TASKS", logger=self.logger)
         async with self._monitored_section("Pre-IXIA setup tasks"):
             with suppress_console_logs(self.logger):

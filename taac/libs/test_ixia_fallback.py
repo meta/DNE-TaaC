@@ -1922,6 +1922,7 @@ class SelectedCandidateTaskTest(unittest.IsolatedAsyncioTestCase):
         runner._add_host_to_device_os_type_data = MagicMock()
         runner._add_host_driver_args_data = MagicMock()
         runner.filter_custom_test_handlers_by_tags = MagicMock(return_value=[])
+        runner.test_setup_orchestrator.async_restart_coop_if_tmp_unusable = AsyncMock()
 
         async def select_secondary() -> None:
             runner.test_setup_orchestrator.selected_ixia_candidate = (
@@ -2671,3 +2672,91 @@ class SelectedCandidateTaskTest(unittest.IsolatedAsyncioTestCase):
         runner.test_setup_orchestrator.async_tearDown.assert_awaited_once_with(
             strict_ixia_cleanup=True
         )
+
+
+class CoopTmpHealOrderTest(unittest.IsolatedAsyncioTestCase):
+    """The Coop /tmp heal must run before the Pre-IXIA setup tasks, which can
+    already register COOP patchers (qoe/npi_qual `minipack_cpu_queue` does)."""
+
+    async def _run_setup(self, taac_oss: bool) -> tuple[list[object], list[str]]:
+        pre_task = taac_types.Task(
+            task_name="coop-register-patcher", params=taac_types.Params()
+        )
+        runner = TaacRunner(
+            _config(primary_setup_tasks=[pre_task]),
+            logger=logging.getLogger("taac-coop-tmp-heal-order-test"),
+            skip_basset_reservation=True,
+            skip_oss_setup_tasks=True,
+        )
+        events: list[object] = []
+        runner.run_tasks = AsyncMock(
+            side_effect=lambda tasks: events.append([task.task_name for task in tasks])
+        )
+        runner._add_oss_mock_device_data = MagicMock()
+        runner._add_host_to_device_os_type_data = MagicMock()
+        runner._add_host_driver_args_data = MagicMock()
+        runner.filter_custom_test_handlers_by_tags = MagicMock(return_value=[])
+        orchestrator = runner.test_setup_orchestrator
+        orchestrator.async_restart_coop_if_tmp_unusable = AsyncMock(
+            side_effect=lambda: events.append("coop /tmp heal")
+        )
+
+        async def set_up() -> None:
+            events.append("orchestrator setUp")
+            orchestrator.selected_ixia_candidate = runner.ixia_candidates[0]
+            orchestrator.ixia = None
+            orchestrator.test_topology = SimpleNamespace(devices=[])
+
+        orchestrator.async_setUp = AsyncMock(side_effect=set_up)
+
+        with patch.object(_taac_runner, "TAAC_OSS", taac_oss):
+            await runner.async_test_setUp()
+
+        return events, [section.name for section in runner.test_summary.sections]
+
+    async def test_heal_runs_in_its_own_section_before_pre_ixia_tasks(self) -> None:
+        events, sections = await self._run_setup(taac_oss=False)
+
+        self.assertEqual(
+            events[:3],
+            ["coop /tmp heal", ["coop-register-patcher"], "orchestrator setUp"],
+        )
+        self.assertLess(
+            sections.index("Coop /tmp heal"), sections.index("Pre-IXIA setup tasks")
+        )
+
+    async def test_oss_runs_have_no_heal_section(self) -> None:
+        events, sections = await self._run_setup(taac_oss=True)
+
+        self.assertNotIn("coop /tmp heal", events)
+        self.assertNotIn("Coop /tmp heal", sections)
+
+    async def test_orchestrator_heals_the_primary_endpoints(self) -> None:
+        orchestrator = TestSetupOrchestrator(_config(), MagicMock())
+        heal = AsyncMock()
+        with (
+            patch(f"{_MODULE}.TAAC_OSS", False),
+            patch(
+                f"{_INTERNAL_UTILS_MODULE}.async_restart_coop_if_tmp_unusable",
+                new=heal,
+                create=True,
+            ),
+        ):
+            await orchestrator.async_restart_coop_if_tmp_unusable()
+
+        heal.assert_awaited_once_with(["dut1"], orchestrator.logger)
+
+    async def test_orchestrator_heal_does_nothing_in_oss(self) -> None:
+        orchestrator = TestSetupOrchestrator(_config(), MagicMock())
+        heal = AsyncMock()
+        with (
+            patch(f"{_MODULE}.TAAC_OSS", True),
+            patch(
+                f"{_INTERNAL_UTILS_MODULE}.async_restart_coop_if_tmp_unusable",
+                new=heal,
+                create=True,
+            ),
+        ):
+            await orchestrator.async_restart_coop_if_tmp_unusable()
+
+        heal.assert_not_awaited()

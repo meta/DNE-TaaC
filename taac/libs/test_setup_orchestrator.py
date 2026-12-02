@@ -936,6 +936,18 @@ class TestSetupOrchestrator:
         else:
             await self._async_setUp_internal(test_device_names)
 
+    async def async_restart_coop_if_tmp_unusable(self) -> None:
+        if TAAC_OSS:
+            return
+        from taac.internal.internal_utils import (
+            async_restart_coop_if_tmp_unusable,
+        )
+
+        await async_restart_coop_if_tmp_unusable(
+            [endpoint.name for endpoint in self.ixia_candidates[0].endpoints],
+            self.logger,
+        )
+
     async def _async_setUp_oss(self, test_device_names: t.List[str]) -> None:
         """
         OSS test setup path:

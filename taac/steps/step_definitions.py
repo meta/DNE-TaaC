@@ -1464,9 +1464,16 @@ def create_bgp_nhg_random_storm_step(
     epoch_interval_seconds: int = 25,
     restoration_stage_prefix_count: int | None = None,
     fibagent_restart_after_epoch: int | None = None,
+    ixia_apply_timeout_seconds: int | None = None,
+    ixia_operation_timeout_seconds: int | None = None,
     description: str | None = None,
 ) -> Step:
-    """Create the topology-bound CICD-EBB-16 peer-by-prefix random storm."""
+    """Create the topology-bound CICD-EBB-16 peer-by-prefix random storm.
+
+    `ixia_apply_timeout_seconds` bounds one accepted IXIA ApplyOnTheFly, and
+    `ixia_operation_timeout_seconds` bounds one whole IXIA epoch operation.
+    Leave them None to keep the step's defaults.
+    """
     if not hostname:
         raise ValueError("hostname must be non-empty")
     if set(ixia_items_by_afi) != {"ipv4", "ipv6"}:
@@ -1571,6 +1578,27 @@ def create_bgp_nhg_random_storm_step(
                 "epoch_count"
             )
         staged_restore["fibagent_restart_after_epoch"] = fibagent_restart_after_epoch
+    ixia_budgets = {
+        key: value
+        for key, value in (
+            ("ixia_apply_timeout_seconds", ixia_apply_timeout_seconds),
+            ("ixia_operation_timeout_seconds", ixia_operation_timeout_seconds),
+        )
+        if value is not None
+    }
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        for value in ixia_budgets.values()
+    ):
+        raise ValueError("NHG random-storm IXIA budgets must be positive integers")
+    if (
+        ixia_apply_timeout_seconds is not None
+        and ixia_operation_timeout_seconds is not None
+        and ixia_operation_timeout_seconds <= ixia_apply_timeout_seconds
+    ):
+        raise ValueError(
+            "ixia_operation_timeout_seconds must exceed ixia_apply_timeout_seconds"
+        )
     return create_custom_step(
         params_dict={
             "custom_step_name": "bgp_nhg_random_storm",
@@ -1583,6 +1611,7 @@ def create_bgp_nhg_random_storm_step(
             "enable_control_plane_validation": enable_control_plane_validation,
             **numeric,
             **staged_restore,
+            **ixia_budgets,
         },
         description=description or "Run seeded dual-stack peer-by-prefix NHG storm",
     )

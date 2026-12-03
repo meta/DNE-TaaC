@@ -3109,6 +3109,8 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
     fibagent_nhg_watermark_high: int = 1000,
     fibagent_nhg_watermark_low: int = 1000,
     restoration_stage_prefix_count: int | None = None,
+    ixia_apply_timeout_seconds: int | None = None,
+    ixia_operation_timeout_seconds: int | None = None,
     enable_update_group: bool = True,
     exclude_bgp_mon: bool = True,
     bgp_mon_parent_network: str | None = None,
@@ -3129,6 +3131,10 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
             many prefixes per AFI at a time instead of all at once. A one-shot
             restore builds wide per-prefix intermediate groups that can
             transiently overflow the Jericho2 FecLevel2 table.
+        ixia_apply_timeout_seconds: Bound for one accepted IXIA ApplyOnTheFly,
+            or None for the step default.
+        ixia_operation_timeout_seconds: Bound for one whole IXIA epoch
+            operation, or None for the step default.
     """
     target_prefix_counts = tuple(
         items.get("target_prefix_count") for items in ixia_items_by_afi.values()
@@ -3241,6 +3247,8 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
                     fibagent_restart_after_epoch=(
                         epoch_count // 2 if epoch_count > 1 else None
                     ),
+                    ixia_apply_timeout_seconds=ixia_apply_timeout_seconds,
+                    ixia_operation_timeout_seconds=ixia_operation_timeout_seconds,
                 ),
                 create_steps_stage(
                     steps=[

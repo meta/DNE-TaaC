@@ -1785,6 +1785,10 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             epoch_interval_seconds=nhg_storm_epoch_interval_seconds,
             soak_duration=nhg_storm_soak_seconds,
             restoration_stage_prefix_count=_NHG_STORM_RESTORATION_STAGE_PREFIX_COUNT,
+            ixia_apply_timeout_seconds=scale.nhg_storm_ixia_apply_timeout_seconds,
+            ixia_operation_timeout_seconds=(
+                scale.nhg_storm_ixia_operation_timeout_seconds
+            ),
             nexthop_group_poll_interval_seconds=(nhg_storm_poll_interval_seconds),
             nexthop_group_min_samples=nhg_storm_min_eos_samples,
             nexthop_group_min_consecutive_samples=(

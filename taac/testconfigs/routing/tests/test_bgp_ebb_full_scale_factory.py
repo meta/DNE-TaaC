@@ -2718,6 +2718,41 @@ class Ebb16Fy27ContractTest(unittest.TestCase):
             },
         )
 
+    @staticmethod
+    def _storm_params(scale: EbbScaleProfile | None) -> dict[str, t.Any]:
+        kwargs: dict[str, t.Any] = {"scale": scale} if scale is not None else {}
+        config = factory.create_bgp_ebb_full_scale_test_config(
+            NRQEB009_ASH6,
+            name="EBB16_IXIA_BUDGETS",
+            playbooks_selected=[_C16_PLAYBOOK],
+            profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            enable_update_group=False,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            next_hops=EBB_NEXT_HOPS_IXIA03,
+            **kwargs,
+        )
+        (storm,) = [
+            payload
+            for playbook in config.playbooks or []
+            for stage in playbook.stages or []
+            for step in stage.steps or []
+            if (payload := _json_params(step.step_params)).get("custom_step_name")
+            == "bgp_nhg_random_storm"
+        ]
+        return storm
+
+    def test_fy27_storm_sizes_ixia_budgets_for_the_measured_epoch_one_apply(
+        self,
+    ) -> None:
+        storm = self._storm_params(EBB_FY27_SCALE)
+        self.assertEqual(360, storm["ixia_apply_timeout_seconds"])
+        self.assertEqual(540, storm["ixia_operation_timeout_seconds"])
+
+    def test_fy26_storm_keeps_the_step_default_ixia_budgets(self) -> None:
+        storm = self._storm_params(None)
+        self.assertNotIn("ixia_apply_timeout_seconds", storm)
+        self.assertNotIn("ixia_operation_timeout_seconds", storm)
+
     def test_fy26_membership_floor_and_sessions_are_unchanged(self) -> None:
         kwargs = self._storm_kwargs(None)
         self.assertEqual(750, kwargs["minimum_distinct_memberships_per_afi"])

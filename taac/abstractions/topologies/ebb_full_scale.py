@@ -165,6 +165,13 @@ class EbbScaleProfile:
             back one attribute mutation on IXIA.
         route_oscillation_advertise_threshold_seconds: Soft SLA for restoring
             advertised routes after each oscillation withdrawal.
+        nhg_storm_ixia_apply_timeout_seconds: Bound for one accepted IXIA
+            ApplyOnTheFly in the CICD-EBB-16 NHG storm, or None to keep the
+            step default.
+        nhg_storm_ixia_operation_timeout_seconds: Bound for one whole
+            CICD-EBB-16 IXIA epoch operation, or None to keep the step default.
+            Set it together with `nhg_storm_ixia_apply_timeout_seconds`, and
+            larger than it.
         drain_convergence_quiescence_seconds: Stability floor the
             plane drain/undrain convergence poll requires before declaring
             reconvergence. FY26 keeps the historical 30s; FY27 resolves a
@@ -219,6 +226,8 @@ class EbbScaleProfile:
     attribute_churn_transition_timeout_seconds: int = 60
     attribute_churn_ixia_apply_timeout_seconds: int = 60
     route_oscillation_advertise_threshold_seconds: int | None = None
+    nhg_storm_ixia_apply_timeout_seconds: int | None = None
+    nhg_storm_ixia_operation_timeout_seconds: int | None = None
     drain_convergence_quiescence_seconds: int = 30
     restart_reactivate_device_groups: bool = False
     restart_cycle_device_groups: bool = False
@@ -260,6 +269,7 @@ class EbbScaleProfile:
                 self.route_oscillation_advertise_threshold_seconds,
                 minimum=1,
             )
+        self._validate_nhg_storm_ixia_budgets()
         _require_count(
             "openr_injection_headroom", self.openr_injection_headroom, minimum=0
         )
@@ -299,6 +309,27 @@ class EbbScaleProfile:
             raise ValueError(
                 f"{self.name}: ibgp_planes_by_link must assign each Tornado plane "
                 f"{_EBB_TORNADO_PLANES} to exactly one nonempty link; got {links!r}"
+            )
+
+    def _validate_nhg_storm_ixia_budgets(self) -> None:
+        apply_timeout = self.nhg_storm_ixia_apply_timeout_seconds
+        operation_timeout = self.nhg_storm_ixia_operation_timeout_seconds
+        if (apply_timeout is None) != (operation_timeout is None):
+            raise ValueError(
+                f"{self.name}: set nhg_storm_ixia_apply_timeout_seconds and "
+                "nhg_storm_ixia_operation_timeout_seconds together"
+            )
+        if apply_timeout is None or operation_timeout is None:
+            return
+        _require_count("nhg_storm_ixia_apply_timeout_seconds", apply_timeout, minimum=1)
+        _require_count(
+            "nhg_storm_ixia_operation_timeout_seconds", operation_timeout, minimum=1
+        )
+        if operation_timeout <= apply_timeout:
+            raise ValueError(
+                f"{self.name}: nhg_storm_ixia_operation_timeout_seconds "
+                f"{operation_timeout} must exceed "
+                f"nhg_storm_ixia_apply_timeout_seconds {apply_timeout}"
             )
 
     @property
@@ -366,6 +397,13 @@ EBB_FY27_SCALE = EbbScaleProfile(
     attribute_churn_transition_timeout_seconds=150,
     attribute_churn_ixia_apply_timeout_seconds=150,
     route_oscillation_advertise_threshold_seconds=120,
+    # The CICD-EBB-16 epoch-1 ApplyOnTheFly took 231.4s and 233.1s to complete
+    # at FY27 full scale (R331, R332), against 126-129s at FY26. 360s is 1.5x
+    # the slowest, rounded up to 30s. The epoch bound adds the route-action
+    # settle bound (90s) and 1.5x the measured non-apply epoch work (<= 28s),
+    # rounded up to 60s.
+    nhg_storm_ixia_apply_timeout_seconds=360,
+    nhg_storm_ixia_operation_timeout_seconds=540,
     # EBB-14 at FY27 full scale certified at most 21.698s of per-peer RIB
     # stability against the historical 30s floor (25 complete 1,880-peer
     # maps, 19 adjacent changes over the 600s window), with exact

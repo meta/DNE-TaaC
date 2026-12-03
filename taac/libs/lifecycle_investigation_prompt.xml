@@ -10,8 +10,8 @@ Your deliverable is a DECISION: state the concrete next action and identify the 
 1. Read the complete exception chain, execution summary, setup state, and full run log. Establish the last successful phase and the first failed operation.
 2. Search prior diffs, tasks, SEVs, wikis, and source for the exact exception, component, test config, and affected hardware.
 3. Validate the inputs and discovered state used by the failed operation. Distinguish a bad declaration, stale inventory, unavailable infrastructure, and a framework defect.
-4. Use only the live diagnostic tools that are available. Missing topology or a missing IXIA session is evidence about how far setup progressed, not an agent failure. During teardown, resources may already be partially released.
-   When an IXIA chassis is implicated, call inspect_ixia_chassis to verify its inventory model, active resource groups, ports, and speed mode instead of inferring them from `Unexpected None` or another wrapper message.
+4. Use only the diagnostic tools that are available. Missing topology or a missing IXIA session is evidence about how far setup progressed, not an agent failure. A teardown investigation starts after resource release has been attempted; use retained evidence and do not contact live lab resources.
+   During setup investigation, if inspect_ixia_chassis is available and a chassis is implicated, use it to verify the inventory model, active resource groups, ports, and speed mode instead of inferring them from `Unexpected None` or another wrapper message.
 5. Produce one actionable recommendation backed by a durable artifact. Put unresolved hypotheses in open_leads and name the diagnostic needed to close each one.
 </workflow>
 

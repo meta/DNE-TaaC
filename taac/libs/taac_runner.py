@@ -4115,7 +4115,9 @@ class TaacRunner:
                 prompt=self._build_lifecycle_investigation_prompt(
                     phase, error, start_time
                 ),
-                tools=self._build_lifecycle_investigation_tools(start_time, error),
+                tools=self._build_lifecycle_investigation_tools(
+                    phase, start_time, error
+                ),
                 phase=phase,
                 label=f"TAAC investigation: {phase_label} | {self.test_config.name}",
                 timeout_sec=LIFECYCLE_INVESTIGATION_TIMEOUT_SEC,
@@ -4360,15 +4362,17 @@ class TaacRunner:
         test_case_start_time: int,
         ixia_config_snapshot: t.Optional[str],
         allow_missing_topology: bool = False,
+        *,
+        include_live_tools: bool = True,
     ) -> t.List["Function[str]"]:
-        """The agent's tool set, as closures over this runner's live state.
+        """The agent's tool set, as closures over this runner's state.
 
         Confucius' ``FunctionExtension`` derives each tool's name, description
         and JSON schema from its ``__name__``/``__doc__``/signature, so the
         runner must stay captured by closure and never appear as a parameter.
         """
-        topology = self._available_topology()
-        if topology is None and not allow_missing_topology:
+        topology = self._available_topology() if include_live_tools else None
+        if include_live_tools and topology is None and not allow_missing_topology:
             raise RuntimeError("topology has not been discovered yet")
         tool_topology = t.cast(TestTopology, topology)
 
@@ -4477,13 +4481,22 @@ class TaacRunner:
         return tools
 
     def _build_lifecycle_investigation_tools(
-        self, start_time: int, error: BaseException
+        self,
+        phase: trr_types.InvestigationPhase,
+        start_time: int,
+        error: BaseException,
     ) -> t.List["Function[str]"]:
+        # Teardown investigation follows resource release. Discovered topology
+        # remains available as evidence, not as authority to contact devices.
+        include_live_tools = phase == trr_types.InvestigationPhase.TEST_CONFIG_SETUP
         tools = self._build_investigation_tools(
             start_time,
             ixia_config_snapshot=None,
             allow_missing_topology=True,
+            include_live_tools=include_live_tools,
         )
+        if not include_live_tools:
+            return tools
         failure_message = str(error)
         candidate_hosts = {
             candidate.api_server_ip.casefold()

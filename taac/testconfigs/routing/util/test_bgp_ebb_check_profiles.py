@@ -39,6 +39,7 @@ from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
     create_standard_postchecks,
     create_standard_prechecks,
     create_standard_snapshot_checks,
+    STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
 )
 from taac.utils.hardware_capacity_utils import (
     HardwareCapacityThresholds,
@@ -946,3 +947,90 @@ class IbgpMimicParentsTest(unittest.TestCase):
                 ibgp_peers = _bounded_ecmp_peer_addresses(*ibgp)
                 self.assertEqual(256, sum(map(_in_scope, ebgp_peers)))
                 self.assertEqual(0, sum(map(_in_scope, ibgp_peers)))
+
+
+class PrecheckConvergenceBudgetThreadingTest(unittest.TestCase):
+    """Every standard-shape profile must honour the binding's budget.
+
+    The budget decides whether a late BGP++ boot blocks a playbook, so a
+    profile that silently dropped it would re-introduce exactly the failure
+    this plumbing exists to prevent.
+    """
+
+    STANDARD_SHAPE_PROFILES = (
+        CheckProfile.DAEMON_RESTART,
+        CheckProfile.COLD_START,
+        CheckProfile.OSCILLATION,
+        CheckProfile.DRAIN_UNDRAIN,
+        CheckProfile.CHURN_STORM,
+        CheckProfile.IGP_INSTABILITY,
+        CheckProfile.RUNTIME_UPDATE,
+    )
+
+    @staticmethod
+    def _check_params(check) -> dict:
+        params = getattr(check, "check_params", None)
+        raw = getattr(params, "json_params", None) if params else None
+        if not raw:
+            raise AssertionError(f"check {check.check_id!r} has no json params")
+        return json.loads(raw)
+
+    @classmethod
+    def _startup_convergence_params(cls, checks) -> dict:
+        for check in checks.prechecks:
+            if check.check_id == "startup_bgp_convergence":
+                return cls._check_params(check)
+        raise AssertionError("no startup_bgp_convergence precheck")
+
+    def _context(self, **kwargs) -> ProfileContext:
+        return ProfileContext(
+            peergroup_ibgp_v6="EB-EB-V6",
+            peergroup_ibgp_v4="EB-EB-V4",
+            expected_established_sessions=1880,
+            route_count_expected=140000,
+            **kwargs,
+        )
+
+    def test_default_context_keeps_the_shared_budget(self) -> None:
+        for profile in self.STANDARD_SHAPE_PROFILES:
+            with self.subTest(profile=profile):
+                params = self._startup_convergence_params(
+                    get_profile_checks(profile, self._context())
+                )
+                self.assertEqual(600, params["convergence_threshold"])
+                self.assertEqual(600, params["hard_timeout_seconds"])
+                self.assertNotIn("fail_on_converged_late", params)
+
+    def test_stall_advisory_budget_reaches_every_standard_profile(self) -> None:
+        for profile in self.STANDARD_SHAPE_PROFILES:
+            with self.subTest(profile=profile):
+                params = self._startup_convergence_params(
+                    get_profile_checks(
+                        profile,
+                        self._context(
+                            precheck_convergence=(
+                                STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET
+                            )
+                        ),
+                    )
+                )
+                self.assertEqual(600, params["convergence_threshold"])
+                self.assertEqual(1200, params["hard_timeout_seconds"])
+                self.assertFalse(params["fail_on_converged_late"])
+
+    def test_budget_does_not_touch_the_convergence_postcheck(self) -> None:
+        """The postcheck owns the SLA verdict and must stay strict."""
+        checks = get_profile_checks(
+            CheckProfile.DAEMON_RESTART,
+            self._context(
+                precheck_convergence=STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET
+            ),
+        )
+        postchecks = [
+            self._check_params(check)
+            for check in checks.postchecks
+            if check.check_id == "postcheck_bgp_convergence_time"
+        ]
+        self.assertEqual(1, len(postchecks))
+        self.assertEqual(600, postchecks[0]["convergence_threshold"])
+        self.assertNotIn("fail_on_converged_late", postchecks[0])

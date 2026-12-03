@@ -36,6 +36,7 @@ from taac.constants import BgpPlusPlusProfile
 from taac.task_definitions import (
     create_arista_create_file_from_config_task,
     create_arista_daemon_control_task,
+    create_bgp_lifecycle_convergence_task,
     create_deploy_tls_certs_task,
     create_eos_compiler_lifecycle_task,
     create_interface_ip_cleanup_task,
@@ -2163,6 +2164,95 @@ def insert_gateway_resolution_gate(
             args_dict={"device_group_names": list(device_group_names)},
         ),
     )
+    return tasks
+
+
+# Post-enable checks that fail setup fast on a broken stack; the readiness gate
+# waits behind them.
+_BGPCPP_FAIL_FAST_SETUP_TASKS: t.FrozenSet[str] = frozenset(
+    {"verify_bgpcpp_stack", "validate_bgpcpp_update_group_state"}
+)
+
+
+def insert_bgp_lifecycle_convergence_gate(
+    setup_tasks: t.Sequence[Task],
+    *,
+    device_name: str,
+    expected_established_sessions: int,
+    hard_timeout_seconds: float,
+    parent_prefixes_to_ignore: t.Optional[t.Sequence[str]] = None,
+) -> t.List[Task]:
+    """Block setup on BGP++ initialization after the post-IXIA Bgpcpp enable.
+
+    The enable returns as soon as the daemon is launched, so without this gate
+    setup declares itself DONE on a daemon that is still converging: the
+    Open/R route injection that follows, and then the first playbook's
+    prechecks, both run against a half-converged device, and the startup
+    convergence precheck ends up scoring a boot setup never waited for.
+
+    The gate passes once BGP++ reports INITIALIZED with at least one in-scope
+    session established. It does not wait for the whole population: IXIA peers
+    that stall after OPEN are recovered by each playbook's
+    ``bgp_ixia_session_recovery`` step and checked by its prechecks, so one
+    stuck peer must not hold setup to the timeout.
+
+    The gate sits after the post-enable ``verify_bgpcpp_stack`` and
+    ``validate_bgpcpp_update_group_state`` checks, so those still fail fast,
+    and before the first Open/R ``openr_route_action`` injection.
+
+    The EOS_BGP iptables chain is opened immediately before the enable. After
+    an EOS reload, or a state-guard restore of a post-reload snapshot, that
+    chain blocks BGP++ until it is flushed, and the flush that compiled setup
+    already carries runs last, after the Open/R injection. Without the earlier
+    open, no session could form while the gate waits. The final flush is kept.
+
+    Raises ``ValueError`` when the anchor enable task is missing or when an
+    Open/R route action already precedes it, so the gate cannot silently land
+    in the wrong place.
+    """
+    tasks = list(setup_tasks)
+    enable_index = next(
+        (
+            index
+            for index, task in enumerate(tasks)
+            if task.ixia_needed and _is_bgpcpp_enable_task(task)
+        ),
+        None,
+    )
+    if enable_index is None:
+        raise ValueError(
+            "BGP lifecycle convergence gate requires a post-IXIA Bgpcpp enable"
+        )
+    openr_indices = [
+        index
+        for index, task in enumerate(tasks)
+        if task.task_name == "openr_route_action"
+    ]
+    if any(index < enable_index for index in openr_indices):
+        raise ValueError(
+            "BGP lifecycle convergence gate must precede every "
+            "openr_route_action setup task"
+        )
+    gate_anchor = max(
+        (
+            index
+            for index in range(enable_index + 1, min(openr_indices, default=len(tasks)))
+            if tasks[index].task_name in _BGPCPP_FAIL_FAST_SETUP_TASKS
+        ),
+        default=enable_index,
+    )
+    tasks.insert(
+        gate_anchor + 1,
+        create_bgp_lifecycle_convergence_task(
+            hostname=device_name,
+            expected_established_sessions=expected_established_sessions,
+            hard_timeout_seconds=hard_timeout_seconds,
+            parent_prefixes_to_ignore=parent_prefixes_to_ignore,
+            require_initialized=True,
+            minimum_established_sessions=1,
+        ),
+    )
+    tasks[enable_index:enable_index] = _get_iptables_flush_tasks(device_name)
     return tasks
 
 

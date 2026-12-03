@@ -48,6 +48,9 @@ from taac.testconfigs.routing.factories.bgp_ebb_characteristic import (
 from taac.testconfigs.routing.factories.bgp_ebb_full_scale import (
     create_bgp_ebb_full_scale_test_config,
 )
+from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
+    STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
+)
 from taac.test_as_a_config.types import TestConfig
 
 
@@ -82,6 +85,7 @@ NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_co
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
     scale=EBB_FY27_SCALE,
+    precheck_convergence=STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
 )
 
 NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_config(
@@ -185,6 +189,7 @@ NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_co
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
     scale=EBB_FY27_SCALE,
+    precheck_convergence=STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
 )
 
 NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_config(

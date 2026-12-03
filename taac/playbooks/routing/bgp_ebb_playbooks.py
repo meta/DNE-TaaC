@@ -137,6 +137,8 @@ from taac.testconfigs.routing.util.bgp_ebb_check_profiles import (
 from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
     allow_expected_recovered_resource_logs,
     BgpMonScope,
+    DEFAULT_PRECHECK_CONVERGENCE_BUDGET,
+    PrecheckConvergenceBudget,
 )
 from taac.testconfigs.routing.util.bgp_ebb_periodic_tasks import (
     create_standard_periodic_tasks,
@@ -613,6 +615,9 @@ def get_bgp_ebb_daemon_restart_playbook(
     ibgp_pnh_step: t.Optional[int] = None,
     enable_restart_matrix: bool = False,
     restart_matrix_repeat_count: int = 3,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-01: BGP daemon restart.
@@ -697,6 +702,7 @@ def get_bgp_ebb_daemon_restart_playbook(
         bgp_mon=bgp_mon_scope,
         cpu_characterization=cpu_characterization,
         rss_delta=rss_delta,
+        precheck_convergence=precheck_convergence,
     )
     if enable_restart_matrix:
         restart_context = dataclasses.replace(
@@ -786,6 +792,9 @@ def get_bgp_ebb_cold_start_playbook(
     ibgp_pnh_count: t.Optional[int] = None,
     ibgp_pnh_step: t.Optional[int] = None,
     gateway_resolution_device_group_names: t.Sequence[str] = (),
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-02: BGP cold start.
@@ -890,6 +899,7 @@ def get_bgp_ebb_cold_start_playbook(
                 if enable_rss_delta_gate
                 else None
             ),
+            precheck_convergence=precheck_convergence,
         ),
     )
     stages = [
@@ -1064,6 +1074,9 @@ def get_bgp_ebb_attribute_churn_playbook(
     ibgp_pnh_step: t.Optional[int] = None,
     scale: "EbbScaleProfile | None" = None,
     ibgp_prefix_sources: t.Mapping[str, t.Mapping[str, object]] | None = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """Build CICD-EBB-10: BGP attribute churn.
 
@@ -1127,6 +1140,7 @@ def get_bgp_ebb_attribute_churn_playbook(
             full_session_snapshot=True,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_attribute_churn_playbook"
@@ -1259,6 +1273,9 @@ def get_bgp_ebb_route_storm_playbook(
     ibgp_pnh_start_ipv6s: t.Optional[t.Sequence[str]] = None,
     ibgp_pnh_count: t.Optional[int] = None,
     ibgp_pnh_step: t.Optional[int] = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """Build CICD-EBB-11: BGP route storm.
 
@@ -1317,6 +1334,7 @@ def get_bgp_ebb_route_storm_playbook(
             bgp_mon=bgp_mon_scope,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_route_storm_playbook"
@@ -1381,6 +1399,9 @@ def get_bgp_ebb_igp_pnh_metric_oscillation_playbook(
     characterization: CharacterizationConfig = DISABLED,
     characterization_gates: CharacterizationGates = NO_CHARACTERIZATION_GATES,
     bgp_mon_parent_network: str | None = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-07: IGP PNH metric oscillation.
@@ -1456,6 +1477,7 @@ def get_bgp_ebb_igp_pnh_metric_oscillation_playbook(
             bgp_mon=bgp_mon_scope,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_igp_pnh_metric_oscillation_playbook"
@@ -1606,6 +1628,9 @@ def get_bgp_ebb_route_registry_runtime_update_playbook(
     ibgp_pnh_start_ipv6s: t.Optional[t.Sequence[str]] = None,
     ibgp_pnh_count: t.Optional[int] = None,
     ibgp_pnh_step: t.Optional[int] = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-12: Route-registry runtime update.
@@ -1713,6 +1738,7 @@ def get_bgp_ebb_route_registry_runtime_update_playbook(
             route_count_histogram_by_afi=(expected_route_count_histogram_by_afi),
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     return Playbook(
@@ -1849,6 +1875,9 @@ def get_bgp_ebb_multipath_group_oscillation_playbook(
     ibgp_pnh_start_ipv6s: t.Optional[t.Sequence[str]] = None,
     ibgp_pnh_count: t.Optional[int] = None,
     ibgp_pnh_step: t.Optional[int] = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-09: Multipath-group oscillation.
@@ -1935,6 +1964,7 @@ def get_bgp_ebb_multipath_group_oscillation_playbook(
             snapshot_skip_uptime=True,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_multipath_group_oscillation_playbook"
@@ -2044,6 +2074,9 @@ def get_bgp_ebb_fauu_drain_undrain_playbook(
     ibgp_pnh_count: int | None = None,
     ibgp_pnh_step: int | None = None,
     require_stable_restoration_baseline: bool = False,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-13: FAUU drain and undrain.
@@ -2100,6 +2133,7 @@ def get_bgp_ebb_fauu_drain_undrain_playbook(
             ibgp_pnh_step=ibgp_pnh_step,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     return Playbook(
@@ -2166,6 +2200,9 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
     characterization: CharacterizationConfig = DISABLED,
     characterization_gates: CharacterizationGates = NO_CHARACTERIZATION_GATES,
     quiescence_window_seconds: int = 30,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-14: Plane drain and undrain.
@@ -2214,6 +2251,7 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
             check_ibgp_pnh=(profile == BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R),
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     return Playbook(
@@ -2256,6 +2294,9 @@ def get_bgp_ebb_longevity_playbook(
     characterization: CharacterizationConfig = DISABLED,
     characterization_gates: CharacterizationGates = NO_CHARACTERIZATION_GATES,
     bgp_mon_parent_network: str | None = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-15: Longevity.
@@ -2297,6 +2338,7 @@ def get_bgp_ebb_longevity_playbook(
             bgp_mon=bgp_mon_scope,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_longevity_playbook"
@@ -2356,6 +2398,9 @@ def get_bgp_ebb_ebgp_route_oscillation_playbook(
     ibgp_pnh_start_ipv6s: t.Optional[t.Sequence[str]] = None,
     ibgp_pnh_count: t.Optional[int] = None,
     ibgp_pnh_step: t.Optional[int] = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-05: eBGP route oscillation.
@@ -2404,6 +2449,7 @@ def get_bgp_ebb_ebgp_route_oscillation_playbook(
             parent_prefixes_to_ignore=all_parent_prefixes_to_ignore,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_ebgp_route_oscillation_playbook"
@@ -2499,6 +2545,9 @@ def get_bgp_ebb_ibgp_route_oscillation_playbook(
     ibgp_pnh_start_ipv6s: t.Optional[t.Sequence[str]] = None,
     ibgp_pnh_count: t.Optional[int] = None,
     ibgp_pnh_step: t.Optional[int] = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-06: iBGP route oscillation.
@@ -2547,6 +2596,7 @@ def get_bgp_ebb_ibgp_route_oscillation_playbook(
             parent_prefixes_to_ignore=all_parent_prefixes_to_ignore,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_ibgp_route_oscillation_playbook"
@@ -2630,6 +2680,9 @@ def get_bgp_ebb_igp_unresolvable_pnh_playbook(
     tcp_dump_capture_interface: t.Optional[str] = None,
     characterization: CharacterizationConfig = DISABLED,
     characterization_gates: CharacterizationGates = NO_CHARACTERIZATION_GATES,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-08: IGP unresolvable PNH.
@@ -2703,6 +2756,7 @@ def get_bgp_ebb_igp_unresolvable_pnh_playbook(
             bgp_mon=bgp_mon_scope,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_igp_unresolvable_pnh_playbook"
@@ -2790,6 +2844,9 @@ def get_bgp_ebb_ebgp_session_oscillation_playbook(
     ibgp_pnh_start_ipv6s: t.Optional[t.Sequence[str]] = None,
     ibgp_pnh_count: t.Optional[int] = None,
     ibgp_pnh_step: t.Optional[int] = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-03: eBGP session oscillation.
@@ -2837,6 +2894,7 @@ def get_bgp_ebb_ebgp_session_oscillation_playbook(
             snapshot_skip_uptime=True,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_ebgp_session_oscillation_playbook"
@@ -2936,6 +2994,9 @@ def get_bgp_ebb_ibgp_plane_session_oscillation_playbook(
     ibgp_pnh_start_ipv6s: t.Optional[t.Sequence[str]] = None,
     ibgp_pnh_count: t.Optional[int] = None,
     ibgp_pnh_step: t.Optional[int] = None,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """
     Build CICD-EBB-04: iBGP plane session oscillation.
@@ -2986,6 +3047,7 @@ def get_bgp_ebb_ibgp_plane_session_oscillation_playbook(
             snapshot_skip_uptime=True,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     playbook_name = "bgp_ebb_ibgp_plane_session_oscillation_playbook"
@@ -3116,6 +3178,9 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
     bgp_mon_parent_network: str | None = None,
     characterization: CharacterizationConfig = DISABLED,
     characterization_gates: CharacterizationGates = NO_CHARACTERIZATION_GATES,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> Playbook:
     """Build CICD-EBB-16: High-cardinality nexthop-group random storm.
 
@@ -3174,6 +3239,7 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
             ),
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
+            precheck_convergence=precheck_convergence,
         ),
     )
     return Playbook(

@@ -105,10 +105,82 @@ _RIB_FIB_HEAL_LATENCY_POLL_SEC = 10
 _BGP_SESSION_RETRY_COUNT = 3
 _BGP_SESSION_RETRY_DELAY_SECONDS = 10.0
 
-# BGP convergence-time threshold (seconds), shared by the precheck and postcheck
-# convergence checks. Doubles as the precheck's self-wait budget for the device
-# to reach INITIALIZED; sized for post-restart / cold-boot convergence.
+# BGP convergence-time threshold (seconds): the soft SLA the pre- and
+# postcheck convergence checks score against. Unchanged FY26 value; the gates
+# that need a different budget take one per binding rather than moving this.
 _BGP_CONVERGENCE_THRESHOLD_SECONDS = 600
+
+# Hard observation cap for the precheck's convergence check, i.e. how long it
+# self-waits for the device to publish the initialization events. Equal to the
+# soft threshold by default, which is the runtime's own behaviour when the cap
+# is omitted; a binding whose startup convergence legitimately runs past the
+# SLA raises this so the gate still measures and reports the real duration
+# instead of reporting "no events within the hard timeout".
+_BGP_PRECHECK_CONVERGENCE_HARD_TIMEOUT_SECONDS = _BGP_CONVERGENCE_THRESHOLD_SECONDS
+
+
+@dataclasses.dataclass(frozen=True)
+class PrecheckConvergenceBudget:
+    """How the startup-convergence precheck scores one binding's cold start.
+
+    The three values are meaningless apart. A soft SLA without a hard
+    observation cap cannot measure a breach -- the observer stops at the cap
+    and reports "no events" instead of the real duration -- and relaxing the
+    verdict without keeping the SLA would stop recording the breach at all.
+    Binding them into one value is the same reasoning as ``BgpMonScope``: it
+    makes "raised the cap but forgot the verdict" unrepresentable, and a
+    future per-binding knob is added here rather than at every call site.
+
+    ``fail_on_converged_late=False`` keeps the SLA and still measures and
+    reports a breach, but lets a device that demonstrably reached INITIALIZED
+    satisfy the readiness gate. The gate still fails a device that never
+    reached it: that is ``NOT_CONVERGED``, not ``CONVERGED_LATE``.
+    """
+
+    threshold_seconds: int = _BGP_CONVERGENCE_THRESHOLD_SECONDS
+    hard_timeout_seconds: int = _BGP_PRECHECK_CONVERGENCE_HARD_TIMEOUT_SECONDS
+    fail_on_converged_late: bool = True
+
+    def __post_init__(self) -> None:
+        if self.threshold_seconds <= 0:
+            raise ValueError("threshold_seconds must be positive")
+        if self.hard_timeout_seconds < self.threshold_seconds:
+            raise ValueError(
+                "hard_timeout_seconds "
+                f"({self.hard_timeout_seconds}) must be >= threshold_seconds "
+                f"({self.threshold_seconds})"
+            )
+
+
+# Shared default, hoisted for the same reason as DEFAULT_BGP_MON_SCOPE: a
+# constructor call in an argument default is evaluated once at definition time
+# (FLAKE8 B008), and the frozen instance is safe to share.
+DEFAULT_PRECHECK_CONVERGENCE_BUDGET = PrecheckConvergenceBudget()
+
+# Budget for a binding whose device stalls between EOR_SENT and INITIALIZED.
+#
+# The SLA is deliberately unchanged at 600s: the stall is a BGP++ (Thames)
+# regression, not a testbed-readiness fault, and the breach stays visible in
+# the precheck's result message, the results table and the check's logged
+# convergence record. What changes is who the breach stops. The record the
+# precheck reads is the daemon's own boot-time event history, so one slow
+# startup fails the readiness gate of every playbook scheduled on that boot --
+# the later ones replaying the identical record in a fraction of a second,
+# with no test stage ever running. Measured on R331.1: nrqeb006 non-UG
+# 893.58s total with a 465.07s EOR_SENT -> INITIALIZED tail, nrqeb009 non-UG
+# 719.55s with a 451.11s tail, both re-failing their second playbook on the
+# replayed record; the healthy comparators on the same release are 70.85s
+# (nrqeb007 non-UG, 44.74s tail) and 494.89s (nrqeb009 UG, 18.42s tail).
+#
+# The cap is raised to the postcheck's lifecycle hard timeout so the gate
+# keeps observing past the SLA and reports the real duration instead of "no
+# events within the hard timeout", and a device that never reaches
+# INITIALIZED still fails the gate: that outcome is NOT_CONVERGED, which this
+# budget does not relax.
+STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET = PrecheckConvergenceBudget(
+    hard_timeout_seconds=1200,
+    fail_on_converged_late=False,
+)
 
 
 def bgp_mon_ignore_prefix(bgp_mon_parent_network: str | None = None) -> str:
@@ -185,6 +257,9 @@ def create_standard_prechecks(
     ibgp_pnh_count: t.Optional[int] = None,
     ibgp_pnh_step: t.Optional[int] = None,
     check_bgp_convergence: bool = True,
+    convergence_budget: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
     check_hardware_capacity: bool = True,
     rp_file_path: str | None = None,
     bgp_session_retry_count: int = _BGP_SESSION_RETRY_COUNT,
@@ -227,9 +302,14 @@ def create_standard_prechecks(
         ibgp_pnh_step: Address stride within a range, from the same plan.
         check_bgp_convergence: Add the BGP++ initialization-events convergence
             precheck (default True). Asserts the device reached INITIALIZED
-            within the convergence threshold (self-waits up to it). The strict
-            canonical-sequence and EOR-timer-expiry assertions stay relaxed;
-            see the comment at the check for why.
+            within the convergence threshold (self-waits up to the hard
+            timeout). The strict canonical-sequence and EOR-timer-expiry
+            assertions stay relaxed; see the comment at the check for why.
+        convergence_budget: Per-binding budget for the startup-convergence
+            precheck: the soft SLA it scores against, the hard cap it observes
+            for, and whether a late-but-complete convergence fails the gate.
+            Defaults to the shared FY26 budget (600s SLA, cap equal to it,
+            late convergence fatal).
         check_hardware_capacity: Add the startup FEC/ECMP capacity gate.
             Defaults to True for existing EBB callers. Set False when the
             qualification case does not define hardware-capacity preconditions.
@@ -336,8 +416,10 @@ def create_standard_prechecks(
         )
 
     # Pre-condition 5: BGP++ initialization-events convergence — assert the
-    # device reached INITIALIZED within the threshold. Self-waits up to the
-    # threshold for post-restart convergence.
+    # device reached INITIALIZED, and score how long that took against the
+    # soft SLA. Self-waits up to the hard timeout for post-restart
+    # convergence; the hard timeout is passed explicitly so a binding can keep
+    # observing past the SLA and report the real duration.
     #
     # The strict canonical-sequence and EOR-timer-expiry assertions are relaxed
     # (fail_on_eor_expired/validate_sequence=False). They were relaxed for a
@@ -349,8 +431,15 @@ def create_standard_prechecks(
     if check_bgp_convergence:
         prechecks.append(
             create_bgp_convergence_check(
-                convergence_threshold=_BGP_CONVERGENCE_THRESHOLD_SECONDS,
+                convergence_threshold=convergence_budget.threshold_seconds,
+                hard_timeout_seconds=convergence_budget.hard_timeout_seconds,
                 fail_on_eor_expired=False,
+                # Serialize only the opt-out: the runtime already fails a late
+                # convergence, so emitting True everywhere would change every
+                # config's payload without changing any behaviour.
+                fail_on_converged_late=(
+                    None if convergence_budget.fail_on_converged_late else False
+                ),
                 validate_sequence=False,
                 check_id="startup_bgp_convergence",
             )

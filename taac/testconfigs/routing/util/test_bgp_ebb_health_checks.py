@@ -19,6 +19,8 @@ from taac.abstractions.topologies.ebb_full_scale import (
 from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
     create_standard_postchecks,
     create_standard_prechecks,
+    PrecheckConvergenceBudget,
+    STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
 )
 from taac.health_check.health_check import types as hc_types
 
@@ -128,6 +130,54 @@ class CommonHealthChecksBgpConvergenceTest(unittest.TestCase):
             check_bgp_convergence=False,
         )
         self.assertFalse(any(c.check_id == self.PRECHECK_ID for c in checks))
+
+    def test_default_budget_caps_observation_at_the_sla(self):
+        """The default hard cap equals the SLA, which is what the runtime does
+        when the cap is omitted, and the advisory opt-out is not serialized."""
+        checks = create_standard_prechecks(
+            peergroup_ibgp_v6="EB-EB-V6",
+            peergroup_ibgp_v4="EB-EB-V4",
+        )
+        params = _json_params(_find_check(checks, self.PRECHECK_ID))
+        self.assertEqual(600, params["convergence_threshold"])
+        self.assertEqual(600, params["hard_timeout_seconds"])
+        self.assertNotIn("fail_on_converged_late", params)
+
+    def test_stall_advisory_budget_keeps_the_sla_and_relaxes_the_verdict(self):
+        """The per-binding stall budget observes past the SLA and makes a
+        late-but-complete startup advisory, without moving the SLA."""
+        checks = create_standard_prechecks(
+            peergroup_ibgp_v6="EB-EB-V6",
+            peergroup_ibgp_v4="EB-EB-V4",
+            convergence_budget=STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
+        )
+        params = _json_params(_find_check(checks, self.PRECHECK_ID))
+        self.assertEqual(600, params["convergence_threshold"])
+        self.assertEqual(1200, params["hard_timeout_seconds"])
+        self.assertFalse(params["fail_on_converged_late"])
+
+    def test_per_binding_budget_is_threaded(self):
+        checks = create_standard_prechecks(
+            peergroup_ibgp_v6="EB-EB-V6",
+            peergroup_ibgp_v4="EB-EB-V4",
+            convergence_budget=PrecheckConvergenceBudget(
+                threshold_seconds=900,
+                hard_timeout_seconds=1800,
+            ),
+        )
+        params = _json_params(_find_check(checks, self.PRECHECK_ID))
+        self.assertEqual(900, params["convergence_threshold"])
+        self.assertEqual(1800, params["hard_timeout_seconds"])
+        self.assertNotIn("fail_on_converged_late", params)
+
+    def test_budget_rejects_a_cap_below_the_sla(self):
+        """A cap under the SLA can never observe a breach, so it is rejected
+        where it is written rather than at runtime."""
+        with self.assertRaises(ValueError):
+            PrecheckConvergenceBudget(
+                threshold_seconds=600,
+                hard_timeout_seconds=300,
+            )
 
 
 class CommonHealthChecksHardwareCapacityTest(unittest.TestCase):

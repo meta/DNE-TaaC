@@ -448,3 +448,136 @@ class BgpConvergenceHealthCheckTest(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertIn("soft_threshold_seconds=none", message)
+
+    # ---- fail_on_converged_late (readiness vs SLA) ----
+    async def test_converged_late_passes_when_late_is_advisory(self):
+        events = _full_ordered_events()
+        events[BgpInitializationEvent.INITIALIZED] = 202_000
+        self.health_check.driver.async_get_bgp_initialization_events = AsyncMock(
+            return_value=events
+        )
+
+        result = await self.health_check._run(
+            self.device,
+            self.input,
+            {
+                "convergence_threshold": 150,
+                "hard_timeout_seconds": 300,
+                "fail_on_converged_late": False,
+            },
+        )
+
+        self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status)
+        self.assertIn("outcome=CONVERGED_LATE", result.message)
+        self.assertIn("201.00 seconds", result.message)
+        self.assertIn("advisory", result.message)
+        self.assertEqual(
+            "CONVERGED_LATE",
+            self.health_check.data_to_log["convergence_outcome"],
+        )
+        self.assertTrue(self.health_check.data_to_log["convergence_late_advisory"])
+
+    async def test_within_sla_is_not_marked_advisory(self):
+        self.health_check.driver.async_get_bgp_initialization_events = AsyncMock(
+            return_value=_full_ordered_events()
+        )
+
+        result = await self.health_check._run(
+            self.device,
+            self.input,
+            {
+                "convergence_threshold": 150,
+                "hard_timeout_seconds": 300,
+                "fail_on_converged_late": False,
+            },
+        )
+
+        self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status)
+        self.assertIn("outcome=WITHIN_SLA", result.message)
+        self.assertNotIn("advisory", result.message)
+        self.assertNotIn("convergence_late_advisory", self.health_check.data_to_log)
+
+    async def test_never_initialized_still_fails_when_late_is_advisory(self):
+        events = _full_ordered_events()
+        del events[BgpInitializationEvent.INITIALIZED]
+        self.health_check.driver.async_get_bgp_initialization_events = AsyncMock(
+            return_value=events
+        )
+
+        result = await self.health_check._run(
+            self.device,
+            self.input,
+            {
+                "convergence_threshold": 0.005,
+                "hard_timeout_seconds": 0.01,
+                "poll_interval_seconds": 0.001,
+                "fail_on_converged_late": False,
+            },
+        )
+
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn("outcome=NOT_CONVERGED", result.message)
+
+    async def test_advisory_late_still_fails_on_expired_eor_timer(self):
+        events = _full_ordered_events()
+        events[BgpInitializationEvent.INITIALIZED] = 202_000
+        events[BgpInitializationEvent.EOR_TIMER_EXPIRED] = 100_000
+        self.health_check.driver.async_get_bgp_initialization_events = AsyncMock(
+            return_value=events
+        )
+
+        result = await self.health_check._run(
+            self.device,
+            self.input,
+            {
+                "convergence_threshold": 150,
+                "hard_timeout_seconds": 300,
+                "fail_on_converged_late": False,
+                "fail_on_eor_expired": True,
+            },
+        )
+
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn("EOR timer expired", result.message)
+        # A latched semantic failure withdraws the advisory itself: triage
+        # must not read a failing result as a waived SLA breach.
+        self.assertNotIn("advisory", result.message)
+        self.assertNotIn("readiness is satisfied", result.message)
+        self.assertNotIn("convergence_late_advisory", self.health_check.data_to_log)
+
+    async def test_advisory_late_still_fails_on_reversed_event_timestamps(self):
+        """A reversal latched on one poll withdraws the advisory of a late boot.
+
+        The first poll sees INITIALIZED stamped before AGENT_CONFIGURED; the
+        next sees the same late, complete boot that
+        `test_converged_late_passes_when_late_is_advisory` passes as advisory.
+        The observation is therefore CONVERGED_LATE, so only the latched
+        reversal can make the verdict FAIL and keep it from being advisory.
+        """
+        reversed_events = _full_ordered_events()
+        reversed_events[BgpInitializationEvent.INITIALIZED] = 0
+        late_events = _full_ordered_events()
+        late_events[BgpInitializationEvent.INITIALIZED] = 202_000
+        self.health_check.driver.async_get_bgp_initialization_events = AsyncMock(
+            side_effect=[reversed_events, late_events, late_events]
+        )
+
+        result = await self.health_check._run(
+            self.device,
+            self.input,
+            {
+                "convergence_threshold": 150,
+                "hard_timeout_seconds": 300,
+                "poll_interval_seconds": 0.001,
+                "fail_on_converged_late": False,
+            },
+        )
+
+        self.assertEqual(
+            "CONVERGED_LATE", self.health_check.data_to_log["convergence_outcome"]
+        )
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn("timestamps are reversed", result.message)
+        self.assertNotIn("advisory", result.message)
+        self.assertNotIn("readiness is satisfied", result.message)
+        self.assertNotIn("convergence_late_advisory", self.health_check.data_to_log)

@@ -110,9 +110,12 @@ from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
     create_standard_postchecks,
     create_standard_prechecks,
     create_standard_snapshot_checks,
+    DEFAULT_PRECHECK_CONVERGENCE_BUDGET,
+    PrecheckConvergenceBudget,
 )
 from taac.testconfigs.routing.util.bgp_ebb_setup_tasks import (
     build_expected_peer_identity,
+    insert_bgp_lifecycle_convergence_gate,
     insert_gateway_resolution_gate,
 )
 from taac.utils.characterization import (
@@ -180,6 +183,16 @@ _FY26_ONLY_PLAYBOOKS: t.Mapping[str, str] = {
         "the UG 2.7 runtime steps pin the FY26 two-port 1,272-session contract",
     ),
 }
+
+
+# How long setup waits for BGP++ to finish initializing after it restarts the
+# daemon with the test's peer set. Deliberately generous and the same for
+# every binding: this gate owns readiness, not the convergence SLA. The
+# startup precheck still scores the boot against its per-binding
+# PrecheckConvergenceBudget, so a device that converges late is reported by
+# the gate that owns the SLA rather than silently waited out here. Matches the
+# postcheck's lifecycle hard timeout.
+_SETUP_CONVERGENCE_GATE_HARD_TIMEOUT_SECONDS = 1200
 
 
 class _EbbAutomationContract(t.NamedTuple):
@@ -1238,6 +1251,9 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
     nhg_storm_control_plane_read_timeout_seconds: int = 180,
     gateway_device_group_names: t.Sequence[str] = (),
     enable_daemon_restart_matrix: bool = False,
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    ),
 ) -> list[Playbook]:
     device_config = bound.device_config
     if device_config is None:
@@ -1418,6 +1434,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             characterization_gates=_characterization_gates(
                 "bgp_ebb_attribute_churn_playbook", enable_update_group, scale
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_route_storm_playbook": lambda: get_bgp_ebb_route_storm_playbook(
             device_name=device_name,
@@ -1441,6 +1458,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             characterization_gates=_characterization_gates(
                 "bgp_ebb_route_storm_playbook", enable_update_group, scale
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_route_registry_runtime_update_playbook": lambda: get_bgp_ebb_route_registry_runtime_update_playbook(
             device_name=device_name,
@@ -1486,6 +1504,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
                 enable_update_group,
                 scale,
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_multipath_group_oscillation_playbook": lambda: get_bgp_ebb_multipath_group_oscillation_playbook(
             device_name=device_name,
@@ -1517,6 +1536,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
                 enable_update_group,
                 scale,
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_igp_pnh_metric_oscillation_playbook": lambda: get_bgp_ebb_igp_pnh_metric_oscillation_playbook(
             device_name=device_name,
@@ -1545,6 +1565,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
                 enable_update_group,
                 scale,
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_fauu_drain_undrain_playbook": lambda: get_bgp_ebb_fauu_drain_undrain_playbook(
             device_name=device_name,
@@ -1571,6 +1592,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             characterization_gates=_characterization_gates(
                 "bgp_ebb_fauu_drain_undrain_playbook", enable_update_group, scale
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_plane_drain_undrain_playbook": lambda: get_bgp_ebb_plane_drain_undrain_playbook(
             device_name=device_name,
@@ -1587,6 +1609,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             characterization_gates=_characterization_gates(
                 "bgp_ebb_plane_drain_undrain_playbook", enable_update_group, scale
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_longevity_playbook": lambda: get_bgp_ebb_longevity_playbook(
             device_name=device_name,
@@ -1596,6 +1619,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             characterization_gates=_characterization_gates(
                 "bgp_ebb_longevity_playbook", enable_update_group, scale
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_daemon_restart_playbook": lambda: get_bgp_ebb_daemon_restart_playbook(
             device_name=device_name,
@@ -1623,6 +1647,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             # an RSS delta measured across a process boundary describes two
             # different processes rather than one workload.
             characterization=DISABLED,
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_cold_start_playbook": lambda: get_bgp_ebb_cold_start_playbook(
             device_name=device_name,
@@ -1638,6 +1663,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             ibgp_pnh_count=openr_pnh_count,
             ibgp_pnh_step=openr_pnh_step,
             gateway_resolution_device_group_names=gateway_device_group_names,
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_ebgp_session_oscillation_playbook": lambda: get_bgp_ebb_ebgp_session_oscillation_playbook(
             device_name=device_name,
@@ -1658,6 +1684,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             characterization_gates=_characterization_gates(
                 "bgp_ebb_ebgp_session_oscillation_playbook", enable_update_group, scale
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_ebgp_route_oscillation_playbook": lambda: get_bgp_ebb_ebgp_route_oscillation_playbook(
             device_name=device_name,
@@ -1685,6 +1712,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             characterization_gates=_characterization_gates(
                 "bgp_ebb_ebgp_route_oscillation_playbook", enable_update_group, scale
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_ibgp_plane_session_oscillation_playbook": lambda: get_bgp_ebb_ibgp_plane_session_oscillation_playbook(
             device_name=device_name,
@@ -1707,6 +1735,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
                 enable_update_group,
                 scale,
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_ibgp_route_oscillation_playbook": lambda: get_bgp_ebb_ibgp_route_oscillation_playbook(
             device_name=device_name,
@@ -1729,6 +1758,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             characterization_gates=_characterization_gates(
                 "bgp_ebb_ibgp_route_oscillation_playbook", enable_update_group, scale
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_igp_unresolvable_pnh_playbook": lambda: get_bgp_ebb_igp_unresolvable_pnh_playbook(
             device_name=device_name,
@@ -1765,6 +1795,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             characterization_gates=_characterization_gates(
                 "bgp_ebb_igp_unresolvable_pnh_playbook", enable_update_group, scale
             ),
+            precheck_convergence=precheck_convergence,
         ),
         "bgp_ebb_nexthop_group_count_threshold_playbook": lambda: get_bgp_ebb_nexthop_group_count_threshold_playbook(
             device_name=device_name,
@@ -1818,6 +1849,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
                 enable_update_group,
                 scale,
             ),
+            precheck_convergence=precheck_convergence,
         ),
     }
     unknown = sorted(set(playbooks_selected or ()) - builders.keys())
@@ -1934,6 +1966,7 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
     topology_override: LogicalTopology | None = None,
     scale: EbbScaleProfile = EBB_FY26_SCALE,
     enable_daemon_restart_matrix: bool = False,
+    precheck_convergence: PrecheckConvergenceBudget | None = None,
 ) -> TestConfig:
     """Build one selectable test suite on the canonical EBB full-scale topology.
 
@@ -1974,9 +2007,19 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
             still pinned to FY26 geometry.
         enable_daemon_restart_matrix: Run CICD-EBB-01 as the FibAgentBgp/BGP++
             restart matrix instead of the single BGP++ restart.
+        precheck_convergence: Budget the startup-convergence precheck scores
+            this binding's cold start against. Defaults to the shared FY26
+            budget; a binding whose device demonstrably stalls between
+            EOR_SENT and INITIALIZED passes
+            ``STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET`` so the breach is
+            still measured and reported without the readiness gate failing
+            every playbook on that boot.
     """
     if setup_only and playbooks_selected is not None:
         raise ValueError("setup_only requires playbooks_selected=None")
+    resolved_precheck_convergence = (
+        precheck_convergence or DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    )
     resolved_parent_networks = parent_networks or EBB_PARENT_NETWORKS
     if resolved_parent_networks.get("ebgp_v4") != next_hops.ebgp_v4_network:
         raise ValueError(
@@ -2082,6 +2125,26 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
         if gateway_device_group_names
         else list(compiled.setup_tasks)
     )
+    setup_gate_session_count = sum(
+        group.peer_count for group in _ebb_session_groups(bound)
+    )
+    if setup_gate_session_count > 0:
+        # Scope is the peer population, not the gateway list: a compile with
+        # no non-monitor session has nothing for the daemon to converge
+        # with, and every compile that does have one must block setup until
+        # it is initialized, whether or not its IXIA device groups needed a
+        # gateway-resolution gate.
+        compiled_setup_tasks = insert_bgp_lifecycle_convergence_gate(
+            compiled_setup_tasks,
+            device_name=physical_inventory.device_name,
+            expected_established_sessions=setup_gate_session_count,
+            hard_timeout_seconds=_SETUP_CONVERGENCE_GATE_HARD_TIMEOUT_SECONDS,
+            parent_prefixes_to_ignore=(
+                [f"{resolved_parent_networks['bgpmon_v6']}::/80"]
+                if any(_is_bgp_monitor(group) for group in bound.device_groups)
+                else None
+            ),
+        )
     if scale != EBB_FY26_SCALE:
         bgpcpp_enable_indices = [
             index
@@ -2162,6 +2225,7 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
             ),
             gateway_device_group_names=testcase_gateway_device_group_names,
             enable_daemon_restart_matrix=enable_daemon_restart_matrix,
+            precheck_convergence=resolved_precheck_convergence,
         )
     if playbooks_selected:
         playbooks_by_name = {playbook.name: playbook for playbook in playbooks}

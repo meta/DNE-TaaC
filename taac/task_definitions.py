@@ -777,6 +777,68 @@ def create_wait_for_bgp_convergence_task(
     )
 
 
+def create_bgp_lifecycle_convergence_task(
+    hostname: str,
+    expected_established_sessions: int,
+    hard_timeout_seconds: float,
+    *,
+    parent_prefixes_to_ignore: t.Optional[t.Sequence[str]] = None,
+    require_initialized: bool = True,
+    poll_interval_seconds: t.Optional[float] = None,
+    minimum_established_sessions: int = 1,
+) -> Task:
+    """Create the setup gate that blocks until BGP++ finishes initializing.
+
+    Unlike ``create_wait_for_bgp_convergence_task``, which polls the EOS CLI's
+    ``show bgp convergence`` state, this observes the BGP++ session population
+    and initialization events, so it can require the terminal INITIALIZED
+    milestone that the startup-convergence precheck later scores.
+
+    Args:
+        hostname: DUT whose BGP++ lifecycle the gate observes.
+        expected_established_sessions: In-scope session population, logged
+            against the established count; must be positive.
+        hard_timeout_seconds: How long to wait before failing setup.
+        parent_prefixes_to_ignore: Peer parents excluded from the session
+            count, e.g. the chassis BGP-MON parent prefix.
+        require_initialized: Also require the terminal INITIALIZED event
+            (default True). False waits on the session population alone.
+        poll_interval_seconds: Poll interval; None uses the task's default.
+        minimum_established_sessions: In-scope sessions that must be
+            established before the gate passes (default 1, which proves the
+            control plane can reach a peer). Peers beyond it are left to the
+            playbooks' session recovery and prechecks.
+
+    Returns:
+        Task object that runs ``BgpLifecycleConvergenceTask`` at setup time.
+    """
+    if expected_established_sessions <= 0:
+        raise ValueError("expected_established_sessions must be positive")
+    if hard_timeout_seconds <= 0:
+        raise ValueError("hard_timeout_seconds must be positive")
+    if not 1 <= minimum_established_sessions <= expected_established_sessions:
+        raise ValueError(
+            "minimum_established_sessions must be between 1 and "
+            "expected_established_sessions"
+        )
+    params: t.Dict[str, t.Any] = {
+        "hostname": hostname,
+        "expected_established_sessions": expected_established_sessions,
+        "minimum_established_sessions": minimum_established_sessions,
+        "hard_timeout_seconds": hard_timeout_seconds,
+        "require_initialized": require_initialized,
+    }
+    if parent_prefixes_to_ignore:
+        params["parent_prefixes_to_ignore"] = list(parent_prefixes_to_ignore)
+    if poll_interval_seconds is not None:
+        params["poll_interval_seconds"] = poll_interval_seconds
+    return Task(
+        task_name="bgp_lifecycle_convergence",
+        params=Params(json_params=json.dumps(params)),
+        ixia_needed=True,
+    )
+
+
 def create_configure_parallel_bgp_peers_task(
     hostname: str,
     peer_configs: t.Optional[t.List[t.Dict[str, t.Any]]] = None,

@@ -494,6 +494,7 @@ def create_bgp_convergence_check(
     stability_window_seconds: t.Optional[float] = None,
     predicate_timeout_seconds: t.Optional[float] = None,
     fail_on_eor_expired: t.Optional[bool] = None,
+    fail_on_converged_late: t.Optional[bool] = None,
     validate_sequence: t.Optional[bool] = None,
     extra_json_params: t.Optional[t.Dict[str, t.Any]] = None,
     check_id: t.Optional[str] = None,
@@ -515,6 +516,13 @@ def create_bgp_convergence_check(
     single-threshold behavior. Supplying a larger hard timeout keeps measuring
     after the SLA is breached without changing the eventual FAIL verdict.
 
+    `fail_on_converged_late` decides whether a convergence that completed but
+    breached the soft SLA (`CONVERGED_LATE`) fails the check. Default (None) =
+    today's behavior, where only `WITHIN_SLA` passes. Setting it False keeps
+    the measured time and the breach in the result message while letting a
+    readiness gate pass on a device that did reach the end event; a device that
+    never reached it (`NOT_CONVERGED`) still fails.
+
     `validate_sequence` opts into asserting the BGP++ initialization events
     occurred in the canonical order (terminal INITIALIZED reached, no present
     event out of timestamp order). Default (None) = off — byte-identical to
@@ -523,6 +531,8 @@ def create_bgp_convergence_check(
     Args:
         hard_timeout_seconds: Maximum continuous observation time. Defaults at
             runtime to `convergence_threshold` when omitted.
+        fail_on_converged_late: Whether a late-but-complete convergence fails
+            the check. Runtime default is True.
         poll_interval_seconds: Delay between predicate observations. Runtime
             default is 5 seconds.
         stability_window_seconds: Continuous-convergence confirmation window.
@@ -549,6 +559,8 @@ def create_bgp_convergence_check(
     }
     if fail_on_eor_expired is not None:
         json_payload["fail_on_eor_expired"] = fail_on_eor_expired
+    if fail_on_converged_late is not None:
+        json_payload["fail_on_converged_late"] = fail_on_converged_late
     if validate_sequence is not None:
         json_payload["validate_sequence"] = validate_sequence
     if extra_json_params is not None:

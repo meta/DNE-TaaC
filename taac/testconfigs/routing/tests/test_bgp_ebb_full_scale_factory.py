@@ -1323,6 +1323,12 @@ def _gateless_namespace(module: ModuleType) -> dict[str, t.Any]:
 
 
 def _without_gateway_gates(config: taac_types.TestConfig) -> taac_types.TestConfig:
+    """Strip the IXIA gateway-resolution gates.
+
+    The BGP++ lifecycle convergence gate is deliberately not stripped: it is
+    scoped by the peer population rather than by the gateway list, so the
+    gate-free build carries it too and it must compare equal on both sides.
+    """
     return config(
         setup_tasks=[
             task
@@ -1434,7 +1440,9 @@ class GatewayResolutionGateTest(unittest.TestCase):
                     and _json_params(tasks[index].params).get("daemon_name") == "Bgpcpp"
                     and _json_params(tasks[index].params).get("action") == "enable"
                 )
-                expected_gate_offset = 2 if name in _FY27_CANARY_NAMES else 1
+                # The EOS_BGP open, and on FY27 the BGP++ startup flags, sit
+                # between the gate and the enable.
+                expected_gate_offset = 3 if name in _FY27_CANARY_NAMES else 2
                 self.assertEqual(first_bgpcpp_enable - expected_gate_offset, gates[0])
                 self.assertLess(last_interface_ip, gates[0])
                 names = _gate_device_group_names(tasks[gates[0]].params)
@@ -3074,3 +3082,271 @@ class StandingOpenRFullScaleTest(unittest.TestCase):
                     "configure replace",
                 ):
                     self.assertNotIn(forbidden, serialized)
+
+
+class SetupConvergenceGateTest(unittest.TestCase):
+    """Setup must not declare DONE on a BGP++ daemon that is still converging.
+
+    The daemon's initialization-event record is what the startup precheck
+    scores, and it survives for the whole boot, so a setup that returns while
+    the daemon converges makes every playbook on that boot read a record
+    nobody waited for.
+    """
+
+    @staticmethod
+    def _setup_tasks(config) -> list:
+        return list(config.setup_tasks or [])
+
+    @staticmethod
+    def _params(task) -> dict:
+        return json.loads(task.params.json_params or "{}")
+
+    def _config(self, **kwargs):
+        return factory.create_bgp_ebb_full_scale_test_config(
+            NRQEB009_ASH6,
+            name="SETUP_CONVERGENCE_GATE_TEST",
+            profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            next_hops=EBB_NEXT_HOPS_IXIA03,
+            scale=EBB_FY27_SCALE,
+            setup_only=True,
+            **kwargs,
+        )
+
+    def _gate_order(self, tasks) -> dict:
+        names = [task.task_name for task in tasks]
+        enable_indices = [
+            index
+            for index, task in enumerate(tasks)
+            if task.task_name == "arista_daemon_control"
+            and self._params(task).get("daemon_name") == "Bgpcpp"
+            and self._params(task).get("action") == "enable"
+        ]
+        self.assertEqual(1, len(enable_indices))
+        return {
+            "gates": [
+                index
+                for index, name in enumerate(names)
+                if name == "bgp_lifecycle_convergence"
+            ],
+            "enable": enable_indices[0],
+            "fail_fast": [
+                index
+                for index, name in enumerate(names)
+                if name in ("verify_bgpcpp_stack", "validate_bgpcpp_update_group_state")
+            ],
+            "openr": [
+                index
+                for index, name in enumerate(names)
+                if name == "openr_route_action"
+            ],
+        }
+
+    def test_gate_follows_the_fail_fast_stack_checks_and_precedes_openr(self):
+        """A broken stack still fails fast, ahead of the readiness wait."""
+        order = self._gate_order(self._setup_tasks(self._config()))
+
+        self.assertEqual(1, len(order["gates"]))
+        gate = order["gates"][0]
+        self.assertEqual(2, len(order["fail_fast"]))
+        self.assertTrue(
+            all(order["enable"] < index < gate for index in order["fail_fast"])
+        )
+        self.assertEqual(max(order["fail_fast"]) + 1, gate)
+        self.assertTrue(order["openr"])
+        self.assertLess(gate, min(order["openr"]))
+
+    def test_gate_is_scoped_by_peers_not_by_the_gateway_list(self):
+        """A binding whose compile names no IXIA gateway still gets the gate.
+
+        The gateway-resolution gate and this one answer different questions,
+        so tying this one to the gateway list would leave any gateway-less
+        binding with live peers declaring setup DONE on a converging daemon.
+        """
+        with mock.patch.object(
+            factory, "_enabled_ixia_device_group_names", return_value=[]
+        ):
+            tasks = self._setup_tasks(self._config())
+
+        self.assertFalse(
+            any(_is_gateway_gate(task.params) for task in tasks),
+            "the gateway gate should be absent in this build",
+        )
+        names = [task.task_name for task in tasks]
+        gate_indices = [
+            index
+            for index, name in enumerate(names)
+            if name == "bgp_lifecycle_convergence"
+        ]
+        enable_indices = [
+            index
+            for index, task in enumerate(tasks)
+            if task.task_name == "arista_daemon_control"
+            and self._params(task).get("daemon_name") == "Bgpcpp"
+            and self._params(task).get("action") == "enable"
+        ]
+        self.assertEqual(1, len(gate_indices))
+        self.assertLess(enable_indices[0], gate_indices[0])
+
+    def test_gate_requires_initialized_and_the_bound_session_population(self):
+        """The gate passes on INITIALIZED plus one session, not on the full count.
+
+        It still records the exact population the startup session precheck
+        expects, so its log reads established against expected.
+        """
+        from taac.testconfigs.routing import cicd_ebb_int_tc
+
+        config = cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG
+        gate = next(
+            task
+            for task in self._setup_tasks(config)
+            if task.task_name == "bgp_lifecycle_convergence"
+        )
+        params = self._params(gate)
+        precheck_expected = {
+            check.check_params.static_params[
+                "expected_established_session_count"
+            ].int_value
+            for playbook in config.playbooks or []
+            for check in playbook.prechecks or []
+            if check.check_id == "startup_bgp_session_verification"
+            and check.check_params is not None
+            and check.check_params.static_params
+        }
+
+        self.assertTrue(gate.ixia_needed)
+        self.assertTrue(params["require_initialized"])
+        self.assertEqual(1, params["minimum_established_sessions"])
+        self.assertEqual(1200, params["hard_timeout_seconds"])
+        self.assertEqual({1880}, precheck_expected)
+        self.assertEqual(1880, params["expected_established_sessions"])
+        # The FY27 canary binds no BGP monitor, so no parent is excluded.
+        self.assertNotIn("parent_prefixes_to_ignore", params)
+
+
+class SetupEosBgpFirewallOrderTest(unittest.TestCase):
+    """The setup gate must not wait on sessions the EOS firewall still blocks.
+
+    After an EOS reload, or a state-guard restore of a post-reload snapshot,
+    the EOS_BGP chain drops BGP++ until it is opened. Compiled setup opens it
+    last, after the Open/R injection, so the gate placed before that injection
+    needs its own earlier open.
+    """
+
+    _OPEN_COMMANDS = (
+        "bash sudo iptables -F EOS_BGP",
+        "bash sudo iptables -A EOS_BGP -j ACCEPT",
+        "bash sudo ip6tables -F EOS_BGP",
+        "bash sudo ip6tables -A EOS_BGP -j ACCEPT",
+    )
+
+    @classmethod
+    def _opens_eos_bgp(cls, task) -> bool:
+        if task.task_name != "run_commands_on_shell":
+            return False
+        cmds = json.loads(task.params.json_params or "{}").get("cmds", [])
+        return all(command in cmds for command in cls._OPEN_COMMANDS)
+
+    @staticmethod
+    def _is_post_ixia_bgpcpp_enable(task) -> bool:
+        params = json.loads(task.params.json_params or "{}")
+        return (
+            bool(task.ixia_needed)
+            and task.task_name == "arista_daemon_control"
+            and params.get("daemon_name") == "Bgpcpp"
+            and params.get("action") == "enable"
+        )
+
+    def test_eos_bgp_opens_before_the_bgpcpp_enable_and_the_gate(self):
+        from taac.testconfigs.routing import cicd_ebb_int_tc
+
+        for config in (
+            cicd_ebb_int_tc.NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG,
+            cicd_ebb_int_tc.NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_UG,
+            cicd_ebb_int_tc.NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG,
+            cicd_ebb_int_tc.NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG,
+            cicd_ebb_int_tc.NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG,
+            cicd_ebb_int_tc.NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG,
+            cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG,
+            cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG,
+        ):
+            with self.subTest(config=config.name):
+                tasks = list(config.setup_tasks or [])
+                open_indices = [
+                    index
+                    for index, task in enumerate(tasks)
+                    if self._opens_eos_bgp(task)
+                ]
+                enable_index = next(
+                    index
+                    for index, task in enumerate(tasks)
+                    if self._is_post_ixia_bgpcpp_enable(task)
+                )
+                gate_index = next(
+                    index
+                    for index, task in enumerate(tasks)
+                    if task.task_name == "bgp_lifecycle_convergence"
+                )
+                openr_indices = [
+                    index
+                    for index, task in enumerate(tasks)
+                    if task.task_name == "openr_route_action"
+                ]
+
+                self.assertEqual(2, len(open_indices))
+                self.assertTrue(all(tasks[index].ixia_needed for index in open_indices))
+                self.assertLess(open_indices[0], enable_index)
+                self.assertLess(enable_index, gate_index)
+                # The final flush stays after the Open/R injection.
+                self.assertGreater(
+                    open_indices[-1], max(openr_indices, default=gate_index)
+                )
+
+
+class BindingPrecheckConvergenceBudgetTest(unittest.TestCase):
+    """The stall budget is per binding, not per mode.
+
+    nrqeb007 non-UG converged in 70.85s on the same release that stalled
+    nrqeb006 and nrqeb009 non-UG, so keying the relaxed verdict on
+    ``enable_update_group`` would blind a gate that is working.
+    """
+
+    @staticmethod
+    def _startup_convergence_params(config) -> list[dict]:
+        return [
+            json.loads(check.check_params.json_params)
+            for playbook in config.playbooks or []
+            for check in playbook.prechecks or []
+            if check.check_id == "startup_bgp_convergence"
+        ]
+
+    def test_stalling_non_ug_bindings_treat_a_late_boot_as_advisory(self):
+        from taac.testconfigs.routing import cicd_ebb_int_tc
+
+        for config in (
+            cicd_ebb_int_tc.NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG,
+            cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG,
+        ):
+            with self.subTest(config=config.name):
+                payloads = self._startup_convergence_params(config)
+                self.assertTrue(payloads)
+                for params in payloads:
+                    self.assertEqual(600, params["convergence_threshold"])
+                    self.assertEqual(1200, params["hard_timeout_seconds"])
+                    self.assertFalse(params["fail_on_converged_late"])
+
+    def test_every_other_binding_keeps_todays_verdict(self):
+        from taac.testconfigs.routing import cicd_ebb_int_tc
+
+        for config in (
+            cicd_ebb_int_tc.NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG,
+            cicd_ebb_int_tc.NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG,
+            cicd_ebb_int_tc.NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG,
+        ):
+            with self.subTest(config=config.name):
+                payloads = self._startup_convergence_params(config)
+                self.assertTrue(payloads)
+                for params in payloads:
+                    self.assertEqual(600, params["convergence_threshold"])
+                    self.assertEqual(600, params["hard_timeout_seconds"])
+                    self.assertNotIn("fail_on_converged_late", params)

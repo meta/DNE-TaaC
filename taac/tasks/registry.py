@@ -13,6 +13,9 @@ if t.TYPE_CHECKING or not TAAC_OSS:
     from taac.internal.tasks.bgp_clear_route_filter_task import (
         BgpClearRouteFilterTask,
     )
+    from taac.internal.tasks.bgp_lifecycle_convergence_task import (
+        BgpLifecycleConvergenceTask,
+    )
     from taac.internal.tasks.bgp_peer_group_config_task import (
         GetEnforceFirstAsRejectsTask,
         SetPeerGroupEnforceFirstAsTask,
@@ -279,6 +282,7 @@ if not TAAC_OSS:
             EosCompilerLifecycleTask,
             EosOsUpgradeTask,
             BgpQueueBackpressurePoll,
+            BgpLifecycleConvergenceTask,
             BgpRouteRegistryCleanupTask,
             BgpSetRouteFilterTask,
             BgpClearRouteFilterTask,

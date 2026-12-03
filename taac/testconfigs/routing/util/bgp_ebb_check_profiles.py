@@ -67,6 +67,8 @@ from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
     create_standard_prechecks,
     create_standard_snapshot_checks,
     DEFAULT_BGP_MON_SCOPE,
+    DEFAULT_PRECHECK_CONVERGENCE_BUDGET,
+    PrecheckConvergenceBudget,
 )
 from taac.health_check.health_check import types as hc_types
 from taac.test_as_a_config.types import PointInTimeHealthCheck, SnapshotHealthCheck
@@ -306,6 +308,15 @@ class ProfileContext:
     log_window_start_jq_var: str = "test_case_start_time"
     log_window_end_jq_var: str | None = "test_case_end_time"
     snapshot_post_checkpoint_id: str | None = None
+    # Precheck convergence budget for this binding. The default is the shared
+    # FY26 budget (600s soft SLA, hard observation cap equal to it, a late
+    # convergence failing the gate). A binding whose startup convergence
+    # legitimately runs past the SLA raises the cap and clears
+    # ``fail_on_converged_late`` so the breach is measured and reported
+    # without the readiness gate blocking every playbook on the same boot.
+    precheck_convergence: PrecheckConvergenceBudget = (
+        DEFAULT_PRECHECK_CONVERGENCE_BUDGET
+    )
 
 
 class ProfileChecks(t.NamedTuple):
@@ -355,6 +366,7 @@ def _daemon_restart(ctx: ProfileContext) -> ProfileChecks:
             ibgp_pnh_count=ctx.ibgp_pnh_count,
             ibgp_pnh_step=ctx.ibgp_pnh_step,
             bgp_mon=ctx.bgp_mon,
+            convergence_budget=ctx.precheck_convergence,
         ),
         postchecks=create_standard_postchecks(
             postcheck_thresholds=ctx.postcheck_thresholds,
@@ -439,6 +451,7 @@ def _cold_start(ctx: ProfileContext) -> ProfileChecks:
             ibgp_pnh_count=ctx.ibgp_pnh_count,
             ibgp_pnh_step=ctx.ibgp_pnh_step,
             bgp_mon=ctx.bgp_mon,
+            convergence_budget=ctx.precheck_convergence,
         ),
         postchecks=create_standard_postchecks(
             postcheck_thresholds=ctx.postcheck_thresholds,
@@ -478,6 +491,7 @@ def _oscillation(ctx: ProfileContext) -> ProfileChecks:
             ibgp_pnh_count=ctx.ibgp_pnh_count,
             ibgp_pnh_step=ctx.ibgp_pnh_step,
             bgp_mon=ctx.bgp_mon,
+            convergence_budget=ctx.precheck_convergence,
         ),
         postchecks=create_standard_postchecks(
             postcheck_thresholds=ctx.postcheck_thresholds,
@@ -520,6 +534,7 @@ def _drain_undrain(ctx: ProfileContext) -> ProfileChecks:
             ibgp_pnh_count=ctx.ibgp_pnh_count,
             ibgp_pnh_step=ctx.ibgp_pnh_step,
             bgp_mon=ctx.bgp_mon,
+            convergence_budget=ctx.precheck_convergence,
         ),
         postchecks=create_standard_postchecks(
             check_bgp_convergence=False,
@@ -553,6 +568,7 @@ def _churn_storm(ctx: ProfileContext) -> ProfileChecks:
             ibgp_pnh_count=ctx.ibgp_pnh_count,
             ibgp_pnh_step=ctx.ibgp_pnh_step,
             bgp_mon=ctx.bgp_mon,
+            convergence_budget=ctx.precheck_convergence,
         ),
         postchecks=create_standard_postchecks(
             check_bgp_convergence=False,
@@ -606,6 +622,7 @@ def _igp_instability(ctx: ProfileContext) -> ProfileChecks:
             ibgp_pnh_count=ctx.ibgp_pnh_count,
             ibgp_pnh_step=ctx.ibgp_pnh_step,
             bgp_mon=ctx.bgp_mon,
+            convergence_budget=ctx.precheck_convergence,
         ),
         postchecks=postchecks,
         snapshot_checks=create_standard_snapshot_checks(
@@ -734,6 +751,7 @@ def _runtime_update(ctx: ProfileContext) -> ProfileChecks:
             ibgp_pnh_count=ctx.ibgp_pnh_count,
             ibgp_pnh_step=ctx.ibgp_pnh_step,
             bgp_mon=ctx.bgp_mon,
+            convergence_budget=ctx.precheck_convergence,
         )
         + [
             create_bgp_route_count_verification_check(

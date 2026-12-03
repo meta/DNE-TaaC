@@ -5322,6 +5322,14 @@ class Ixia:
                 )
             pending = self._bgp_sessions_not_up(started_ranges)
 
+    def recent_server_errors(self) -> list[str]:
+        """Return the latest IxNetwork server errors and warnings, oldest first.
+
+        A port whose CPU stops answering shows up here ("Port ... is not CPU
+        ready") rather than in per-session state.
+        """
+        return self._recent_ixia_server_errors()
+
     def _recent_ixia_server_errors(self) -> list[str]:
         try:
             errors = [

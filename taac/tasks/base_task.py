@@ -60,6 +60,9 @@ class _SharedDataView(dict):
 
 class BaseTask:
     NAME: t.Optional[str] = None
+    # Declare on the concrete class only after auditing all task parameters and
+    # device effects for use of the scoped driver factory, including helpers.
+    SUPPORTS_DUT_LOCAL_TEARDOWN: t.ClassVar[bool] = False
 
     def __init__(
         self,

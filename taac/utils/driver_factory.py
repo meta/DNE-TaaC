@@ -1,8 +1,13 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # pyre-unsafe
+import asyncio
 import json
 import logging
 import typing as t
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import wraps
 
 from taac.constants import OS_TO_DEVICE_OS_TYPE_MAP
 from taac.driver.abstract_switch import AbstractSwitch
@@ -131,8 +136,73 @@ def register_driver_class(
     DEVICE_OS_DRIVER_CLASS_MAP[device_os_type] = driver_class
 
 
+class DutTeardownScopeError(ValueError):
+    """A teardown task violated or could not establish its device scope."""
+
+
+@dataclass
+class DutTeardownScope:
+    owner: str
+    violation: DutTeardownScopeError | None = None
+    closed: bool = False
+
+    def refuse(self, reason: str) -> t.NoReturn:
+        if self.violation is None:
+            self.violation = DutTeardownScopeError(reason)
+        raise self.violation
+
+    def check_hostname(self, hostname: object, *, source: str) -> str:
+        if self.closed:
+            self.refuse(f"DUT-local teardown scope for {self.owner!r} has ended")
+        if (
+            not isinstance(hostname, str)
+            or hostname.casefold() != self.owner.casefold()
+        ):
+            self.refuse(
+                f"DUT-local teardown owned by {self.owner!r} refused "
+                f"{source} {hostname!r}"
+            )
+        if self.violation is not None:
+            raise self.violation
+        return self.owner
+
+
+_DUT_TEARDOWN_SCOPE: ContextVar[DutTeardownScope | None] = ContextVar(
+    "taac_dut_teardown_scope", default=None
+)
+
+
+def current_dut_teardown_scope() -> DutTeardownScope | None:
+    return _DUT_TEARDOWN_SCOPE.get()
+
+
+@contextmanager
+def dut_teardown_driver_scope(owner: str) -> t.Iterator[None]:
+    parent = current_dut_teardown_scope()
+    if parent is not None:
+        parent.refuse("Cannot replace an active DUT-local teardown scope")
+    scope = DutTeardownScope(owner)
+    token = _DUT_TEARDOWN_SCOPE.set(scope)
+    try:
+        yield
+        if scope.violation is not None:
+            raise scope.violation
+    except asyncio.CancelledError as error:
+        if scope.violation is not None:
+            error.add_note(str(scope.violation))
+            LOGGER.error(str(scope.violation))
+        raise
+    except Exception as error:
+        if scope.violation is not None and scope.violation is not error:
+            raise scope.violation from error
+        raise
+    finally:
+        scope.closed = True
+        _DUT_TEARDOWN_SCOPE.reset(token)
+
+
 @async_memoize_timed(3600)
-async def async_get_device_driver(
+async def _get_device_driver(
     hostname: str, logger: t.Optional[ConsoleFileLogger] = None
 ) -> AbstractSwitch:
     """
@@ -225,3 +295,17 @@ async def async_get_device_driver(
         )
 
     return device_driver_class
+
+
+@wraps(_get_device_driver)
+async def async_get_device_driver(
+    hostname: str, logger: t.Optional[ConsoleFileLogger] = None
+) -> AbstractSwitch:
+    # Check before the shared cache: a driver acquired earlier (or by another
+    # run) must not be returned to a teardown task owned by another DUT.
+    scope = current_dut_teardown_scope()
+    if scope is not None:
+        hostname = scope.check_hostname(hostname, source="driver lookup for")
+    if logger is None:
+        return await _get_device_driver(hostname)
+    return await _get_device_driver(hostname, logger)

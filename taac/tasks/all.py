@@ -1609,6 +1609,7 @@ class ProgramAgentRoutes(BaseTask):
     """
 
     NAME = "program_agent_routes"
+    SUPPORTS_DUT_LOCAL_TEARDOWN = True
 
     async def run(self, params: t.Dict[str, t.Any]) -> None:
         hostname = params["hostname"]

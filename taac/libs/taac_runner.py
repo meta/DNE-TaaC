@@ -13,7 +13,7 @@ import time
 import traceback
 import typing as t
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -153,6 +153,8 @@ from taac.utils.driver_factory import (
     add_host_to_device_os_type_data,
     add_host_to_driver_args_data,
     async_get_device_driver,
+    dut_teardown_driver_scope,
+    DutTeardownScopeError,
 )
 from taac.utils.fb303_counter_utils import async_query_counters
 from taac.utils.investigation_log_marker import (
@@ -493,6 +495,9 @@ def _is_terminal_restore(task: taac_types.Task) -> bool:
     return isinstance(action, str) and action in _TERMINAL_RESTORE_ACTIONS
 
 
+_DUT_LOCAL_TEARDOWN_TAG = "teardown:dut_local"
+
+
 def _task_target_hostname(task: taac_types.Task) -> str | None:
     hostname = task.hostname
     return hostname if isinstance(hostname, str) and hostname else None
@@ -657,6 +662,10 @@ class TaacRunner:
         self.skip_teardown_tasks = skip_teardown_tasks
         self.skip_all_tasks = skip_all_tasks
         self._skip_test_config_teardown_tasks = False
+        self._dut_local_teardown = _DUT_LOCAL_TEARDOWN_TAG in (
+            self.test_config.tags or ()
+        )
+        self._resolved_teardown_duts: tuple[str, ...] = ()
         self._declared_state_guards: set[str] = set()
         self._armed_state_guards: set[str] = set()
         self.skip_periodic_tasks = skip_periodic_tasks
@@ -835,24 +844,44 @@ class TaacRunner:
         sleep_time=_TASK_RETRY_SLEEP_SECONDS,
         exceptions=(Exception,),
     )
-    async def _run_task_with_retry(self, task: taac_types.Task) -> ValueError | None:
+    async def _run_task_with_retry(
+        self, task: taac_types.Task, *, teardown_owner: str | None = None
+    ) -> ValueError | None:
         """Retry one task without replaying already completed stateful tasks.
 
-        A lifecycle-metadata refusal is returned rather than raised so it is
-        never retried.
+        Metadata and ownership refusals are returned so that they aren't retried.
         """
-        dict_params = self.parameter_evaluator.evaluate(task.params)
         try:
-            _check_lifecycle_metadata(task, dict_params)
-        except ValueError as refusal:
+            with (
+                dut_teardown_driver_scope(teardown_owner)
+                if teardown_owner is not None
+                else nullcontext()
+            ):
+                params = task.params
+                if (
+                    teardown_owner is not None
+                    and params is not None
+                    and params.jq_params
+                    and "hostname" in params.jq_params
+                    and not self.parameter_evaluator.jq_vars
+                ):
+                    raise DutTeardownScopeError(
+                        "DUT-local teardown cannot evaluate hostname without JQ bindings"
+                    )
+                dict_params = self.parameter_evaluator.evaluate(params)
+                try:
+                    _check_lifecycle_metadata(task, dict_params)
+                except ValueError as refusal:
+                    return refusal
+                await run_task(
+                    task,
+                    dict_params,
+                    t.cast(TaacIxia, self.ixia),
+                    self.logger,
+                    self.shared_task_data,
+                )
+        except DutTeardownScopeError as refusal:
             return refusal
-        await run_task(
-            task,
-            dict_params,
-            t.cast(TaacIxia, self.ixia),
-            self.logger,
-            self.shared_task_data,
-        )
         return None
 
     async def _run_task_once(
@@ -861,19 +890,72 @@ class TaacRunner:
         *,
         index: int,
         total: int,
+        teardown_owner: str | None = None,
     ) -> None:
         task_desc = task.description or task.task_name
         self.logger.warning(
             f"[Task {index}/{total}] Running: {task_desc} (host: {task.hostname})"
         )
         start = time.time()
-        refusal = await self._run_task_with_retry(task)
+        refusal = await self._run_task_with_retry(task, teardown_owner=teardown_owner)
         if refusal is not None:
             raise refusal
         elapsed = time.time() - start
         self.logger.warning(
             f"[Task {index}/{total}] Completed: {task_desc} ({elapsed:.1f}s)"
         )
+
+    def _teardown_task_owner(self, task: taac_types.Task) -> str:
+        duts = {
+            hostname.casefold(): hostname for hostname in self._resolved_teardown_duts
+        }
+        if (
+            not duts
+            or len(duts) != len(self._resolved_teardown_duts)
+            or any(not hostname or hostname != hostname.strip() for hostname in duts)
+        ):
+            raise DutTeardownScopeError(
+                "DUT-local teardown requires a nonempty, unambiguous set of resolved DUTs"
+            )
+        if any(
+            alias.casefold() in duts and alias.casefold() != hostname.casefold()
+            for alias, hostname in self._basset_endpoint_bindings.items()
+        ):
+            raise DutTeardownScopeError(
+                "DUT-local teardown cannot use a Basset alias that shadows a resolved DUT"
+            )
+        if task.hostname is None:
+            if len(duts) == 1:
+                return next(iter(duts.values()))
+            raise DutTeardownScopeError(
+                "DUT-local teardown requires Task.hostname when multiple DUTs are resolved"
+            )
+        if (owner := duts.get(task.hostname.casefold())) is None:
+            raise DutTeardownScopeError(
+                f"DUT-local teardown Task.hostname {task.hostname!r} is not a resolved DUT"
+            )
+        return owner
+
+    def _teardown_drain_target(self, task: taac_types.Task) -> str | None:
+        if not self._dut_local_teardown:
+            return _task_target_hostname(task)
+        try:
+            return self._teardown_task_owner(task)
+        except DutTeardownScopeError:
+            return None
+
+    async def _run_teardown_task_once(
+        self, task: taac_types.Task, *, index: int, total: int
+    ) -> None:
+        if self._dut_local_teardown:
+            await self._run_task_once(
+                task,
+                index=index,
+                total=total,
+                teardown_owner=self._teardown_task_owner(task),
+            )
+        else:
+            await self._run_task_once(task, index=index, total=total)
 
     async def run_tasks(self, tasks: t.Sequence[taac_types.Task]) -> None:
         self._declared_state_guards.update(_state_guard_arm_operation_ids(tasks))
@@ -1158,7 +1240,7 @@ class TaacRunner:
                 (index, task)
                 for index, task in terminal
                 if unknown_target
-                or (hostname := _task_target_hostname(task)) is None
+                or (hostname := self._teardown_drain_target(task)) is None
                 or hostname in blocked_hostnames
             ]
             blocked_indices = {index for index, _task in blocked_terminal}
@@ -1251,13 +1333,19 @@ class TaacRunner:
             ):
                 return cumulative_failures, cancellation
 
+            pending = [
+                (index, task)
+                for index, task, error in failures
+                if not isinstance(error, DutTeardownScopeError)
+            ]
+            if not pending:
+                return cumulative_failures, cancellation
             try:
                 await asyncio.sleep(_TASK_RETRY_SLEEP_SECONDS)
             except asyncio.CancelledError as error:
                 if self._consume_current_task_cancellation():
                     cancellation_budget.arm(_CLEANUP_CANCELLATION_GRACE_SECONDS)
                 return cumulative_failures, error
-            pending = [(index, task) for index, task, _error in failures]
         return [], None
 
     async def _attempt_teardown_tasks(
@@ -1298,7 +1386,7 @@ class TaacRunner:
                 else cancellation_budget
             )
             task_cancellation, error = await self._run_cleanup_phase(
-                lambda task=task, idx=idx: self._run_task_once(
+                lambda task=task, idx=idx: self._run_teardown_task_once(
                     task,
                     index=idx,
                     total=total,
@@ -1308,7 +1396,7 @@ class TaacRunner:
                 cancellation_grace_seconds=grace_seconds,
                 drain_seconds=drain_seconds,
                 undrained=undrained,
-                undrained_hostname=_task_target_hostname(task),
+                undrained_hostname=self._teardown_drain_target(task),
             )
             if task_budget.deadline is not None:
                 cancellation_budget.arm(_CLEANUP_CANCELLATION_GRACE_SECONDS)
@@ -1432,6 +1520,7 @@ class TaacRunner:
         try:
             async with self.run_monitor.step("Test config setup"):
                 self._skip_test_config_teardown_tasks = True
+                self._resolved_teardown_duts = ()
                 endpoint_bindings = (
                     await self.test_setup_orchestrator.async_resolve_basset_endpoints()
                 )
@@ -1441,6 +1530,8 @@ class TaacRunner:
                     self.duts[:] = self.test_setup_orchestrator.devices_under_test
                     self._basset_endpoint_bindings = endpoint_bindings
                     self.dynamic_vars.update(endpoint_bindings)
+                if self._dut_local_teardown:
+                    self._resolved_teardown_duts = tuple(self.duts)
                 self._skip_test_config_teardown_tasks = False
                 await self._async_run_test_setup()
         except BaseException as error:

@@ -353,10 +353,16 @@ class LogParsingHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckIn
 
         log_file = arista_utils.get_agent_log_file(agent_name, pid)
         self.logger.info(f"[LOG_PARSING] Getting log content from: {log_file}")
+        matching_literal = self._get_matching_literal(params)
         live_log_found = True
         try:
-            # pyrefly: ignore [missing-attribute]
-            live_content = await self.driver.async_read_file(log_file)
+            live_content = await arista_utils.read_live_agent_log(
+                self.driver,
+                log_file,
+                start_time=params["start_time"],
+                end_time=params["end_time"],
+                matching_literal=matching_literal,
+            )
         except FileNotFoundError:
             live_log_found = False
             live_content = ""
@@ -370,9 +376,7 @@ class LogParsingHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckIn
             pid,
             start_time=params["start_time"],
             end_time=params["end_time"],
-            matching_literal=(
-                self._get_matching_literal(params) if live_log_found else None
-            ),
+            matching_literal=matching_literal if live_log_found else None,
         )
         if not live_log_found and not archived_content:
             return hc_types.HealthCheckResult(

@@ -41,6 +41,16 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # strictly between them are device output.
 _OUTPUT_BEGIN_MARKER = "__TAAC_SHELL_OUTPUT_BEGIN__"
 _OUTPUT_END_MARKER = "__TAAC_SHELL_OUTPUT_END__"
+_LIVE_LOG_PRESENT_MARKER = "__TAAC_LIVE_LOG_PRESENT__"
+_LIVE_LOG_TRUNCATED_MARKER = "__TAAC_LIVE_LOG_TRUNCATED__"
+# Passes whole lines until they would exceed ``max`` bytes, then marks the cut.
+_LIVE_LOG_BUDGET_AWK = (
+    "{ n += length($0) + 1; if (n > max) { print marker; exit } print }"
+)
+# FCR returns at most 100 MiB per command, and a whole-file base64 read of a
+# 157 MB Bgpcpp log overran it (R334). A live log is filtered on the device and
+# read only if what remains fits well inside one FCR read.
+LIVE_AGENT_LOG_MAX_BYTES = 64 * 1024 * 1024
 _EOS_SHOW_LOGGING_ERRORS_COMMAND = "show logging errors"
 _EOS_LOG_MNEMONIC_RE = re.compile(r"%[A-Z0-9_]+-\d+-([A-Z0-9_]+):", re.IGNORECASE)
 _EOS_EXCLUDED_MNEMONIC_SUFFIXES = ("_NORMAL",)
@@ -286,6 +296,48 @@ def _select_archived_agent_logs(
     return selected
 
 
+_AGENT_LOG_WINDOW_AWK = (
+    "BEGIN { wraps = start > end } "
+    "{ is_timestamp = length($0) >= 15 "
+    "&& substr($0, 1, 1) ~ /[[:alpha:]]/ "
+    "&& substr($0, 2, 4) ~ /^[[:digit:]][[:digit:]][[:digit:]][[:digit:]]$/ "
+    '&& substr($0, 6, 1) == " " '
+    "&& substr($0, 7, 2) ~ /^[[:digit:]][[:digit:]]$/ "
+    '&& substr($0, 9, 1) == ":" '
+    "&& substr($0, 10, 2) ~ /^[[:digit:]][[:digit:]]$/ "
+    '&& substr($0, 12, 1) == ":" '
+    "&& substr($0, 13, 2) ~ /^[[:digit:]][[:digit:]]$/; "
+    "if (is_timestamp) { key = substr($0, 2, 13); "
+    "keep = wraps ? (key >= start || key <= end) "
+    ": (key >= start && key <= end) } "
+    "if (keep) print }"
+)
+
+
+def _build_log_filter_pipeline(
+    source: str,
+    *,
+    start_time: Optional[int],
+    end_time: Optional[int],
+    matching_literal: Optional[str],
+) -> str:
+    """``source`` piped through the device-side time window and literal."""
+    pipeline = source
+    if start_time is not None and end_time is not None:
+        # Device logs are stamped in UTC, so the device-side keys must be UTC
+        # too; local-time keys select the wrong window and the Python filter
+        # then drops it.
+        start_key = shlex.quote(time.strftime("%m%d %H:%M:%S", time.gmtime(start_time)))
+        end_key = shlex.quote(time.strftime("%m%d %H:%M:%S", time.gmtime(end_time)))
+        pipeline += (
+            f" | awk -v start={start_key} -v end={end_key} "
+            f"{shlex.quote(_AGENT_LOG_WINDOW_AWK)}"
+        )
+    if matching_literal is not None:
+        pipeline += f" | grep -F -- {shlex.quote(matching_literal)}"
+    return pipeline
+
+
 def _build_archived_log_read_cmd(
     archived_file: str,
     *,
@@ -293,40 +345,79 @@ def _build_archived_log_read_cmd(
     end_time: Optional[int],
     matching_literal: Optional[str],
 ) -> str:
-    quoted_file = shlex.quote(archived_file)
-    if start_time is None or end_time is None:
-        payload = f"gzip -cd -- {quoted_file} 2>/dev/null"
-        if matching_literal is not None:
-            payload += f" | grep -F -- {shlex.quote(matching_literal)} || true"
-        return _wrap_in_privileged_shell(payload)
-
-    # Device logs are stamped in UTC, so the device-side keys must be UTC too;
-    # local-time keys select the wrong window and the Python filter then drops it.
-    start_key = shlex.quote(time.strftime("%m%d %H:%M:%S", time.gmtime(start_time)))
-    end_key = shlex.quote(time.strftime("%m%d %H:%M:%S", time.gmtime(end_time)))
-    awk_program = (
-        "BEGIN { wraps = start > end } "
-        "{ is_timestamp = length($0) >= 15 "
-        "&& substr($0, 1, 1) ~ /[[:alpha:]]/ "
-        "&& substr($0, 2, 4) ~ /^[[:digit:]][[:digit:]][[:digit:]][[:digit:]]$/ "
-        '&& substr($0, 6, 1) == " " '
-        "&& substr($0, 7, 2) ~ /^[[:digit:]][[:digit:]]$/ "
-        '&& substr($0, 9, 1) == ":" '
-        "&& substr($0, 10, 2) ~ /^[[:digit:]][[:digit:]]$/ "
-        '&& substr($0, 12, 1) == ":" '
-        "&& substr($0, 13, 2) ~ /^[[:digit:]][[:digit:]]$/; "
-        "if (is_timestamp) { key = substr($0, 2, 13); "
-        "keep = wraps ? (key >= start || key <= end) "
-        ": (key >= start && key <= end) } "
-        "if (keep) print }"
-    )
-    payload = (
-        f"gzip -cd -- {quoted_file} 2>/dev/null | "
-        f"awk -v start={start_key} -v end={end_key} {shlex.quote(awk_program)}"
+    payload = _build_log_filter_pipeline(
+        f"gzip -cd -- {shlex.quote(archived_file)} 2>/dev/null",
+        start_time=start_time,
+        end_time=end_time,
+        matching_literal=matching_literal,
     )
     if matching_literal is not None:
-        payload += f" | grep -F -- {shlex.quote(matching_literal)} || true"
+        payload += " || true"
     return _wrap_in_privileged_shell(payload)
+
+
+def _build_live_log_read_cmd(
+    log_file: str,
+    *,
+    start_time: Optional[int],
+    end_time: Optional[int],
+    matching_literal: Optional[str],
+    max_bytes: int,
+) -> str:
+    quoted_file = shlex.quote(log_file)
+    pipeline = _build_log_filter_pipeline(
+        f"cat -- {quoted_file}",
+        start_time=start_time,
+        end_time=end_time,
+        matching_literal=matching_literal,
+    )
+    return _wrap_in_privileged_shell(
+        f"if test -f {quoted_file}; then echo {_LIVE_LOG_PRESENT_MARKER}; "
+        f"{pipeline} | LC_ALL=C awk -v max={max_bytes} "
+        f"-v marker={_LIVE_LOG_TRUNCATED_MARKER} "
+        f"{shlex.quote(_LIVE_LOG_BUDGET_AWK)}; fi"
+    )
+
+
+async def read_live_agent_log(
+    driver: t.Any,
+    log_file: str,
+    *,
+    start_time: Optional[int] = None,
+    end_time: Optional[int] = None,
+    matching_literal: Optional[str] = None,
+    max_bytes: int = LIVE_AGENT_LOG_MAX_BYTES,
+) -> str:
+    """Read a live agent log as filtered on the device.
+
+    The device keeps only the lines inside ``start_time``..``end_time`` (UTC)
+    and, with ``matching_literal``, only the lines containing it, so a log far
+    larger than one FCR read is never transferred whole.
+
+    Raises:
+        FileNotFoundError: The log no longer exists, e.g. it was rotated.
+        AgentLogTooLargeError: More than ``max_bytes`` remain after filtering.
+    """
+    output = await driver.async_execute_show_or_configure_cmd_on_shell(
+        _build_live_log_read_cmd(
+            log_file,
+            start_time=start_time,
+            end_time=end_time,
+            matching_literal=matching_literal,
+            max_bytes=max_bytes,
+        )
+    )
+    present, _, content = _extract_marked_output(output, log_file).partition("\n")
+    if present.strip() != _LIVE_LOG_PRESENT_MARKER:
+        raise FileNotFoundError(f"{log_file} does not exist")
+    if content.rpartition("\n")[2].strip() == _LIVE_LOG_TRUNCATED_MARKER:
+        window = log_parsing_utils.format_time_range(start_time, end_time)
+        raise AgentLogTooLargeError(
+            f"{log_file}: more than {max_bytes} bytes remain after filtering on "
+            f"the device{window or ' (no time window)'} with literal "
+            f"{matching_literal!r}; too large to read over FCR"
+        )
+    return content
 
 
 def _wrap_in_privileged_shell(payload: str) -> str:
@@ -523,6 +614,10 @@ class ArchivedLogError(Exception):
     """Raised when archived log processing fails."""
 
     pass
+
+
+class AgentLogTooLargeError(Exception):
+    """An agent log still exceeds one FCR read after filtering on the device."""
 
 
 def parse_daemon_output(daemon_name: str, output: str) -> DaemonStatus:

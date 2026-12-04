@@ -55,6 +55,14 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
         self.device = MagicMock(spec=TestDevice)
         self.device.name = "test-host"
         self.input = hc_types.BaseHealthCheckIn()
+        self.read_live = AsyncMock(return_value="")
+        patcher = patch.object(
+            log_parsing_health_check_module.arista_utils,
+            "read_live_agent_log",
+            new=self.read_live,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     async def test_include_regex_match_returns_pass_with_count_message(self):
         """include_regex with at least one match returns PASS and reports the count."""
@@ -448,7 +456,7 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
         return params
 
     async def test_arista_uses_archive_when_live_log_rotated(self):
-        self.health_check.driver.async_read_file.side_effect = FileNotFoundError
+        self.read_live.side_effect = FileNotFoundError
         with (
             patch.object(
                 log_parsing_health_check_module.arista_utils,
@@ -478,7 +486,7 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_arista_combines_live_and_archived_logs(self):
-        self.health_check.driver.async_read_file.return_value = "healthy live BGP log"
+        self.read_live.return_value = "healthy live BGP log"
         with (
             patch.object(
                 log_parsing_health_check_module.arista_utils,
@@ -509,7 +517,7 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_arista_archive_error_is_not_hidden_by_live_log(self):
-        self.health_check.driver.async_read_file.return_value = "healthy live BGP log"
+        self.read_live.return_value = "healthy live BGP log"
         with (
             patch.object(
                 log_parsing_health_check_module.arista_utils,
@@ -530,7 +538,7 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("archive transport failed", result.message)
 
     async def test_arista_archive_error_is_not_hidden_when_live_log_missing(self):
-        self.health_check.driver.async_read_file.side_effect = FileNotFoundError
+        self.read_live.side_effect = FileNotFoundError
         with (
             patch.object(
                 log_parsing_health_check_module.arista_utils,
@@ -551,7 +559,7 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("archive read failed", result.message)
 
     async def test_arista_errors_when_live_and_archived_logs_are_missing(self):
-        self.health_check.driver.async_read_file.side_effect = FileNotFoundError
+        self.read_live.side_effect = FileNotFoundError
         with (
             patch.object(
                 log_parsing_health_check_module.arista_utils,
@@ -570,6 +578,65 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(hc_types.HealthCheckStatus.ERROR, result.status)
         self.assertIn("No live or archived Bgpcpp logs", result.message)
+
+    async def _run_arista_agent_check(self, **overrides):
+        with (
+            patch.object(
+                log_parsing_health_check_module.arista_utils,
+                "get_daemon_pid",
+                new=AsyncMock(return_value="14096"),
+            ),
+            patch.object(
+                log_parsing_health_check_module.arista_utils,
+                "get_archived_agent_logs",
+                new=AsyncMock(return_value=""),
+            ),
+        ):
+            return await self.health_check._run_arista(
+                self.device,
+                self.input,
+                self._arista_params(start_time=1796373261, end_time=1796373622)
+                | overrides,
+            )
+
+    async def test_arista_live_log_is_filtered_on_device_for_a_literal(self):
+        """R334 cold start: the check base64-read a 157 MB live log and overran FCR."""
+        result = await self._run_arista_agent_check()
+
+        self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status)
+        self.read_live.assert_awaited_once_with(
+            self.health_check.driver,
+            "/var/log/agents/Bgpcpp-14096",
+            start_time=1796373261,
+            end_time=1796373622,
+            matching_literal="Memory Limit Reached",
+        )
+        self.health_check.driver.async_read_file.assert_not_awaited()
+
+    async def test_arista_exclude_literal_match_in_live_log_fails(self):
+        self.read_live.return_value = (
+            "E1204 08:40:00.000000 14117 MemoryLimitChecker.cpp:150] "
+            "Memory Limit Reached"
+        )
+
+        result = await self._run_arista_agent_check()
+
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn("Found 1 lines matching exclude regex", result.message)
+
+    async def test_arista_oversized_live_log_is_an_error_not_a_pass(self):
+        self.read_live.side_effect = (
+            log_parsing_health_check_module.arista_utils.AgentLogTooLargeError(
+                "/var/log/agents/Bgpcpp-14096: more than 67108864 bytes remain after "
+                "filtering on the device; too large to read over FCR"
+            )
+        )
+
+        result = await self._run_arista_agent_check(exclude_regex="Memory.*Reached")
+
+        self.assertEqual(hc_types.HealthCheckStatus.ERROR, result.status)
+        self.assertIn("too large to read over FCR", result.message)
+        self.assertIsNone(self.read_live.await_args.kwargs["matching_literal"])
 
     async def test_arista_rejects_inverted_time_window(self):
         get_pid = AsyncMock(return_value="26775")

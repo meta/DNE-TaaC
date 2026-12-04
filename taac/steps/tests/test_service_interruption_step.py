@@ -19,6 +19,7 @@ from taac.steps.step_definitions import (
     ServiceInterruptionStep,
 )
 from taac.utils import oss_taac_lib_utils
+from taac.utils.json_thrift_utils import json_to_thrift
 from taac.test_as_a_config import types as taac_types
 
 _INTERNAL_COLD_BOOT_CMD = "touch /dev/shm/fboss/warm_boot/cold_boot_once_0"
@@ -163,6 +164,17 @@ class TestServiceInterruptionStep(_ServiceInterruptionStepFixture):
         await self.si_step.run(input_data, {})
         call_args = self.driver_mock.async_restart_service.call_args
         self.assertEqual(call_args[0][1], ["Rib", "Bgpcpp"])
+
+    def test_factory_passes_agents_into_input(self):
+        step = create_service_interruption_step(
+            service=taac_types.Service.ARISTA_CUSTOM_AGENTS,
+            agents=["XcvrAgent-Linecard5", "XcvrAgent-Linecard6"],
+        )
+        input_obj = json_to_thrift(step.input_json, taac_types.ServiceInterruptionInput)
+        self.assertEqual(
+            list(input_obj.agents or []),
+            ["XcvrAgent-Linecard5", "XcvrAgent-Linecard6"],
+        )
 
     def test_service_factory_fboss_service(self):
         """Test service_factory returns correct FbossSystemctlServiceName."""

@@ -147,6 +147,7 @@ from taac.steps.step_definitions import (
     create_fpf_rapid_flap_step_lldp,
     create_hardware_capacity_delta_step,
     create_interface_flap_step,
+    create_ixia_all_gateway_resolution_step,
     create_ixia_api_step,
     create_ixia_device_group_toggle_step,
     create_longevity_step,
@@ -18242,6 +18243,9 @@ EOS_SNAKE_LOW_POWER_METHOD: int = (
 EOS_SNAKE_TRANSCEIVER_RESET_METHOD: int = (
     taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_RESET.value
 )
+# Port-state retries (10s apart) waiting for the snake to relink after an
+# agent restart or reload re-initializes the linecards.
+EOS_SNAKE_RELINK_RETRY_COUNT: int = 18
 
 
 def _gen_eos_snake_disruption_playbook(
@@ -18262,17 +18266,86 @@ def _gen_eos_snake_disruption_playbook(
     )
 
 
+def _gen_eos_snake_agent_steps(
+    service: taac_types.Service,
+    trigger: taac_types.ServiceInterruptionTrigger,
+    settle_s: int,
+    agents: t.Optional[t.List[str]] = None,
+) -> t.List[taac_types.Step]:
+    """EOS terminates the agent (`agent X terminate`) for both triggers;
+    SYSTEMCTL_RESTART also verifies its restart count went up. EOS has no
+    warm/cold boot distinction. `wait-for-warmup` then gates on every agent
+    being back."""
+    return [
+        create_service_interruption_step(
+            service=service, trigger=trigger, agents=agents
+        ),
+        create_service_convergence_step(
+            services=[taac_types.Service.AGENT],
+            description="Wait for every EOS agent to warm up",
+        ),
+        *_gen_eos_snake_recovery_steps(settle_s),
+    ]
+
+
+def _gen_eos_snake_recovery_steps(settle_s: int) -> t.List[taac_types.Step]:
+    """Restarting a linecard agent re-initializes the linecard ASICs, so every
+    port on it drops for about a minute, including IXIA-facing ones, and the
+    ports come back only after `wait-for-warmup` returns. Once the snake has
+    relinked, make IXIA resend NDP (the next traffic Apply fails while its
+    neighbors are unresolved), clear its stats and run traffic for
+    `settle_s`, so the postchecks judge the recovered snake rather than the
+    expected outage."""
+    return [
+        create_validation_step(
+            point_in_time_checks=[
+                create_port_state_check(
+                    retry_count=EOS_SNAKE_RELINK_RETRY_COUNT,
+                    retry_delay_seconds=10.0,
+                    retry_delay_multiplier=1.0,
+                )
+            ],
+            stage=taac_types.ValidationStage.MID_TEST,
+            description="Wait for the snake to relink",
+        ),
+        create_ixia_all_gateway_resolution_step(),
+        create_clear_traffic_stats_step(),
+        create_longevity_step(
+            duration=settle_s,
+            description="Run traffic over the recovered snake",
+        ),
+    ]
+
+
+def _gen_eos_snake_reload_steps(
+    trigger: taac_types.SystemRebootTrigger,
+    recovery_wait_s: int,
+) -> t.List[taac_types.Step]:
+    return [
+        create_system_reboot_step(trigger=trigger),
+        create_service_convergence_step(
+            services=[taac_types.Service.AGENT],
+            description="Wait for every EOS agent to warm up",
+        ),
+        *_gen_eos_snake_recovery_steps(recovery_wait_s),
+    ]
+
+
 def gen_eos_snake_playbooks(
     hostname: str,
     iteration: int,
+    linecards: t.Sequence[int],
     prechecks: t.List[taac_types.PointInTimeHealthCheck],
     postchecks: t.List[taac_types.PointInTimeHealthCheck],
     flap_recovery_checks: t.List[taac_types.PointInTimeHealthCheck],
     disable_delay_s: int = 30,
     enable_delay_s: int = 20,
+    agent_recovery_wait_s: int = SNAKE_AGENT_LLDP_SETTLE_S,
+    reload_recovery_wait_s: int = 300,
     include_link_flap_longevity: bool = False,
     link_flap_longevity_iterations: int = 33,
     link_flap_longevity_soak_s: int = 3600,
+    include_system_reload: bool = False,
     tx_disable_via_cmis: bool = False,
 ) -> t.List[taac_types.Playbook]:
     """Snake playbooks for an Arista EOS DUT.
@@ -18286,16 +18359,30 @@ def gen_eos_snake_playbooks(
     | qsfp_util TX disable             | `transceiver transmitter disabled` / CMIS     |
     | qsfp_util low power              | `shutdown` with low-power shutdown action     |
     | qsfp reset                       | transceiver `diag simulate removed`           |
+    | agent warmboot / crash           | linecard agent (SandFapNi) restart / crash    |
+    | qsfp_service restart / crash     | linecard XcvrAgent restart / crash            |
+    | system reboot BMC full           | `reload now`                                  |
+    | system reboot BMC microserver    | `reload power`                                |
     | link flap with longevity         | link flap with longevity (`shutdown`)         |
 
-    Not generated: the FBOSS agent and reboot cases, and the rapid A-end flap
-    (built on wedge_qsfp_util).
+    Not generated: agent coldboot (no EOS equivalent), microserver-only reset
+    (no BMC/CPU split), and the rapid A-end flap (built on wedge_qsfp_util).
 
     Args:
         hostname: The EOS DUT; its interfaces come from the TestBedChunker.
         iteration: Iterations of every playbook except link-flap longevity.
+        linecards: Linecard slots that carry the snake ports. Their
+            `XcvrAgent-Linecard<N>` and `SandFapNi-Linecard<N>` agents are
+            restarted; agents of other linecards are left alone.
         prechecks / postchecks: Common checks of every playbook.
         flap_recovery_checks: Checks run mid-test after the link-flap loop.
+        agent_recovery_wait_s / reload_recovery_wait_s: Traffic run after an
+            agent restart/crash or a reload, once the snake has relinked and
+            IXIA has resent NDP and cleared its stats, before the postchecks.
+        include_system_reload: Add the `reload now` and `reload power`
+            playbooks. EOS reloads into its startup-config, so the snake
+            config must be saved there (`write memory`) first or the reload
+            removes the snake.
         tx_disable_via_cmis: Disable transmitters by writing the CMIS Tx
             Disable register (`cmisReg.py`) instead of `transceiver
             transmitter disabled`, which EOS accepts only for coherent optics.
@@ -18348,6 +18435,12 @@ def gen_eos_snake_playbooks(
         return _gen_eos_snake_disruption_playbook(
             name, iteration, prechecks, postchecks, steps
         )
+
+    xcvr_agents = [f"XcvrAgent-Linecard{linecard}" for linecard in linecards]
+    linecard_agents = [f"SandFapNi-Linecard{linecard}" for linecard in linecards]
+    restart = taac_types.ServiceInterruptionTrigger.SYSTEMCTL_RESTART
+    crash = taac_types.ServiceInterruptionTrigger.CRASH
+    custom_agents = taac_types.Service.ARISTA_CUSTOM_AGENTS
 
     playbooks = [
         _disruption(
@@ -18419,7 +18512,49 @@ def gen_eos_snake_playbooks(
                 ),
             ],
         ),
+        _disruption(
+            "test_eos_snake_linecard_agent_restart",
+            _gen_eos_snake_agent_steps(
+                custom_agents, restart, agent_recovery_wait_s, linecard_agents
+            ),
+        ),
+        _disruption(
+            "test_eos_snake_xcvr_agent_restart",
+            _gen_eos_snake_agent_steps(
+                custom_agents, restart, agent_recovery_wait_s, xcvr_agents
+            ),
+        ),
+        _disruption(
+            "test_eos_snake_linecard_agent_crash",
+            _gen_eos_snake_agent_steps(
+                custom_agents, crash, agent_recovery_wait_s, linecard_agents
+            ),
+        ),
+        _disruption(
+            "test_eos_snake_xcvr_agent_crash",
+            _gen_eos_snake_agent_steps(
+                custom_agents, crash, agent_recovery_wait_s, xcvr_agents
+            ),
+        ),
     ]
+
+    if include_system_reload:
+        playbooks += [
+            _disruption(
+                "test_eos_snake_system_reload",
+                _gen_eos_snake_reload_steps(
+                    taac_types.SystemRebootTrigger.FULL_SYSTEM_REBOOT,
+                    reload_recovery_wait_s,
+                ),
+            ),
+            _disruption(
+                "test_eos_snake_system_reload_power",
+                _gen_eos_snake_reload_steps(
+                    taac_types.SystemRebootTrigger.BMC_POWER_RESET,
+                    reload_recovery_wait_s,
+                ),
+            ),
+        ]
 
     if include_link_flap_longevity:
         playbooks.append(

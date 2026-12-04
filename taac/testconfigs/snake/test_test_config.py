@@ -577,6 +577,7 @@ def gen_eos_snake_test_config(
     basset_pool: str,
     snake_configs: t.List[taac_types.SnakeConfig],
     direct_ixia_connections: t.List[taac_types.DirectIxiaConnection],
+    linecards: t.List[int],
     neighbor_hostnames: t.Optional[t.List[str]] = None,
     line_rate: int = 50,
     iteration: int = 10,
@@ -586,9 +587,12 @@ def gen_eos_snake_test_config(
     port_state_retry_delay_seconds: float = 10.0,
     disable_delay_s: int = 30,
     enable_delay_s: int = 20,
+    agent_recovery_wait_s: int = 120,
+    reload_recovery_wait_s: int = 300,
     include_link_flap_longevity: bool = False,
     link_flap_longevity_iterations: int = 33,
     link_flap_longevity_soak_s: int = 3600,
+    include_system_reload: bool = False,
     tx_disable_via_cmis: bool = False,
     include_ptp: bool = True,
     playbooks_to_include: t.Optional[t.List[str]] = None,
@@ -610,13 +614,21 @@ def gen_eos_snake_test_config(
         snake_configs: IXIA source/destination ports on the DUT plus their
             /64 IPv6 addressing.
         direct_ixia_connections: IXIA wiring of the DUT's snake endpoints.
+        linecards: Linecard slots carrying the snake ports; their per-linecard
+            agents are the ones restarted.
         neighbor_hostnames: Devices at the far end of the snake circuits.
         port_state_retry_count / port_state_retry_delay_seconds: Retries of
             the post-test and post-flap port-state checks; EOS ports take
             longer than an FBOSS agent to relink.
         disable_delay_s / enable_delay_s: Wait after each shut / no-shut.
+        agent_recovery_wait_s / reload_recovery_wait_s: Traffic run after an
+            agent restart/crash or a reload, once the snake has relinked and
+            IXIA has resent NDP and cleared its stats, before the postchecks.
         include_link_flap_longevity: Add the link-flap longevity playbook
             (``link_flap_longevity_iterations`` cycles, then a soak).
+        include_system_reload: Add the `reload now` and `reload power`
+            playbooks. Only enable them once the snake config is saved to the
+            startup-config.
         tx_disable_via_cmis: Disable transmitters through the CMIS Tx Disable
             register instead of `transceiver transmitter disabled`, which EOS
             refuses for non-coherent optics such as FR4.
@@ -639,14 +651,18 @@ def gen_eos_snake_test_config(
     playbooks = gen_eos_snake_playbooks(
         hostname=hostname,
         iteration=iteration,
+        linecards=linecards,
         prechecks=prechecks,
         postchecks=postchecks,
         flap_recovery_checks=[port_state_check],
         disable_delay_s=disable_delay_s,
         enable_delay_s=enable_delay_s,
+        agent_recovery_wait_s=agent_recovery_wait_s,
+        reload_recovery_wait_s=reload_recovery_wait_s,
         include_link_flap_longevity=include_link_flap_longevity,
         link_flap_longevity_iterations=link_flap_longevity_iterations,
         link_flap_longevity_soak_s=link_flap_longevity_soak_s,
+        include_system_reload=include_system_reload,
         tx_disable_via_cmis=tx_disable_via_cmis,
     )
     if playbooks_to_include is not None:
@@ -1481,9 +1497,13 @@ ICEPACK_7808_EOS_DUT_TEST_CONFIG_400G = gen_eos_snake_test_config(
             ixia_port="1/15",
         ),
     ],
+    linecards=[5, 6],
     neighbor_hostnames=["fboss335774007.ash6"],
     # 2x400G FR4 optics: EOS refuses `transceiver transmitter disabled`.
     tx_disable_via_cmis=True,
+    # EOS's egressFcTuner event handler re-tunes the FAPs 5 minutes after a
+    # linecard ASIC re-init and drops ~60ms of traffic; outwait it.
+    agent_recovery_wait_s=300,
     include_link_flap_longevity=True,
     iteration=10,
 )

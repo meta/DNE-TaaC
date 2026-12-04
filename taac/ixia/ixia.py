@@ -8355,6 +8355,41 @@ class Ixia:
             f"({len(gateway_stacks)} IP stack(s))"
         )
 
+    def refresh_and_verify_all_gateway_resolution(
+        self,
+        timeout_seconds: float = _GATEWAY_RESOLUTION_TIMEOUT_SECONDS,
+        attempts: int = 3,
+    ) -> None:
+        """`refresh_and_verify_gateway_resolution` on every enabled device group.
+
+        For ports that went down and came back (e.g. the DUT linecard behind
+        them re-initialized): IXIA keeps its stale neighbor state, so the next
+        traffic regenerate drops every flow and Apply fails. A port can come
+        up a little after the rest, so ARP/NS is resent up to `attempts`
+        times before the last failure is raised.
+        """
+        names = sorted(
+            {
+                str(device_group.Name)
+                for device_group in self.find_device_groups()
+                if any(
+                    _normalize_ixia_boolean(value) is True
+                    for value in device_group.Enabled.Values
+                )
+            }
+        )
+        for attempt in range(1, attempts + 1):
+            try:
+                self.refresh_and_verify_gateway_resolution(names, timeout_seconds)
+                return
+            except IxiaOperationStateError as error:
+                if attempt == attempts:
+                    raise
+                self.logger.warning(
+                    f"Gateway resolution attempt {attempt}/{attempts} failed, "
+                    f"resending ARP/NS: {error}"
+                )
+
     def _gateway_stacks(
         self, device_group_names: t.Sequence[str]
     ) -> list[_GatewayStack]:

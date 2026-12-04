@@ -5678,6 +5678,26 @@ def create_ixia_gateway_resolution_step(
     )
 
 
+def create_ixia_all_gateway_resolution_step(
+    description: t.Optional[str] = None,
+) -> Step:
+    """
+    Create a step that re-resolves the gateway MAC of every enabled IXIA
+    device group.
+
+    Place it after a disruption that took IXIA-facing ports down: IXIA keeps
+    the stale neighbor state, so the next traffic regenerate drops every flow
+    and Apply fails. It does not start traffic first, since that Apply is
+    what fails while the MACs are unresolved.
+    """
+    return create_ixia_api_step(
+        api_name="refresh_and_verify_all_gateway_resolution",
+        args_dict={},
+        description=description or "Re-resolve every IXIA gateway MAC",
+        start_traffic=False,
+    )
+
+
 def create_daemon_control_step(
     device_name: str,
     daemon_name: str = "Bgpcpp",
@@ -5822,6 +5842,7 @@ def create_service_interruption_step(
     step_id: t.Optional[str] = None,
     device_regexes: t.Optional[t.List[str]] = None,
     start_traffic: bool = True,
+    agents: t.Optional[t.List[str]] = None,
 ) -> Step:
     """
     Create a step to interrupt a service (restart, crash, etc.).
@@ -5836,6 +5857,8 @@ def create_service_interruption_step(
         description: Custom description for the step
         step_id: Optional step ID
         start_traffic: Whether the generic step pre-hook should start IXIA.
+        agents: Agent names to interrupt; required for
+            `Service.ARISTA_CUSTOM_AGENTS`.
 
     Returns:
         Step object for service interruption
@@ -5850,6 +5873,7 @@ def create_service_interruption_step(
         name=service,
         trigger=trigger,
         create_cold_boot_file=create_cold_boot_file,
+        agents=agents,
     )
     step_params_dict: t.Dict[str, t.Any] = {}
     if intentional_stop:
@@ -13535,6 +13559,22 @@ class SystemRebootStep(StepBase[taac_types.SystemRebootInput]):
             and self.is_fboss
         ):
             await self._async_run_bmc_reset(f"{_WEDGE_POWER_CMD} reset")
+        elif (
+            input.trigger == taac_types.SystemRebootTrigger.BMC_POWER_RESET
+            and _is_eos_driver(self.driver)
+        ):
+            # EOS has no BMC; `reload power` is its whole-chassis power cycle.
+            # pyre-ignore
+            await self.driver.async_power_cycle_reload()
+            self.logger.info(
+                f"Sleeping 120 seconds for {self.device.name} to power off..."
+            )
+            await asyncio.sleep(120)
+        else:
+            # Waiting for ping and SSH would pass without any reboot.
+            raise NotImplementedError(
+                f"{input.trigger.name} is not supported on {self.device.name}"
+            )
         if sleep_time_after_reboot > 0:
             self.logger.info(
                 f"Waiting for {sleep_time_after_reboot} seconds after reboot"

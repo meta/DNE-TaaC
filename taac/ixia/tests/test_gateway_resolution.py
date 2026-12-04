@@ -353,6 +353,60 @@ class RefreshAndVerifyGatewayResolutionTest(unittest.TestCase):
         ipv6.SendNs.assert_called_once_with()
 
 
+class RefreshAndVerifyAllGatewayResolutionTest(unittest.TestCase):
+    def test_refreshes_every_enabled_device_group(self) -> None:
+        ixia = _ixia()
+        enabled_a = _device_group("DEVICE_GROUP_D0_DUT:ETHERNET6/7/1")
+        enabled_a.Enabled.Values = ["true"]
+        enabled_b = _device_group("DEVICE_GROUP_D0_DUT:ETHERNET5/7/1")
+        enabled_b.Enabled.Values = [True]
+        disabled = _device_group("DEVICE_GROUP_DISABLED")
+        disabled.Enabled.Values = ["false"]
+        ixia.find_device_groups = MagicMock(
+            return_value=[enabled_a, disabled, enabled_b]
+        )
+        ixia.refresh_and_verify_gateway_resolution = MagicMock()
+
+        ixia.refresh_and_verify_all_gateway_resolution(timeout_seconds=9)
+
+        ixia.refresh_and_verify_gateway_resolution.assert_called_once_with(
+            [
+                "DEVICE_GROUP_D0_DUT:ETHERNET5/7/1",
+                "DEVICE_GROUP_D0_DUT:ETHERNET6/7/1",
+            ],
+            9,
+        )
+
+    def test_resends_until_resolved(self) -> None:
+        ixia = _ixia()
+        device_group = _device_group("DEVICE_GROUP_D0_DUT:ETHERNET5/7/1")
+        device_group.Enabled.Values = ["true"]
+        ixia.find_device_groups = MagicMock(return_value=[device_group])
+        ixia.refresh_and_verify_gateway_resolution = MagicMock(
+            side_effect=[IxiaOperationStateError("unresolved"), None]
+        )
+
+        ixia.refresh_and_verify_all_gateway_resolution(timeout_seconds=9)
+
+        self.assertEqual(2, ixia.refresh_and_verify_gateway_resolution.call_count)
+
+    def test_raises_after_the_last_attempt(self) -> None:
+        ixia = _ixia()
+        device_group = _device_group("DEVICE_GROUP_D0_DUT:ETHERNET5/7/1")
+        device_group.Enabled.Values = ["true"]
+        ixia.find_device_groups = MagicMock(return_value=[device_group])
+        ixia.refresh_and_verify_gateway_resolution = MagicMock(
+            side_effect=IxiaOperationStateError("unresolved")
+        )
+
+        with self.assertRaisesRegex(IxiaOperationStateError, "unresolved"):
+            ixia.refresh_and_verify_all_gateway_resolution(
+                timeout_seconds=9, attempts=2
+            )
+
+        self.assertEqual(2, ixia.refresh_and_verify_gateway_resolution.call_count)
+
+
 class ResolvedGatewayMacTest(unittest.TestCase):
     @parameterized.expand(
         [

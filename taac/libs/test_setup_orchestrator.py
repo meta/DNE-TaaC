@@ -10,6 +10,7 @@ import typing as t
 
 from taac.constants import (  # oss-rewrite (force ShipIt re-export to taac.* root)
     FbossPackage,
+    IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG,
     TESTBED_ISOLATION_BYPASS_TAG,
     TestTopology,
 )
@@ -1442,6 +1443,9 @@ class TestSetupOrchestrator:
             ixia_primary_chassis=self._ixia_primary_chassis,
             force_take_port_ownership=self._force_take_ixia_port_ownership,
             use_tx_rx_sync=self._ixia_use_tx_rx_sync,
+            ixia_bgp_high_scale_route_mode=(
+                IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG in (self.test_config.tags or ())
+            ),
             session_id=ixia_session_id,
             user_defined_traffic_items=candidate.user_defined_traffic_items,
             basic_traffic_item_configs=candidate.basic_traffic_item_configs,

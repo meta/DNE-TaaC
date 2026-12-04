@@ -41,6 +41,7 @@ from taac.abstractions.topology.model import (
 from taac.abstractions.validation import TopologyValidationError
 from taac.constants import (
     BgpPlusPlusProfile,
+    IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG,
     TESTBED_ISOLATION_BYPASS_TAG,
 )
 from taac.testconfigs.routing import (
@@ -610,6 +611,34 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
                 self.assertEqual(
                     expected_bypass,
                     TESTBED_ISOLATION_BYPASS_TAG in (config.tags or ()),
+                )
+
+    def test_ixia_bgp_high_scale_route_mode_is_opt_in(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                topology = _compiled_topology()
+                with mock.patch.object(factory, "ebb_topology", return_value=topology):
+                    config = factory.create_bgp_ebb_full_scale_test_config(
+                        _inventory(),
+                        name="HIGH_SCALE_ROUTE_MODE_TEST",
+                        scale=EBB_FY27_SCALE,
+                        setup_only=True,
+                        ixia_bgp_high_scale_route_mode=enabled,
+                    )
+
+                self.assertEqual(
+                    enabled,
+                    IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG in (config.tags or ()),
+                )
+                self.assertIn(TESTBED_ISOLATION_BYPASS_TAG, config.tags or ())
+
+    def test_only_nrqeb006_enables_ixia_bgp_high_scale_route_mode(self) -> None:
+        for name in cicd_ebb_int_tc.__all__:
+            config = getattr(cicd_ebb_int_tc, name)
+            with self.subTest(config=config.name):
+                self.assertEqual(
+                    name.startswith("NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG"),
+                    IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG in (config.tags or ()),
                 )
 
     def test_all_ebb_playbooks_use_bound_bgp_mon_network(self) -> None:

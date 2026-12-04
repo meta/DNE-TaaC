@@ -72,6 +72,9 @@ def _with_testbed_isolation_bypass(config: TestConfig) -> TestConfig:
 # Non-UG case can have its UG coverage on a different scheduled device. Every
 # NRQEB006 and NRQEB009 binding runs EBB_FY27_SCALE; NRQEB007 and NRQEB008
 # keep their UG bindings on EBB_FY26_SCALE.
+# NRQEB006 carries all 1,880 FY27 peers on one ixia03 port CPU, whose IXIA
+# bgpd otherwise runs out of memory when every session re-establishes after a
+# BGP++ restart (T301466507), so both bindings enable compact route storage.
 # CONVEYOR: dne_routing / nrqeb006_stage1_node
 NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_config(
     NRQEB006_ASH6,
@@ -86,6 +89,7 @@ NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_co
     next_hops=EBB_NEXT_HOPS_IXIA03,
     scale=EBB_FY27_SCALE,
     precheck_convergence=STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
+    ixia_bgp_high_scale_route_mode=True,
 )
 
 NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_config(
@@ -103,6 +107,7 @@ NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_confi
     next_hops=EBB_NEXT_HOPS_IXIA03,
     enable_daemon_restart_matrix=True,
     scale=EBB_FY27_SCALE,
+    ixia_bgp_high_scale_route_mode=True,
 )
 
 # CONVEYOR: dne_routing / nrqeb007_stage1_node

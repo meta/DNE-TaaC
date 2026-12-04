@@ -1249,6 +1249,7 @@ class Ixia:
     auto_nrz_100g_rs_fec: bool = True
     ixia_primary_chassis: t.Optional[str] = None
     use_tx_rx_sync: bool = True
+    bgp_high_scale_route_mode: bool = False
 
     def __init__(
         self,
@@ -1273,6 +1274,7 @@ class Ixia:
         auto_nrz_100g_rs_fec: bool = True,
         ixia_primary_chassis: t.Optional[str] = None,
         use_tx_rx_sync: bool = True,
+        bgp_high_scale_route_mode: bool = False,
     ) -> None:
         """Instantiates the object of class Ixia
 
@@ -1361,6 +1363,11 @@ class Ixia:
                 when it differs from the API server (e.g. every port is on a
                 secondary chassis). When set, chassis chain configuration
                 always runs, even for single-chassis port configs.
+
+            bgp_high_scale_route_mode: Enable IxNetwork's per-port BGP
+                `HighScaleRouteMode` (compact IPv4/IPv6 unicast route-range
+                storage) before protocols start. See
+                `_apply_bgp_high_scale_route_mode`.
         """
 
         self.logger = logger if logger else get_logger()
@@ -1390,6 +1397,7 @@ class Ixia:
         self.force_take_port_ownership: bool = force_take_port_ownership
         self.auto_nrz_100g_rs_fec = auto_nrz_100g_rs_fec
         self.use_tx_rx_sync = use_tx_rx_sync
+        self.bgp_high_scale_route_mode = bgp_high_scale_route_mode
         self.cleanup_config: bool = cleanup_config
         self.teardown_session: bool = teardown_session
 
@@ -3354,12 +3362,40 @@ class Ixia:
     def start_protocols(self, sleep_timer: int = 0) -> None:
         """Start all protocols synchronously, then wait for them to settle."""
 
+        self._apply_bgp_high_scale_route_mode()
         self.ixnetwork.StartAllProtocols(Arg1="sync")
         self.logger.info(
             "[GLOBAL] Successfully started all the protocols in the IXIA setup"
         )
 
         time.sleep(sleep_timer)
+
+    def _apply_bgp_high_scale_route_mode(self) -> None:
+        """Enable and verify compact BGP route-range storage on every port.
+
+        IXIA's port-CPU `bgpd` keeps every advertised route-range path in
+        memory. The IxNetwork per-port `HighScaleRouteMode` global stores
+        IPv4/IPv6 unicast route ranges compactly; it must be set before the
+        protocols start. A requested mode that does not read back as enabled
+        fails setup rather than silently running with the default.
+        """
+        if not self.bgp_high_scale_route_mode:
+            return
+        topology_globals = self.ixnetwork.Globals.Topology
+        for peer_type in ("BgpIpv4Peer", "BgpIpv6Peer"):
+            multivalue = getattr(topology_globals, peer_type).HighScaleRouteMode
+            changed = _set_single_pattern_if_changed(multivalue, True)
+            values = list(multivalue.Values)
+            if not values or not all(_ixia_value_equals(v, True) for v in values):
+                raise RuntimeError(
+                    f"[GLOBAL] {peer_type} HighScaleRouteMode read back "
+                    f"{values!r} after enabling it"
+                )
+            self.logger.info(
+                f"[GLOBAL] {peer_type} HighScaleRouteMode "
+                f"{'enabled' if changed else 'already enabled'} on "
+                f"{len(values)} port(s)"
+            )
 
     @external_api
     def stop_protocols(self, sleep_timer: int = 0) -> None:

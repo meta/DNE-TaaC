@@ -37,6 +37,7 @@ def _create_ixia() -> Ixia:
         ixia = Ixia()
     ixia.logger = MagicMock()
     ixia.ixnetwork = MagicMock()
+    ixia.bgp_high_scale_route_mode = False
     return ixia
 
 

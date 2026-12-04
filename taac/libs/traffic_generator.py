@@ -131,6 +131,7 @@ class TrafficGenerator:
         wait_for_lldp_reconvergence: bool = False,
         force_take_port_ownership: bool = True,
         use_tx_rx_sync: bool = True,
+        ixia_bgp_high_scale_route_mode: bool = False,
         *args,
         **kwargs,
     ) -> None:
@@ -141,6 +142,7 @@ class TrafficGenerator:
         self.ixia_primary_chassis = ixia_primary_chassis
         self.force_take_port_ownership = force_take_port_ownership
         self.use_tx_rx_sync = use_tx_rx_sync
+        self.ixia_bgp_high_scale_route_mode = ixia_bgp_high_scale_route_mode
         self.cleanup_config: bool = cleanup_config
         self.session_id = session_id
         self.tear_down_session = tear_down_session
@@ -304,6 +306,7 @@ class TrafficGenerator:
                 ixia_recovery=self.ixia_recovery,
                 trace_api_calls=self.trace_api_calls,
                 ixia_primary_chassis=self.ixia_primary_chassis,
+                bgp_high_scale_route_mode=self.ixia_bgp_high_scale_route_mode,
             )
 
             # Topology cache is only for newly-created sessions. An explicit

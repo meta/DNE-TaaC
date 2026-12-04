@@ -55,6 +55,7 @@ from taac.abstractions.validation import (
 )
 from taac.constants import (
     BgpPlusPlusProfile,
+    IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG,
     TESTBED_ISOLATION_BYPASS_TAG,
 )
 from taac.playbooks.routing.bgp_ebb_playbooks import (
@@ -1967,6 +1968,7 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
     scale: EbbScaleProfile = EBB_FY26_SCALE,
     enable_daemon_restart_matrix: bool = False,
     precheck_convergence: PrecheckConvergenceBudget | None = None,
+    ixia_bgp_high_scale_route_mode: bool = False,
 ) -> TestConfig:
     """Build one selectable test suite on the canonical EBB full-scale topology.
 
@@ -2014,6 +2016,11 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
             ``STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET`` so the breach is
             still measured and reported without the readiness gate failing
             every playbook on that boot.
+        ixia_bgp_high_scale_route_mode: Tag the TestConfig so the IXIA ports
+            enable IxNetwork's per-port BGP `HighScaleRouteMode` (compact
+            route-range storage) before protocols start. For a binding whose
+            whole peer population shares one IXIA port CPU that otherwise runs
+            out of memory.
     """
     if setup_only and playbooks_selected is not None:
         raise ValueError("setup_only requires playbooks_selected=None")
@@ -2277,11 +2284,19 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
         skip_ixia_protocol_verification=True,
         log_collection_timeout=600,
         basset_pool=physical_inventory.basset_pool,
-        tags=(
-            [TESTBED_ISOLATION_BYPASS_TAG]
-            if openr_mode is OpenRMode.STANDALONE
-            else None
-        ),
+        tags=[
+            *(
+                [TESTBED_ISOLATION_BYPASS_TAG]
+                if openr_mode is OpenRMode.STANDALONE
+                else []
+            ),
+            *(
+                [IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG]
+                if ixia_bgp_high_scale_route_mode
+                else []
+            ),
+        ]
+        or None,
         endpoints=compiled.endpoints,
         host_os_type_map=compiled.host_os_type_map,
         startup_checks=[],

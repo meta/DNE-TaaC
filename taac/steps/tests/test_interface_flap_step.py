@@ -3,14 +3,17 @@
 import json
 import time
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, call, MagicMock, patch
 
 from taac.constants import (  # oss-rewrite (force ShipIt re-export to taac.* root)
     TestDevice,
     TestTopology,
 )
 from taac.libs.parameter_evaluator import ParameterEvaluator
-from taac.steps.step_definitions import InterfaceFlapStep
+from taac.steps.step_definitions import (
+    create_interface_flap_step,
+    InterfaceFlapStep,
+)
 from taac.test_as_a_config.thrift_types import (
     BaseInput,
     InterfaceFlapMethod,
@@ -287,6 +290,87 @@ class InterfaceFlapStepTest(unittest.IsolatedAsyncioTestCase):
             sequential=False,
         )
         self.flap_step.driver.async_enable_ports_via_ssh.assert_awaited_once()
+
+    async def test_arista_qsfp_tx_uses_eos_tx_disable(self):
+        from taac.internal.driver.arista_switch import (
+            AristaSwitch,
+        )
+
+        self.flap_step.driver = MagicMock(spec=AristaSwitch)
+        self.flap_step.driver.async_set_transceivers_tx_disabled = AsyncMock()
+        for enable, use_cmis in ((False, False), (False, True), (True, True)):
+            await self.flap_step.async_flap_interfaces(
+                "test_device",
+                ["Ethernet5/1/1"],
+                InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_TX,
+                enable=enable,
+                sequential=False,
+                eos_tx_disable_via_cmis=use_cmis,
+            )
+        self.assertEqual(
+            [
+                call(["Ethernet5/1/1"], disabled=True, use_cmis=False),
+                call(["Ethernet5/1/1"], disabled=True, use_cmis=True),
+                call(["Ethernet5/1/1"], disabled=False, use_cmis=True),
+            ],
+            self.flap_step.driver.async_set_transceivers_tx_disabled.await_args_list,
+        )
+        self.flap_step.driver.async_run_cmd_on_shell.assert_not_called()
+
+    def test_factory_sets_eos_tx_disable_via_cmis_only_when_requested(self):
+        default = create_interface_flap_step(enable=False, interface_flap_method=2)
+        cmis = create_interface_flap_step(
+            enable=False, interface_flap_method=2, eos_tx_disable_via_cmis=True
+        )
+        self.assertNotIn(
+            "eos_tx_disable_via_cmis", json.loads(default.step_params.json_params)
+        )
+        self.assertTrue(
+            json.loads(cmis.step_params.json_params)["eos_tx_disable_via_cmis"]
+        )
+
+    async def test_arista_qsfp_low_power_uses_eos_low_power(self):
+        from taac.internal.driver.arista_switch import (
+            AristaSwitch,
+        )
+
+        self.flap_step.driver = MagicMock(spec=AristaSwitch)
+        self.flap_step.driver.async_set_transceivers_low_power = AsyncMock()
+        for enable in (False, True):
+            await self.flap_step.async_flap_interfaces(
+                "test_device",
+                ["Ethernet5/1/1"],
+                InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_POWER,
+                enable=enable,
+                sequential=False,
+            )
+        self.assertEqual(
+            [
+                call(["Ethernet5/1/1"], low_power=True),
+                call(["Ethernet5/1/1"], low_power=False),
+            ],
+            self.flap_step.driver.async_set_transceivers_low_power.await_args_list,
+        )
+        self.flap_step.driver.async_run_cmd_on_shell.assert_not_called()
+
+    async def test_arista_qsfp_reset_reseats_transceivers(self):
+        from taac.internal.driver.arista_switch import (
+            AristaSwitch,
+        )
+
+        self.flap_step.driver = MagicMock(spec=AristaSwitch)
+        self.flap_step.driver.async_reseat_transceivers = AsyncMock()
+        await self.flap_step.async_flap_interfaces(
+            "test_device",
+            ["Ethernet5/1/1", "Ethernet5/1/5"],
+            InterfaceFlapMethod.FBOSS_WEDGE_QSFP_RESET,
+            enable=False,
+            sequential=False,
+        )
+        self.flap_step.driver.async_reseat_transceivers.assert_awaited_once_with(
+            ["Ethernet5/1/1", "Ethernet5/1/5"]
+        )
+        self.flap_step.driver.async_run_cmd_on_shell.assert_not_called()
 
     # ──────────────────────────────────────────────
     # run_coroutines

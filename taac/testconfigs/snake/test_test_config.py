@@ -589,6 +589,7 @@ def gen_eos_snake_test_config(
     include_link_flap_longevity: bool = False,
     link_flap_longevity_iterations: int = 33,
     link_flap_longevity_soak_s: int = 3600,
+    tx_disable_via_cmis: bool = False,
     include_ptp: bool = True,
     playbooks_to_include: t.Optional[t.List[str]] = None,
 ) -> taac_types.TestConfig:
@@ -616,6 +617,9 @@ def gen_eos_snake_test_config(
         disable_delay_s / enable_delay_s: Wait after each shut / no-shut.
         include_link_flap_longevity: Add the link-flap longevity playbook
             (``link_flap_longevity_iterations`` cycles, then a soak).
+        tx_disable_via_cmis: Disable transmitters through the CMIS Tx Disable
+            register instead of `transceiver transmitter disabled`, which EOS
+            refuses for non-coherent optics such as FR4.
         playbooks_to_include: Optional exact allowlist of playbook names.
     """
     port_state_check = create_port_state_check(
@@ -643,6 +647,7 @@ def gen_eos_snake_test_config(
         include_link_flap_longevity=include_link_flap_longevity,
         link_flap_longevity_iterations=link_flap_longevity_iterations,
         link_flap_longevity_soak_s=link_flap_longevity_soak_s,
+        tx_disable_via_cmis=tx_disable_via_cmis,
     )
     if playbooks_to_include is not None:
         unknown_playbooks = set(playbooks_to_include) - {
@@ -1477,6 +1482,8 @@ ICEPACK_7808_EOS_DUT_TEST_CONFIG_400G = gen_eos_snake_test_config(
         ),
     ],
     neighbor_hostnames=["fboss335774007.ash6"],
+    # 2x400G FR4 optics: EOS refuses `transceiver transmitter disabled`.
+    tx_disable_via_cmis=True,
     include_link_flap_longevity=True,
     iteration=10,
 )

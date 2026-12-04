@@ -18226,9 +18226,22 @@ def gen_snake_playbooks(
         return playbooks
 
 
-# EOS flaps a port with `[no] shutdown` (SSH_PORT_STATE_CHANGE); the thrift
-# and wedge_qsfp_util methods are FBOSS-only.
+# EOS flaps a port with `[no] shutdown` (SSH_PORT_STATE_CHANGE), turns a
+# transmitter off with `transceiver transmitter disabled` or a CMIS write
+# (FBOSS_WEDGE_QSFP_UTIL_TX), drops a transceiver into low power by shutting it
+# with `transceiver interface shutdown action low-power` set
+# (FBOSS_WEDGE_QSFP_UTIL_POWER) and resets a transceiver with `transceiver diag
+# simulate removed` (FBOSS_WEDGE_QSFP_RESET). The thrift method is FBOSS-only.
 EOS_SNAKE_FLAP_METHOD: int = taac_types.InterfaceFlapMethod.SSH_PORT_STATE_CHANGE.value
+EOS_SNAKE_TX_DISABLE_METHOD: int = (
+    taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_TX.value
+)
+EOS_SNAKE_LOW_POWER_METHOD: int = (
+    taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_POWER.value
+)
+EOS_SNAKE_TRANSCEIVER_RESET_METHOD: int = (
+    taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_RESET.value
+)
 
 
 def _gen_eos_snake_disruption_playbook(
@@ -18260,6 +18273,7 @@ def gen_eos_snake_playbooks(
     include_link_flap_longevity: bool = False,
     link_flap_longevity_iterations: int = 33,
     link_flap_longevity_soak_s: int = 3600,
+    tx_disable_via_cmis: bool = False,
 ) -> t.List[taac_types.Playbook]:
     """Snake playbooks for an Arista EOS DUT.
 
@@ -18269,16 +18283,23 @@ def gen_eos_snake_playbooks(
     |----------------------------------|-----------------------------------------------|
     | interface toggle (thrift)        | interface toggle (`shutdown`)                 |
     | half interface toggle (thrift)   | half interface toggle (`shutdown`)            |
+    | qsfp_util TX disable             | `transceiver transmitter disabled` / CMIS     |
+    | qsfp_util low power              | `shutdown` with low-power shutdown action     |
+    | qsfp reset                       | transceiver `diag simulate removed`           |
     | link flap with longevity         | link flap with longevity (`shutdown`)         |
 
-    Only the port-flap cases are generated; the FBOSS transceiver, agent and
-    reboot cases have no EOS counterpart here.
+    Not generated: the FBOSS agent and reboot cases, and the rapid A-end flap
+    (built on wedge_qsfp_util).
 
     Args:
         hostname: The EOS DUT; its interfaces come from the TestBedChunker.
         iteration: Iterations of every playbook except link-flap longevity.
         prechecks / postchecks: Common checks of every playbook.
         flap_recovery_checks: Checks run mid-test after the link-flap loop.
+        tx_disable_via_cmis: Disable transmitters by writing the CMIS Tx
+            Disable register (`cmisReg.py`) instead of `transceiver
+            transmitter disabled`, which EOS accepts only for coherent optics.
+            Set it for non-coherent snakes such as FR4.
     """
     interfaces_jq = {"interfaces": f'."{hostname}".interfaces'}
 
@@ -18301,6 +18322,25 @@ def gen_eos_snake_playbooks(
             delay=enable_delay_s if enable else disable_delay_s,
             jq_params=interfaces_jq,
             transform_params=_slice(slicing_expression) if slicing_expression else None,
+            description=description,
+        )
+
+    def _tx_disable(disabled: bool, description: str) -> taac_types.Step:
+        return create_interface_flap_step(
+            enable=not disabled,
+            interface_flap_method=EOS_SNAKE_TX_DISABLE_METHOD,
+            delay=disable_delay_s if disabled else enable_delay_s,
+            jq_params=interfaces_jq,
+            description=description,
+            eos_tx_disable_via_cmis=tx_disable_via_cmis,
+        )
+
+    def _low_power(low_power: bool, description: str) -> taac_types.Step:
+        return create_interface_flap_step(
+            enable=not low_power,
+            interface_flap_method=EOS_SNAKE_LOW_POWER_METHOD,
+            delay=disable_delay_s if low_power else enable_delay_s,
+            jq_params=interfaces_jq,
             description=description,
         )
 
@@ -18327,6 +18367,57 @@ def gen_eos_snake_playbooks(
             postchecks=postchecks,
             name="test_eos_snake_half_interface_toggle_with_shutdown_cli",
             interface_flap_method=EOS_SNAKE_FLAP_METHOD,
+        ),
+        taac_types.Playbook(
+            name="test_eos_snake_interface_toggle_with_tx_disable",
+            iteration=iteration,
+            prechecks=prechecks,
+            postchecks=postchecks
+            + [create_ixia_packet_loss_check(clear_traffic_stats=True)]
+            + gen_ptp_health_checks(),
+            stages=[
+                create_steps_stage(
+                    steps=[
+                        _tx_disable(True, "Turn off every snake transmitter"),
+                        _tx_disable(False, "Turn every snake transmitter back on"),
+                    ]
+                )
+            ],
+            # A CMIS-disabled port also stays in diagnostic mode until re-enabled.
+            cleanup_steps=[_tx_disable(False, "Turn every snake transmitter back on")],
+        ),
+        taac_types.Playbook(
+            name="test_eos_snake_interface_toggle_with_transceiver_low_power",
+            iteration=iteration,
+            prechecks=prechecks,
+            postchecks=postchecks
+            + [create_ixia_packet_loss_check(clear_traffic_stats=True)]
+            + gen_ptp_health_checks(),
+            stages=[
+                create_steps_stage(
+                    steps=[
+                        _low_power(True, "Shut all snake interfaces into low power"),
+                        _low_power(False, "No-shut all snake interfaces"),
+                    ]
+                )
+            ],
+            # The low-power shutdown action is box-wide; never leave it set.
+            cleanup_steps=[
+                _low_power(False, "Leave low power and clear the shutdown action")
+            ],
+        ),
+        _disruption(
+            "test_eos_snake_interface_reset_with_transceiver_simulate_removed",
+            [
+                # Removes and reinserts every cage; no separate enable step.
+                create_interface_flap_step(
+                    enable=False,
+                    interface_flap_method=EOS_SNAKE_TRANSCEIVER_RESET_METHOD,
+                    delay=enable_delay_s,
+                    jq_params=interfaces_jq,
+                    description="Reset every snake transceiver",
+                ),
+            ],
         ),
     ]
 

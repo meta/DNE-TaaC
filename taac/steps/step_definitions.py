@@ -5931,6 +5931,7 @@ def create_interface_flap_step(
     step_id: t.Optional[str] = None,
     start_traffic: bool = True,
     tolerate_failures: bool = False,
+    eos_tx_disable_via_cmis: bool = False,
 ) -> Step:
     """
     Create a step to enable or disable interfaces.
@@ -5952,6 +5953,9 @@ def create_interface_flap_step(
         tolerate_failures: Log rather than raise when the flap cannot be
             delivered. Set this only where the device is expected to be
             unreachable, e.g. flapping concurrently with an agent coldboot.
+        eos_tx_disable_via_cmis: On EOS, make FBOSS_WEDGE_QSFP_UTIL_TX write
+            the CMIS Tx Disable register instead of running `transceiver
+            transmitter disabled`, which EOS accepts only for coherent optics.
 
     Returns:
         Step object for interface flap
@@ -5959,6 +5963,8 @@ def create_interface_flap_step(
     params_dict: t.Dict[str, t.Any] = {"enable": enable}
     if tolerate_failures:
         params_dict["tolerate_failures"] = True
+    if eos_tx_disable_via_cmis:
+        params_dict["eos_tx_disable_via_cmis"] = True
     if interfaces is not None:
         params_dict["interfaces"] = interfaces
     if interface_flap_method is not None:
@@ -12812,9 +12818,18 @@ def _is_eos_driver(driver: object) -> bool:
     return isinstance(driver, AristaSwitch)
 
 
-# EOS shuts ports from its CLI; it has no thrift or wedge_qsfp_util path.
+# EOS shuts ports from its CLI, disables a transmitter with `transceiver
+# transmitter disabled` (or a CMIS register write), enters transceiver low power
+# by shutting ports with `transceiver interface shutdown action low-power` set,
+# and resets a transceiver with `transceiver diag simulate removed`. It has no
+# thrift path.
 _EOS_INTERFACE_FLAP_METHODS: t.FrozenSet[taac_types.InterfaceFlapMethod] = frozenset(
-    {taac_types.InterfaceFlapMethod.SSH_PORT_STATE_CHANGE}
+    {
+        taac_types.InterfaceFlapMethod.SSH_PORT_STATE_CHANGE,
+        taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_TX,
+        taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_POWER,
+        taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_RESET,
+    }
 )
 
 
@@ -12866,6 +12881,7 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
             enable,
             sequential,
             params.get("tolerate_failures", False),
+            params.get("eos_tx_disable_via_cmis", False),
         )
         if delay:
             self.logger.info(f"Sleeping for {delay} seconds...")
@@ -12879,6 +12895,7 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
         enable: bool,
         sequential: bool,
         tolerate_failures: bool = False,
+        eos_tx_disable_via_cmis: bool = False,
     ) -> None:
         if (
             _is_eos_driver(self.driver)
@@ -12890,7 +12907,11 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
             )
         try:
             await self._dispatch_flap(
-                interface_names, interface_flap_method, enable, sequential
+                interface_names,
+                interface_flap_method,
+                enable,
+                sequential,
+                eos_tx_disable_via_cmis,
             )
         except NotImplementedError:
             raise
@@ -12916,6 +12937,7 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
         interface_flap_method: taac_types.InterfaceFlapMethod,
         enable: bool,
         sequential: bool,
+        eos_tx_disable_via_cmis: bool = False,
     ) -> None:
         if (
             interface_flap_method
@@ -12929,9 +12951,27 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
         elif (
             interface_flap_method
             == taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_TX
+            and _is_eos_driver(self.driver)
+        ):
+            # pyre-ignore
+            await self.driver.async_set_transceivers_tx_disabled(
+                interface_names, disabled=not enable, use_cmis=eos_tx_disable_via_cmis
+            )
+        elif (
+            interface_flap_method
+            == taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_TX
         ):
             subcmd: str = "--tx_enable" if enable else "--tx_disable"
             await self.flap_with_shell_cmd(interface_names, subcmd, sequential)
+        elif (
+            interface_flap_method
+            == taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_POWER
+            and _is_eos_driver(self.driver)
+        ):
+            # pyre-ignore
+            await self.driver.async_set_transceivers_low_power(
+                interface_names, low_power=not enable
+            )
         elif (
             interface_flap_method
             == taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_UTIL_POWER
@@ -12943,6 +12983,13 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
             == taac_types.InterfaceFlapMethod.SSH_PORT_STATE_CHANGE
         ):
             await self.flap_with_ssh(interface_names, enable, sequential)
+        elif (
+            interface_flap_method
+            == taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_RESET
+            and _is_eos_driver(self.driver)
+        ):
+            # pyre-ignore
+            await self.driver.async_reseat_transceivers(interface_names)
         elif (
             interface_flap_method
             == taac_types.InterfaceFlapMethod.FBOSS_WEDGE_QSFP_RESET

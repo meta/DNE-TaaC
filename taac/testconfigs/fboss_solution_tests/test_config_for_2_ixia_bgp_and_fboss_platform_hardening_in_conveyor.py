@@ -2814,7 +2814,9 @@ def test_config_for_2_ixia_bgp_and_fboss_platform_hardening_in_conveyor(
                             create_service_interruption_step(
                                 service=taac_types.Service.QSFP_SERVICE,
                             ),
-                            create_service_convergence_step(),
+                            create_service_convergence_step(
+                                services=[taac_types.Service.QSFP_SERVICE]
+                            ),
                         ],
                     ),
                 ],

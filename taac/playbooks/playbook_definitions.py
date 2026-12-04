@@ -22735,7 +22735,7 @@ def create_qsfp_service_restart_playbook(iteration: int = 5) -> Playbook:
                         service=Service.QSFP_SERVICE,
                         trigger=ServiceInterruptionTrigger.SYSTEMCTL_RESTART,
                     ),
-                    create_service_convergence_step(),
+                    create_service_convergence_step(services=[Service.QSFP_SERVICE]),
                 ],
             ),
         ],

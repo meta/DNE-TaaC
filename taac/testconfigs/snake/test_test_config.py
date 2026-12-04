@@ -32,6 +32,7 @@ from taac.health_checks.healthcheck_definitions import (
 )
 from taac.playbooks.playbook_definitions import (
     gen_common_hcs,
+    gen_eos_snake_playbooks,
     gen_snake_playbooks,
     SNAKE_BENCHMARK_PACKET_SIZES,
 )
@@ -123,6 +124,29 @@ def gen_basic_traffic_item_configs(
     ]
 
     return basic_traffic_item_configs
+
+
+def gen_snake_ptp_configs(
+    snake_configs: t.List[taac_types.SnakeConfig],
+) -> t.List[ixia_types.PTPConfig]:
+    """One IXIA PTP unicast two-step master/slave pair per snake loop."""
+    return [
+        ixia_types.PTPConfig(
+            server_endpoint=ixia_types.PTPEndpoint(
+                name=snake_config.source,
+                device_group_index=0,
+            ),
+            client_endpoints=[
+                ixia_types.PTPEndpoint(
+                    name=snake_config.destination,
+                    device_group_index=0,
+                ),
+            ],
+            communication_mode=ixia_types.PTPCommunicationMode.UNICAST,
+            step_mode=ixia_types.PTPStepMode.TWO_STEP,
+        )
+        for snake_config in snake_configs
+    ]
 
 
 def gen_benchmark_traffic_item_configs(
@@ -451,27 +475,7 @@ def gen_snake_test_config(
             common_postchecks, clear_traffic_stats=True
         )
 
-    ptp_configs = (
-        [
-            ixia_types.PTPConfig(
-                server_endpoint=ixia_types.PTPEndpoint(
-                    name=snake_config.source,
-                    device_group_index=0,
-                ),
-                client_endpoints=[
-                    ixia_types.PTPEndpoint(
-                        name=snake_config.destination,
-                        device_group_index=0,
-                    ),
-                ],
-                communication_mode=ixia_types.PTPCommunicationMode.UNICAST,
-                step_mode=ixia_types.PTPStepMode.TWO_STEP,
-            )
-            for snake_config in snake_configs
-        ]
-        if include_ptp
-        else []
-    )
+    ptp_configs = gen_snake_ptp_configs(snake_configs) if include_ptp else []
 
     playbooks = gen_snake_playbooks(
         "{dut}" if additional_dut_hostnames else hostname,
@@ -565,6 +569,121 @@ def gen_snake_test_config(
         ),
     )
     return test_config
+
+
+def gen_eos_snake_test_config(
+    name: str,
+    hostname: str,
+    basset_pool: str,
+    snake_configs: t.List[taac_types.SnakeConfig],
+    direct_ixia_connections: t.List[taac_types.DirectIxiaConnection],
+    neighbor_hostnames: t.Optional[t.List[str]] = None,
+    line_rate: int = 50,
+    iteration: int = 10,
+    traffic_item_name: t.Optional[str] = None,
+    frame_size_settings: t.Optional[ixia_types.FrameSize] = None,
+    port_state_retry_count: int = 6,
+    port_state_retry_delay_seconds: float = 10.0,
+    disable_delay_s: int = 30,
+    enable_delay_s: int = 20,
+    include_link_flap_longevity: bool = False,
+    link_flap_longevity_iterations: int = 33,
+    link_flap_longevity_soak_s: int = 3600,
+    include_ptp: bool = True,
+    playbooks_to_include: t.Optional[t.List[str]] = None,
+) -> taac_types.TestConfig:
+    """Build a snake ``TestConfig`` whose DUT is an Arista EOS switch.
+
+    The EOS counterpart of ``gen_snake_test_config``: the snake VLANs and the
+    IXIA ports live on ``hostname`` (an EOS box whose snake circuits are
+    listed in its static topology), and ``gen_eos_snake_playbooks`` disrupts
+    it with EOS-native operations. The far end of every circuit is
+    ``neighbor_hostnames``; those devices are declared as non-DUT endpoints so
+    every playbook also validates their ports and core dumps, but nothing is
+    done to them.
+
+    Args:
+        name: Name registered in ``TestConfig.name``.
+        hostname: The EOS DUT, e.g. ``"bag004.qzq1"``.
+        basset_pool: Basset reservation pool.
+        snake_configs: IXIA source/destination ports on the DUT plus their
+            /64 IPv6 addressing.
+        direct_ixia_connections: IXIA wiring of the DUT's snake endpoints.
+        neighbor_hostnames: Devices at the far end of the snake circuits.
+        port_state_retry_count / port_state_retry_delay_seconds: Retries of
+            the post-test and post-flap port-state checks; EOS ports take
+            longer than an FBOSS agent to relink.
+        disable_delay_s / enable_delay_s: Wait after each shut / no-shut.
+        include_link_flap_longevity: Add the link-flap longevity playbook
+            (``link_flap_longevity_iterations`` cycles, then a soak).
+        playbooks_to_include: Optional exact allowlist of playbook names.
+    """
+    port_state_check = create_port_state_check(
+        retry_count=port_state_retry_count,
+        retry_delay_seconds=port_state_retry_delay_seconds,
+        retry_delay_multiplier=1.0,
+    )
+    prechecks = [
+        create_port_state_check(),
+        create_ixia_packet_loss_check(clear_traffic_stats=True),
+    ]
+    postchecks = [
+        port_state_check,
+        create_ixia_packet_loss_check(clear_traffic_stats=False),
+        create_device_core_dumps_check(),
+    ]
+    playbooks = gen_eos_snake_playbooks(
+        hostname=hostname,
+        iteration=iteration,
+        prechecks=prechecks,
+        postchecks=postchecks,
+        flap_recovery_checks=[port_state_check],
+        disable_delay_s=disable_delay_s,
+        enable_delay_s=enable_delay_s,
+        include_link_flap_longevity=include_link_flap_longevity,
+        link_flap_longevity_iterations=link_flap_longevity_iterations,
+        link_flap_longevity_soak_s=link_flap_longevity_soak_s,
+    )
+    if playbooks_to_include is not None:
+        unknown_playbooks = set(playbooks_to_include) - {
+            playbook.name for playbook in playbooks
+        }
+        if unknown_playbooks:
+            raise ValueError(
+                "Unknown EOS snake playbooks in playbooks_to_include: "
+                f"{sorted(unknown_playbooks)}"
+            )
+        playbooks = [
+            playbook for playbook in playbooks if playbook.name in playbooks_to_include
+        ]
+
+    return taac_types.TestConfig(
+        name=name,
+        basset_pool=basset_pool,
+        snake_configs=snake_configs,
+        basic_traffic_item_configs=gen_basic_traffic_item_configs(
+            snake_configs, line_rate, traffic_item_name, frame_size_settings
+        ),
+        ptp_configs=gen_snake_ptp_configs(snake_configs) if include_ptp else [],
+        endpoints=[
+            taac_types.Endpoint(
+                name=hostname,
+                dut=True,
+                ixia_needed=True,
+                direct_ixia_connections=direct_ixia_connections,
+                ixia_ports=[
+                    connection.interface for connection in direct_ixia_connections
+                ],
+            ),
+            *[
+                taac_types.Endpoint(name=neighbor, dut=False, ixia_needed=False)
+                for neighbor in (neighbor_hostnames or [])
+            ],
+        ],
+        playbooks=playbooks,
+        # Same cold IXIA setup as `gen_snake_test_config`.
+        ixia_config_cache=taac_types.IxiaConfigCache(enabled=False),
+    )
 
 
 MINIPACK3_STANDALONE_TEST_CONFIG = gen_snake_test_config(
@@ -1331,6 +1450,38 @@ ICEPACK_7808_CROSS_DEVICE_ICEPACK_TEST_CONFIG_400G = gen_snake_test_config(
 )
 
 
+# The 400G bed above with the roles swapped: the Arista 7808 is the DUT and
+# the Icepack is only the far end of every snake circuit.
+ICEPACK_7808_EOS_DUT_TEST_CONFIG_400G = gen_eos_snake_test_config(
+    name="ICEPACK_7808_EOS_DUT_TEST_CONFIG_400G",
+    hostname="bag004.qzq1",
+    basset_pool="dne.standalone",
+    snake_configs=[
+        taac_types.SnakeConfig(
+            source="bag004.qzq1:Ethernet5/7/1",
+            destination="bag004.qzq1:Ethernet6/7/1",
+            source_ip="5000:1::1/64",
+            destination_ip="5000:1::2/64",
+        ),
+    ],
+    direct_ixia_connections=[
+        taac_types.DirectIxiaConnection(
+            interface="Ethernet5/7/1",
+            ixia_chassis_ip="2401:db00:2066:3223:21a:c5ff:fe01:72b6",
+            ixia_port="1/13",
+        ),
+        taac_types.DirectIxiaConnection(
+            interface="Ethernet6/7/1",
+            ixia_chassis_ip="2401:db00:2066:3223:21a:c5ff:fe01:72b6",
+            ixia_port="1/15",
+        ),
+    ],
+    neighbor_hostnames=["fboss335774007.ash6"],
+    include_link_flap_longevity=True,
+    iteration=10,
+)
+
+
 SNAKE_TEST_CONFIGS = [
     MINIPACK3_STANDALONE_TEST_CONFIG_FBOSS159_800G_DR4_GEARBOX,
     MINIPACK3_STANDALONE_TEST_CONFIG,
@@ -1354,5 +1505,6 @@ SNAKE_TEST_CONFIGS = [
     ICEPACK_STANDALONE_TEST_CONFIG_FR4_800G,
     ICEPACK_7808_CROSS_DEVICE_ICEPACK_TEST_CONFIG,
     ICEPACK_7808_CROSS_DEVICE_ICEPACK_TEST_CONFIG_400G,
+    ICEPACK_7808_EOS_DUT_TEST_CONFIG_400G,
     WEDGE800BACT_STANDALONE_TEST_CONFIG_200G,
 ]

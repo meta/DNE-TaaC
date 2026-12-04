@@ -1004,11 +1004,12 @@ class TestSetupOrchestrator:
         5. IXIA setup (if needed)
         """
         from taac.internal.internal_utils import (
+            async_check_and_restart_coop,
             async_pause_chef,
             async_remove_leaked_taac_coop_patchers,
             async_remove_taac_coop_patcher_copies,
             async_reserve_devices_in_basset,
-            async_restart_coop_if_not_coop_owned,
+            COOP_NOT_RUNNING_MARKER,
             update_devices_with_desired_packages,
         )
 
@@ -1052,12 +1053,19 @@ class TestSetupOrchestrator:
         else:
             _log("\033[2m[SETUP] Phase 1: Skipping Basset reservation\033[0m")
 
-        await async_restart_coop_if_not_coop_owned(test_device_names, self.logger)
-        self._coop_checked_devices = list(test_device_names)
-        await async_remove_leaked_taac_coop_patchers(test_device_names, self.logger)
-        await async_remove_taac_coop_patcher_copies(
-            test_device_names, self.logger, "SETUP"
+        coop_markers = await async_check_and_restart_coop(
+            test_device_names, self.logger
         )
+        # A device without a running Coop (e.g. a snake DUT) has no patchers
+        # to read; asking its thrift port only waits out connect timeouts.
+        coop_devices = [
+            name
+            for name in test_device_names
+            if coop_markers.get(name) != COOP_NOT_RUNNING_MARKER
+        ]
+        self._coop_checked_devices = coop_devices
+        await async_remove_leaked_taac_coop_patchers(coop_devices, self.logger)
+        await async_remove_taac_coop_patcher_copies(coop_devices, self.logger, "SETUP")
 
         try:
             self._chef_paused_devices = await async_pause_chef(

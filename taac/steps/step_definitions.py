@@ -12798,6 +12798,26 @@ class ChronosNode(StepBase[taac_types.BaseInput]):
             self.logger.info("Flap operation completed (non-blocking).")
 
 
+def _is_eos_driver(driver: object) -> bool:
+    # Lazy import of internal driver class (keeps the BUCK target light).
+    # The EOS driver isn't shipped in the OSS slice, and no OSS driver can
+    # be an AristaSwitch -- importing unconditionally would fail the step
+    # with ModuleNotFoundError before it got a chance to run.
+    if TAAC_OSS:
+        return False
+    from taac.internal.driver.arista_switch import (
+        AristaSwitch,
+    )
+
+    return isinstance(driver, AristaSwitch)
+
+
+# EOS shuts ports from its CLI; it has no thrift or wedge_qsfp_util path.
+_EOS_INTERFACE_FLAP_METHODS: t.FrozenSet[taac_types.InterfaceFlapMethod] = frozenset(
+    {taac_types.InterfaceFlapMethod.SSH_PORT_STATE_CHANGE}
+)
+
+
 class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
     STEP_NAME = taac_types.StepName.INTERFACE_FLAP_STEP
 
@@ -12860,26 +12880,13 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
         sequential: bool,
         tolerate_failures: bool = False,
     ) -> None:
-        # Lazy import of internal driver class (keeps the BUCK target light).
-        # The EOS driver isn't shipped in the OSS slice, and no OSS driver can
-        # be an AristaSwitch, so the guard below simply doesn't apply there --
-        # importing unconditionally would fail the step with
-        # ModuleNotFoundError before any flap method got a chance to run.
-        AristaSwitch = None
-        if not TAAC_OSS:
-            from taac.internal.driver.arista_switch import (
-                AristaSwitch,
-            )
-
         if (
-            AristaSwitch is not None
-            and isinstance(self.driver, AristaSwitch)
-            and interface_flap_method
-            != taac_types.InterfaceFlapMethod.SSH_PORT_STATE_CHANGE
+            _is_eos_driver(self.driver)
+            and interface_flap_method not in _EOS_INTERFACE_FLAP_METHODS
         ):
             raise NotImplementedError(
                 f"Interface flap method {interface_flap_method} not supported for EOS devices. "
-                "Only SSH_PORT_STATE_CHANGE is supported for EOS devices"
+                f"Supported for EOS devices: {sorted(m.name for m in _EOS_INTERFACE_FLAP_METHODS)}"
             )
         try:
             await self._dispatch_flap(
@@ -13025,6 +13032,11 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
         enable: bool,
         sequential: bool,
     ) -> None:
+        if not sequential and _is_eos_driver(self.driver):
+            # EOS takes the whole set in one config session; one SSH session
+            # per interface would open dozens at once on a snake.
+            await self.driver.async_enable_ports_via_ssh(interface_names, enable)
+            return
         coros = [
             self.driver.async_enable_ports_via_ssh([iface], enable)
             for iface in interface_names

@@ -16694,6 +16694,8 @@ def gen_cross_device_half_interface_toggle_playbook(
     enable_delay_s: int,
     prechecks: t.List[taac_types.PointInTimeHealthCheck],
     postchecks: t.List[taac_types.PointInTimeHealthCheck],
+    name: str = "test_snake_half_interface_toggle_with_thrift_api",
+    interface_flap_method: int = 1,
 ) -> taac_types.Playbook:
     def _select_interfaces(slicing_expression: str) -> t.Dict[str, t.Any]:
         return {
@@ -16708,7 +16710,7 @@ def gen_cross_device_half_interface_toggle_playbook(
         }
 
     return taac_types.Playbook(
-        name="test_snake_half_interface_toggle_with_thrift_api",
+        name=name,
         iteration=iteration,
         prechecks=prechecks,
         postchecks=postchecks
@@ -16719,7 +16721,7 @@ def gen_cross_device_half_interface_toggle_playbook(
                 steps=[
                     create_interface_flap_step(
                         enable=False,
-                        interface_flap_method=1,
+                        interface_flap_method=interface_flap_method,
                         delay=disable_delay_s,
                         jq_params={"interfaces": f'."{hostname}".interfaces'},
                         transform_params=_select_interfaces("::2"),
@@ -16727,7 +16729,7 @@ def gen_cross_device_half_interface_toggle_playbook(
                     ),
                     create_interface_flap_step(
                         enable=True,
-                        interface_flap_method=1,
+                        interface_flap_method=interface_flap_method,
                         delay=enable_delay_s,
                         jq_params={"interfaces": f'."{hostname}".interfaces'},
                         transform_params=_select_interfaces("::2"),
@@ -16735,7 +16737,7 @@ def gen_cross_device_half_interface_toggle_playbook(
                     ),
                     create_interface_flap_step(
                         enable=False,
-                        interface_flap_method=1,
+                        interface_flap_method=interface_flap_method,
                         delay=disable_delay_s,
                         jq_params={"interfaces": f'."{hostname}".interfaces'},
                         transform_params=_select_interfaces("1::2"),
@@ -16743,7 +16745,7 @@ def gen_cross_device_half_interface_toggle_playbook(
                     ),
                     create_interface_flap_step(
                         enable=True,
-                        interface_flap_method=1,
+                        interface_flap_method=interface_flap_method,
                         delay=enable_delay_s,
                         jq_params={"interfaces": f'."{hostname}".interfaces'},
                         transform_params=_select_interfaces("1::2"),
@@ -18222,6 +18224,146 @@ def gen_snake_playbooks(
         ]
     else:
         return playbooks
+
+
+# EOS flaps a port with `[no] shutdown` (SSH_PORT_STATE_CHANGE); the thrift
+# and wedge_qsfp_util methods are FBOSS-only.
+EOS_SNAKE_FLAP_METHOD: int = taac_types.InterfaceFlapMethod.SSH_PORT_STATE_CHANGE.value
+
+
+def _gen_eos_snake_disruption_playbook(
+    name: str,
+    iteration: int,
+    prechecks: t.List[taac_types.PointInTimeHealthCheck],
+    postchecks: t.List[taac_types.PointInTimeHealthCheck],
+    steps: t.List[taac_types.Step],
+) -> taac_types.Playbook:
+    return taac_types.Playbook(
+        name=name,
+        iteration=iteration,
+        prechecks=prechecks,
+        postchecks=postchecks
+        + [create_ixia_packet_loss_check(clear_traffic_stats=True)]
+        + gen_ptp_health_checks(),
+        stages=[create_steps_stage(steps=steps)],
+    )
+
+
+def gen_eos_snake_playbooks(
+    hostname: str,
+    iteration: int,
+    prechecks: t.List[taac_types.PointInTimeHealthCheck],
+    postchecks: t.List[taac_types.PointInTimeHealthCheck],
+    flap_recovery_checks: t.List[taac_types.PointInTimeHealthCheck],
+    disable_delay_s: int = 30,
+    enable_delay_s: int = 20,
+    include_link_flap_longevity: bool = False,
+    link_flap_longevity_iterations: int = 33,
+    link_flap_longevity_soak_s: int = 3600,
+) -> t.List[taac_types.Playbook]:
+    """Snake playbooks for an Arista EOS DUT.
+
+    The EOS counterparts of the `gen_snake_playbooks` cases:
+
+    | FBOSS playbook                   | EOS playbook                                  |
+    |----------------------------------|-----------------------------------------------|
+    | interface toggle (thrift)        | interface toggle (`shutdown`)                 |
+    | half interface toggle (thrift)   | half interface toggle (`shutdown`)            |
+    | link flap with longevity         | link flap with longevity (`shutdown`)         |
+
+    Only the port-flap cases are generated; the FBOSS transceiver, agent and
+    reboot cases have no EOS counterpart here.
+
+    Args:
+        hostname: The EOS DUT; its interfaces come from the TestBedChunker.
+        iteration: Iterations of every playbook except link-flap longevity.
+        prechecks / postchecks: Common checks of every playbook.
+        flap_recovery_checks: Checks run mid-test after the link-flap loop.
+    """
+    interfaces_jq = {"interfaces": f'."{hostname}".interfaces'}
+
+    def _slice(slicing_expression: str) -> t.Dict[str, t.Any]:
+        return {
+            "interfaces": [
+                taac_types.TransformFunction(
+                    name="SELECT_INTERFACES_BY_SLICING",
+                    json_params=json.dumps({"slicing_expression": slicing_expression}),
+                )
+            ]
+        }
+
+    def _flap(
+        enable: bool, description: str, slicing_expression: t.Optional[str] = None
+    ) -> taac_types.Step:
+        return create_interface_flap_step(
+            enable=enable,
+            interface_flap_method=EOS_SNAKE_FLAP_METHOD,
+            delay=enable_delay_s if enable else disable_delay_s,
+            jq_params=interfaces_jq,
+            transform_params=_slice(slicing_expression) if slicing_expression else None,
+            description=description,
+        )
+
+    def _disruption(name: str, steps: t.List[taac_types.Step]) -> taac_types.Playbook:
+        return _gen_eos_snake_disruption_playbook(
+            name, iteration, prechecks, postchecks, steps
+        )
+
+    playbooks = [
+        _disruption(
+            "test_eos_snake_interface_toggle_with_shutdown_cli",
+            [
+                _flap(False, "Shut all snake interfaces"),
+                _flap(True, "No-shut even snake interfaces", "::2"),
+                _flap(True, "No-shut odd snake interfaces", "1::2"),
+            ],
+        ),
+        gen_cross_device_half_interface_toggle_playbook(
+            hostname=hostname,
+            iteration=iteration,
+            disable_delay_s=disable_delay_s,
+            enable_delay_s=enable_delay_s,
+            prechecks=prechecks,
+            postchecks=postchecks,
+            name="test_eos_snake_half_interface_toggle_with_shutdown_cli",
+            interface_flap_method=EOS_SNAKE_FLAP_METHOD,
+        ),
+    ]
+
+    if include_link_flap_longevity:
+        playbooks.append(
+            taac_types.Playbook(
+                name="test_eos_snake_link_flap_with_longevity",
+                prechecks=prechecks,
+                postchecks=postchecks
+                + [create_ixia_packet_loss_check(clear_traffic_stats=True)]
+                + gen_ptp_health_checks(),
+                stages=[
+                    create_steps_stage(
+                        steps=[
+                            _flap(False, "Shut all snake interfaces"),
+                            _flap(True, "No-shut all snake interfaces"),
+                        ],
+                        iteration=link_flap_longevity_iterations,
+                    ),
+                    create_steps_stage(
+                        steps=[
+                            create_validation_step(
+                                point_in_time_checks=flap_recovery_checks,
+                                stage=taac_types.ValidationStage.MID_TEST,
+                            ),
+                        ]
+                    ),
+                    create_steps_stage(
+                        steps=[
+                            create_longevity_step(duration=link_flap_longevity_soak_s)
+                        ]
+                    ),
+                ],
+            )
+        )
+
+    return playbooks
 
 
 # ----- Migrated from playbooks/helpers/routing/cte_ucmp_playbooks.py -----

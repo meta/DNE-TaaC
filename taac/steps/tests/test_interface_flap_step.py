@@ -418,6 +418,34 @@ class InterfaceFlapStepTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.driver_mock.async_enable_ports_via_ssh.await_count, 2)
 
+    async def test_flap_with_ssh_batches_eos_interfaces(self):
+        from taac.internal.driver.arista_switch import (
+            AristaSwitch,
+        )
+
+        self.flap_step.driver = MagicMock(spec=AristaSwitch)
+        self.flap_step.driver.async_enable_ports_via_ssh = AsyncMock()
+        await self.flap_step.flap_with_ssh(
+            ["Ethernet5/1/1", "Ethernet5/1/5"], enable=False, sequential=False
+        )
+        self.flap_step.driver.async_enable_ports_via_ssh.assert_awaited_once_with(
+            ["Ethernet5/1/1", "Ethernet5/1/5"], False
+        )
+
+    async def test_flap_with_ssh_sequential_eos_is_per_interface(self):
+        from taac.internal.driver.arista_switch import (
+            AristaSwitch,
+        )
+
+        self.flap_step.driver = MagicMock(spec=AristaSwitch)
+        self.flap_step.driver.async_enable_ports_via_ssh = AsyncMock()
+        await self.flap_step.flap_with_ssh(
+            ["Ethernet5/1/1", "Ethernet5/1/5"], enable=True, sequential=True
+        )
+        self.assertEqual(
+            self.flap_step.driver.async_enable_ports_via_ssh.await_count, 2
+        )
+
     # ──────────────────────────────────────────────
     # flap_with_shell_cmd
     # ──────────────────────────────────────────────

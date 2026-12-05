@@ -18345,7 +18345,6 @@ def gen_eos_snake_playbooks(
     include_link_flap_longevity: bool = False,
     link_flap_longevity_iterations: int = 33,
     link_flap_longevity_soak_s: int = 3600,
-    include_system_reload: bool = False,
     tx_disable_via_cmis: bool = False,
 ) -> t.List[taac_types.Playbook]:
     """Snake playbooks for an Arista EOS DUT.
@@ -18379,10 +18378,6 @@ def gen_eos_snake_playbooks(
         agent_recovery_wait_s / reload_recovery_wait_s: Traffic run after an
             agent restart/crash or a reload, once the snake has relinked and
             IXIA has resent NDP and cleared its stats, before the postchecks.
-        include_system_reload: Add the `reload now` and `reload power`
-            playbooks. EOS reloads into its startup-config, so the snake
-            config must be saved there (`write memory`) first or the reload
-            removes the snake.
         tx_disable_via_cmis: Disable transmitters by writing the CMIS Tx
             Disable register (`cmisReg.py`) instead of `transceiver
             transmitter disabled`, which EOS accepts only for coherent optics.
@@ -18538,23 +18533,24 @@ def gen_eos_snake_playbooks(
         ),
     ]
 
-    if include_system_reload:
-        playbooks += [
-            _disruption(
-                "test_eos_snake_system_reload",
-                _gen_eos_snake_reload_steps(
-                    taac_types.SystemRebootTrigger.FULL_SYSTEM_REBOOT,
-                    reload_recovery_wait_s,
-                ),
+    # EOS reloads into its startup-config: save the snake config there
+    # (`write memory`) before running these, or the reload removes the snake.
+    playbooks += [
+        _disruption(
+            "test_eos_snake_system_reload",
+            _gen_eos_snake_reload_steps(
+                taac_types.SystemRebootTrigger.FULL_SYSTEM_REBOOT,
+                reload_recovery_wait_s,
             ),
-            _disruption(
-                "test_eos_snake_system_reload_power",
-                _gen_eos_snake_reload_steps(
-                    taac_types.SystemRebootTrigger.BMC_POWER_RESET,
-                    reload_recovery_wait_s,
-                ),
+        ),
+        _disruption(
+            "test_eos_snake_system_reload_power",
+            _gen_eos_snake_reload_steps(
+                taac_types.SystemRebootTrigger.BMC_POWER_RESET,
+                reload_recovery_wait_s,
             ),
-        ]
+        ),
+    ]
 
     if include_link_flap_longevity:
         playbooks.append(

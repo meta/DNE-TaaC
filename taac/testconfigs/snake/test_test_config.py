@@ -592,10 +592,10 @@ def gen_eos_snake_test_config(
     include_link_flap_longevity: bool = False,
     link_flap_longevity_iterations: int = 33,
     link_flap_longevity_soak_s: int = 3600,
-    include_system_reload: bool = False,
     tx_disable_via_cmis: bool = False,
     include_ptp: bool = True,
     playbooks_to_include: t.Optional[t.List[str]] = None,
+    playbooks_to_skip: t.Optional[t.List[str]] = None,
 ) -> taac_types.TestConfig:
     """Build a snake ``TestConfig`` whose DUT is an Arista EOS switch.
 
@@ -626,13 +626,13 @@ def gen_eos_snake_test_config(
             IXIA has resent NDP and cleared its stats, before the postchecks.
         include_link_flap_longevity: Add the link-flap longevity playbook
             (``link_flap_longevity_iterations`` cycles, then a soak).
-        include_system_reload: Add the `reload now` and `reload power`
-            playbooks. Only enable them once the snake config is saved to the
-            startup-config.
         tx_disable_via_cmis: Disable transmitters through the CMIS Tx Disable
             register instead of `transceiver transmitter disabled`, which EOS
             refuses for non-coherent optics such as FR4.
         playbooks_to_include: Optional exact allowlist of playbook names.
+        playbooks_to_skip: Optional playbook names to drop, e.g. the reload
+            playbooks when the snake config is not saved to the startup-config
+            (EOS reloads into it).
     """
     port_state_check = create_port_state_check(
         retry_count=port_state_retry_count,
@@ -662,20 +662,25 @@ def gen_eos_snake_test_config(
         include_link_flap_longevity=include_link_flap_longevity,
         link_flap_longevity_iterations=link_flap_longevity_iterations,
         link_flap_longevity_soak_s=link_flap_longevity_soak_s,
-        include_system_reload=include_system_reload,
         tx_disable_via_cmis=tx_disable_via_cmis,
     )
-    if playbooks_to_include is not None:
-        unknown_playbooks = set(playbooks_to_include) - {
-            playbook.name for playbook in playbooks
-        }
+    known_playbooks = {playbook.name for playbook in playbooks}
+    for option, names in (
+        ("playbooks_to_include", playbooks_to_include),
+        ("playbooks_to_skip", playbooks_to_skip),
+    ):
+        unknown_playbooks = set(names or []) - known_playbooks
         if unknown_playbooks:
             raise ValueError(
-                "Unknown EOS snake playbooks in playbooks_to_include: "
-                f"{sorted(unknown_playbooks)}"
+                f"Unknown EOS snake playbooks in {option}: {sorted(unknown_playbooks)}"
             )
+    if playbooks_to_include is not None:
         playbooks = [
             playbook for playbook in playbooks if playbook.name in playbooks_to_include
+        ]
+    if playbooks_to_skip:
+        playbooks = [
+            playbook for playbook in playbooks if playbook.name not in playbooks_to_skip
         ]
 
     return taac_types.TestConfig(

@@ -1,0 +1,586 @@
+# (c) Meta Platforms, Inc. and affiliates. Confidential and proprietary.
+
+import json
+import typing as t
+import unittest
+
+from taac.testconfigs.fboss_solution_tests.generic_speed_flip_test_config import (
+    build_generic_speed_flip_test_config,
+    is_port_speed_validation,
+    SpeedFlipBed,
+)
+from taac.utils.json_thrift_utils import json_to_thrift
+from taac.health_check.health_check import types as hc_types
+from taac.test_as_a_config import types as taac_types
+
+
+_CASE_SUFFIXES = [
+    "SPD_001_100G_TO_200G_WARMBOOT",
+    "SPD_002_200G_TO_400G_WARMBOOT",
+    "SPD_003_100G_TO_400G_WARMBOOT",
+    "SPD_004_100G_TO_200G_AGENT_CRASH",
+    "SPD_005_200G_TO_400G_AGENT_CRASH",
+    "SPD_006_100G_TO_400G_AGENT_CRASH",
+    "SPD_007_100G_TO_200G_COOP_CRASH_WARMBOOT",
+    "SPD_008_200G_TO_400G_COOP_CRASH_WARMBOOT",
+    "SPD_009_100G_TO_400G_COOP_CRASH_WARMBOOT",
+    "SPD_010_2X100G_TO_2X200G_REDUCED",
+    "SPD_011_2X100G_TO_2X400G_REDUCED",
+    "SPD_012_2X200G_TO_2X400G_REDUCED",
+    "SPD_013_2X100G_TO_200G_400G_REDUCED",
+    "SPD_014_2X100G_TO_400G_200G_REDUCED",
+    "SPD_015_2X200G_TO_200G_400G_REDUCED",
+    "SPD_016_2X200G_TO_400G_200G_REDUCED",
+    "SPD_037_100G_TO_200G_COLDBOOT",
+    "SPD_039_100G_TO_200G_MICROSERVER_REBOOT",
+    "SPD_040_100G_TO_200G_BMC_REBOOT",
+]
+
+_IXIA_AND_BGP_CHECKS = {
+    hc_types.CheckName.IXIA_PACKET_LOSS_CHECK,
+    hc_types.CheckName.IXIA_PORT_STATS_CHECK,
+    hc_types.CheckName.BGP_SESSION_ESTABLISH_CHECK,
+}
+
+_ALL_PORTS = {
+    "dut.test": ["eth1/10/1", "eth1/10/5"],
+    "peer.test": ["eth1/3/5", "eth1/4/1"],
+}
+
+
+def _bed(**overrides: t.Any) -> SpeedFlipBed:
+    # Peer cabled on different subports than the DUT, to prove speeds follow
+    # the link, not the subport number.
+    kwargs: dict[str, t.Any] = {
+        "name": "TEST_BED",
+        "dut": "dut.test",
+        "peer": "peer.test",
+        "dut_ports": ("eth1/10/1", "eth1/10/5"),
+        "peer_ports": ("eth1/3/5", "eth1/4/1"),
+        "baseline_speed_gbps": 200,
+    }
+    kwargs.update(overrides)
+    return SpeedFlipBed(**kwargs)
+
+
+def _json(params: t.Any) -> dict[str, t.Any]:
+    if params is None or params.json_params is None:
+        return {}
+    return json.loads(params.json_params)
+
+
+def _registrations(playbook: taac_types.Playbook) -> list[dict[str, t.Any]]:
+    """Params of every speed-patcher registration, in stage order."""
+    return [
+        params
+        for stage in playbook.stages
+        for step in stage.steps
+        if (params := _json(step.step_params)).get("register_patcher") is True
+    ]
+
+
+def _find_expected_speeds(node: t.Any, found: list[dict[str, int]]) -> None:
+    if isinstance(node, dict):
+        if (
+            isinstance(node.get("json_params"), str)
+            and "expected_speed" in (node["json_params"])
+        ):
+            params = json.loads(node["json_params"])
+            found.append(
+                {
+                    f"{host}:{intf['interface_name']}": intf["expected_speed"]
+                    for host, device in params.items()
+                    for intf in device["interfaces"]
+                }
+            )
+        for value in node.values():
+            _find_expected_speeds(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _find_expected_speeds(value, found)
+
+
+def _speed_validations(playbook: taac_types.Playbook) -> list[dict[str, int]]:
+    """Expected per-port speeds of every speed validation, in stage order."""
+    found: list[dict[str, int]] = []
+    for stage in playbook.stages:
+        for step in stage.steps:
+            if step.input_json:
+                _find_expected_speeds(json.loads(step.input_json), found)
+    return found
+
+
+def _uniform(speed: int) -> dict[str, int]:
+    return {
+        f"{host}:{port}": speed for host, ports in _ALL_PORTS.items() for port in ports
+    }
+
+
+def _playbook(config: taac_types.TestConfig, suffix: str) -> taac_types.Playbook:
+    for playbook in config.playbooks:
+        if playbook.name.endswith(suffix):
+            return playbook
+    raise AssertionError(f"No playbook ending in {suffix}")
+
+
+class GenericSpeedFlipTestConfigTest(unittest.TestCase):
+    def test_19_cases_in_order_with_bed_name(self) -> None:
+        for baseline in (200, 400):
+            with self.subTest(baseline=baseline):
+                config = build_generic_speed_flip_test_config(
+                    _bed(baseline_speed_gbps=baseline)
+                )
+                self.assertEqual(config.name, "TEST_BED_SPEED_FLIP_TEST_CONFIG")
+                self.assertEqual(
+                    [playbook.name for playbook in config.playbooks],
+                    [f"SPEED_FLIP_TEST_BED_{s}" for s in _CASE_SUFFIXES],
+                )
+
+    def test_no_ixia_traffic_or_bgp_checks(self) -> None:
+        config = build_generic_speed_flip_test_config(_bed())
+        self.assertEqual(
+            [(e.name, e.dut, e.ixia_needed) for e in config.endpoints],
+            [("dut.test", True, False), ("peer.test", False, False)],
+        )
+        self.assertFalse(config.basic_port_configs)
+        self.assertFalse(config.basic_traffic_item_configs)
+        for playbook in config.playbooks:
+            with self.subTest(playbook=playbook.name):
+                self.assertFalse(playbook.traffic_items_to_start)
+                checks = list(playbook.prechecks or []) + list(
+                    playbook.postchecks or []
+                )
+                self.assertEqual(
+                    {check.name for check in checks} & _IXIA_AND_BGP_CHECKS, set()
+                )
+                postchecks = {check.name for check in playbook.postchecks or []}
+                self.assertIn(hc_types.CheckName.LLDP_CHECK, postchecks)
+                self.assertIn(hc_types.CheckName.PORT_STATE_CHECK, postchecks)
+
+    def test_systemctl_and_port_state_checks_cover_the_bed(self) -> None:
+        bed_ports = [
+            {"switch_name": host, "interface_name": port}
+            for host, ports in _ALL_PORTS.items()
+            for port in ports
+        ]
+        for bed, services in [
+            (
+                _bed(),
+                [
+                    "fboss_sw_agent",
+                    "fboss_hw_agent@0",
+                    "bgpd",
+                    "fsdb",
+                    "qsfp_service",
+                    "openr",
+                ],
+            ),
+            (_bed(systemctl_services=("wedge_agent", "bgpd")), ["wedge_agent", "bgpd"]),
+        ]:
+            with self.subTest(services=services):
+                config = build_generic_speed_flip_test_config(bed)
+                for playbook in config.playbooks:
+                    checks = list(playbook.prechecks or []) + list(
+                        playbook.postchecks or []
+                    )
+                    by_name: dict[t.Any, list[dict[str, t.Any]]] = {}
+                    for check in checks:
+                        by_name.setdefault(check.name, []).append(
+                            _json(check.check_params)
+                        )
+                    # Never the check's default list: it includes
+                    # fboss_hw_agent@1, which single-ASIC switches lack.
+                    systemctl = by_name[hc_types.CheckName.SYSTEMCTL_ACTIVE_STATE_CHECK]
+                    self.assertEqual(len(systemctl), 2)
+                    for params in systemctl:
+                        self.assertEqual(params["services"], services)
+                    # Pre- AND postchecks wait out restarts (the previous
+                    # case's cleanup warmboots the agents) and catch crash
+                    # loops.
+                    for params in systemctl:
+                        self.assertEqual(params["min_active_seconds"], 30)
+                        self.assertEqual(params["retry_count"], 12)
+                    self.assertEqual(playbook.prechecks, playbook.postchecks)
+                    port_state = by_name[hc_types.CheckName.PORT_STATE_CHECK]
+                    self.assertEqual(len(port_state), 2)
+                    for params in port_state:
+                        self.assertEqual(params["additional_interfaces"], bed_ports)
+
+    def test_200g_default_bed_flips_target_only(self) -> None:
+        # Default speed = case starting speed: one patcher per cycle, and the
+        # links return to 200G when it is removed.
+        playbook = _playbook(
+            build_generic_speed_flip_test_config(_bed(baseline_speed_gbps=200)),
+            "SPD_002_200G_TO_400G_WARMBOOT",
+        )
+        registrations = _registrations(playbook)
+        self.assertEqual([r["speed_in_gbps"] for r in registrations], [400] * 3)
+        self.assertEqual(registrations[0]["endpoints"], _ALL_PORTS)
+        self.assertEqual(registrations[0]["target_port_cage_count"], 1)
+        self.assertEqual(
+            _speed_validations(playbook)[:2], [_uniform(400), _uniform(200)]
+        )
+
+    def test_400g_default_bed_starts_from_200g_and_returns_to_400g(self) -> None:
+        playbook = _playbook(
+            build_generic_speed_flip_test_config(_bed(baseline_speed_gbps=400)),
+            "SPD_001_100G_TO_200G_WARMBOOT",
+        )
+        # Each cycle: 2x200G patcher, then 100G patcher.
+        self.assertEqual(
+            [r["speed_in_gbps"] for r in _registrations(playbook)],
+            [200, 100] * 3,
+        )
+        # Each cycle validates 200G -> 100G -> 200G -> back at 400G default.
+        self.assertEqual(
+            _speed_validations(playbook),
+            [_uniform(200), _uniform(100), _uniform(200), _uniform(400)] * 3,
+        )
+
+    def test_flip_cycle_counts(self) -> None:
+        config = build_generic_speed_flip_test_config(_bed())
+        for suffix, cycles in [
+            ("SPD_001_100G_TO_200G_WARMBOOT", 3),
+            ("SPD_005_200G_TO_400G_AGENT_CRASH", 3),
+            ("SPD_037_100G_TO_200G_COLDBOOT", 3),
+            ("SPD_039_100G_TO_200G_MICROSERVER_REBOOT", 1),
+            ("SPD_040_100G_TO_200G_BMC_REBOOT", 1),
+        ]:
+            with self.subTest(case=suffix):
+                playbook = _playbook(config, suffix)
+                self.assertEqual(len(_registrations(playbook)), cycles)
+                self.assertEqual(playbook.iteration, 1)
+
+    def test_mixed_speed_case_sets_speed_per_link(self) -> None:
+        config = build_generic_speed_flip_test_config(_bed())
+        playbook = _playbook(config, "SPD_013_2X100G_TO_200G_400G_REDUCED")
+        self.assertEqual(
+            [(r["speed_in_gbps"], r["endpoints"]) for r in _registrations(playbook)][
+                :3
+            ],
+            [
+                (100, _ALL_PORTS),  # Initial state: both links 100G.
+                (200, _ALL_PORTS),  # Via 2x200G...
+                # ...then link 1 to 400G, on BOTH of its ends.
+                (400, {"dut.test": ["eth1/10/5"], "peer.test": ["eth1/4/1"]}),
+            ],
+        )
+
+    def test_unsupported_speed_cases_are_left_out(self) -> None:
+        config = build_generic_speed_flip_test_config(
+            _bed(supported_speeds_gbps=frozenset({100, 200}))
+        )
+        self.assertEqual(
+            [p.name.removeprefix("SPEED_FLIP_TEST_BED_") for p in config.playbooks],
+            [
+                "SPD_001_100G_TO_200G_WARMBOOT",
+                "SPD_004_100G_TO_200G_AGENT_CRASH",
+                "SPD_007_100G_TO_200G_COOP_CRASH_WARMBOOT",
+                "SPD_010_2X100G_TO_2X200G_REDUCED",
+                "SPD_037_100G_TO_200G_COLDBOOT",
+                "SPD_039_100G_TO_200G_MICROSERVER_REBOOT",
+                "SPD_040_100G_TO_200G_BMC_REBOOT",
+            ],
+        )
+
+    def test_reboot_undrain_is_optional(self) -> None:
+        for undrain in (True, False):
+            with self.subTest(undrain=undrain):
+                playbook = _playbook(
+                    build_generic_speed_flip_test_config(
+                        _bed(undrain_after_reboot=undrain)
+                    ),
+                    "SPD_040_100G_TO_200G_BMC_REBOOT",
+                )
+                step_names = [
+                    step.name for stage in playbook.stages for step in stage.steps
+                ]
+                self.assertEqual(
+                    taac_types.StepName.DRAIN_UNDRAIN_STEP in step_names, undrain
+                )
+
+    def test_setup_and_teardown_only_touch_this_beds_patchers(self) -> None:
+        bed = _bed()
+        config = build_generic_speed_flip_test_config(bed)
+        self.assertEqual(bed.patcher_prefix, "change_speed_test_test_bed_")
+        unregister_tasks = [
+            task
+            for task in list(config.setup_tasks or [])
+            + list(config.teardown_tasks or [])
+            if task.task_name == "coop_unregister_patchers"
+        ]
+        self.assertEqual(len(unregister_tasks), 2)
+        for task in unregister_tasks:
+            self.assertEqual(
+                _json(task.params),
+                {
+                    "hostnames": ["dut.test", "peer.test"],
+                    "config_names": ["agent"],
+                    "regex": "^change_speed_test_test_bed_",
+                },
+            )
+        for playbook in config.playbooks:
+            for registration in _registrations(playbook):
+                self.assertTrue(
+                    registration["patcher_name"].startswith(bed.patcher_prefix)
+                )
+
+    def test_invalid_beds_are_rejected(self) -> None:
+        for overrides in [
+            {"name": "lower_case"},
+            {"peer": "dut.test"},
+            {"dut_ports": ("eth1/1/1", "eth1/1/1")},
+            {"baseline_speed_gbps": 800},
+            {
+                "supported_speeds_gbps": frozenset({100, 400}),
+                "baseline_speed_gbps": 400,
+            },
+        ]:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    _bed(**overrides)
+
+    def test_speed_validations_run_on_both_switches(self) -> None:
+        # Unscoped steps only run on the DUT, so every port-speed validation
+        # (flip validations and the ones inside crash / reboot triggers) must
+        # name both switches.
+        for baseline in (200, 400):
+            config = build_generic_speed_flip_test_config(
+                _bed(baseline_speed_gbps=baseline)
+            )
+            for playbook in config.playbooks:
+                with self.subTest(baseline=baseline, playbook=playbook.name):
+                    speed_steps = [
+                        step
+                        for stage in playbook.stages
+                        for step in stage.steps
+                        if is_port_speed_validation(step)
+                    ]
+                    self.assertTrue(speed_steps)
+                    for step in speed_steps:
+                        self.assertEqual(
+                            list(step.device_regexes or []),
+                            [r"^dut\.test$", r"^peer\.test$"],
+                        )
+
+    def test_testbed_isolation_is_bypassed(self) -> None:
+        config = build_generic_speed_flip_test_config(_bed())
+        self.assertIn("testbed_isolation:bypass", list(config.tags or []))
+
+    def test_coop_name_order_gives_every_expected_speed(self) -> None:
+        # Replays every case the way the switches see it: registered speed
+        # patchers are applied in lexical name order (Coop
+        # rollout_manager: "the rest apply lexically"), on top of the bed's
+        # default speed, and the result must match every speed validation.
+        for baseline in (200, 400):
+            config = build_generic_speed_flip_test_config(
+                _bed(baseline_speed_gbps=baseline)
+            )
+            for playbook in config.playbooks:
+                with self.subTest(baseline=baseline, playbook=playbook.name):
+                    registered: dict[str, dict[str, t.Any]] = {}
+                    validations = 0
+                    for stage in playbook.stages:
+                        for step in stage.steps:
+                            params = _json(step.step_params)
+                            if params.get("register_patcher") is True:
+                                registered[params["patcher_name"]] = params
+                            elif params.get("register_patcher") is False:
+                                registered.pop(params["patcher_name"], None)
+                            if not is_port_speed_validation(step):
+                                continue
+                            actual = _uniform(baseline)
+                            for name in sorted(registered):
+                                patcher = registered[name]
+                                for host, ports in patcher["endpoints"].items():
+                                    for port in ports:
+                                        actual[f"{host}:{port}"] = patcher[
+                                            "speed_in_gbps"
+                                        ]
+                            expected: list[dict[str, int]] = []
+                            _find_expected_speeds(
+                                json.loads(step.input_json or "{}"), expected
+                            )
+                            for speeds in expected:
+                                validations += 1
+                                self.assertEqual(
+                                    {port: actual[port] for port in speeds}, speeds
+                                )
+                    self.assertGreater(validations, 0)
+                    # Every case ends with no speed patcher left.
+                    self.assertEqual(registered, {})
+
+
+# Test plan (gsheet 239rfz53) per case: the two link states it flips between
+# (link 0, link 1), the event after every apply AND delete, and the cycles we
+# run. SPDF_002's plan text says "100G to 200G" (a copy of SPDF_001); its
+# name and its agent-crash / coop-crash siblings SPDF_005/008 are 200G<->400G.
+_WARMBOOT = "warmboot"
+_AGENT_CRASH = "agent_crash"
+_COOP_CRASH_WARMBOOT = "coop_crash_warmboot"
+_COLDBOOT = "coldboot"
+_MICROSERVER_REBOOT = "microserver_reboot"
+_BMC_REBOOT = "bmc_reboot"
+_X2_100 = (100, 100)
+_X2_200 = (200, 200)
+_X2_400 = (400, 400)
+_TEST_PLAN: dict[str, tuple[tuple[int, int], tuple[int, int], str, int]] = {
+    "SPD_001": (_X2_200, _X2_100, _WARMBOOT, 3),
+    "SPD_002": (_X2_200, _X2_400, _WARMBOOT, 3),
+    "SPD_003": (_X2_100, _X2_400, _WARMBOOT, 3),
+    "SPD_004": (_X2_200, _X2_100, _AGENT_CRASH, 3),
+    "SPD_005": (_X2_200, _X2_400, _AGENT_CRASH, 3),
+    "SPD_006": (_X2_100, _X2_400, _AGENT_CRASH, 3),
+    "SPD_007": (_X2_200, _X2_100, _COOP_CRASH_WARMBOOT, 3),
+    "SPD_008": (_X2_200, _X2_400, _COOP_CRASH_WARMBOOT, 3),
+    "SPD_009": (_X2_100, _X2_400, _COOP_CRASH_WARMBOOT, 3),
+    "SPD_010": (_X2_100, _X2_200, _WARMBOOT, 3),
+    "SPD_011": (_X2_100, _X2_400, _WARMBOOT, 3),
+    "SPD_012": (_X2_200, _X2_400, _WARMBOOT, 3),
+    "SPD_013": (_X2_100, (200, 400), _WARMBOOT, 3),
+    "SPD_014": (_X2_100, (400, 200), _WARMBOOT, 3),
+    "SPD_015": (_X2_200, (200, 400), _WARMBOOT, 3),
+    "SPD_016": (_X2_200, (400, 200), _WARMBOOT, 3),
+    "SPD_037": (_X2_200, _X2_100, _COLDBOOT, 3),
+    "SPD_039": (_X2_200, _X2_100, _MICROSERVER_REBOOT, 1),
+    "SPD_040": (_X2_200, _X2_100, _BMC_REBOOT, 1),
+}
+
+
+def _trigger_kind(step: taac_types.Step) -> str | None:
+    if step.name == taac_types.StepName.SYSTEM_REBOOT_STEP:
+        reboot = json_to_thrift(step.input_json or "", taac_types.SystemRebootInput)
+        return {
+            taac_types.SystemRebootTrigger.BMC_MICROSERVER_ONLY_RESET: (
+                _MICROSERVER_REBOOT
+            ),
+            taac_types.SystemRebootTrigger.BMC_POWER_RESET: _BMC_REBOOT,
+        }[reboot.trigger]
+    if step.name != taac_types.StepName.SERVICE_INTERRUPTION_STEP:
+        return None
+    event = json_to_thrift(step.input_json or "", taac_types.ServiceInterruptionInput)
+    crash = taac_types.ServiceInterruptionTrigger.CRASH
+    restart = taac_types.ServiceInterruptionTrigger.SYSTEMCTL_RESTART
+    if event.name == taac_types.Service.COOP and event.trigger == crash:
+        return "coop_crash"
+    if event.name == taac_types.Service.AGENT and event.trigger == crash:
+        return _AGENT_CRASH
+    if event.name == taac_types.Service.AGENT and event.trigger == restart:
+        return _COLDBOOT if event.create_cold_boot_file else "agent_restart"
+    return None
+
+
+def _case_events(playbook: taac_types.Playbook) -> list[tuple[str, t.Any]]:
+    """("state", DUT link speeds) at each speed validation, ("flip", None) per
+    patcher change, and ("event", kind) per crash / restart / reboot."""
+    events: list[tuple[str, t.Any]] = []
+    for stage in playbook.stages:
+        for step in stage.steps:
+            if step.name == taac_types.StepName.REGISTER_SPEED_FLIP_PATCHER:
+                events.append(("flip", _json(step.step_params)))
+            elif is_port_speed_validation(step):
+                found: list[dict[str, int]] = []
+                _find_expected_speeds(json.loads(step.input_json or "{}"), found)
+                speeds = found[0]
+                events.append(
+                    (
+                        "state",
+                        (speeds["dut.test:eth1/10/1"], speeds["dut.test:eth1/10/5"]),
+                    )
+                )
+            elif kind := _trigger_kind(step):
+                events.append(("event", kind))
+    return events
+
+
+def _event_after_each_state(events: list[tuple[str, t.Any]]) -> list[tuple]:
+    """(state, events until the next flip) for each settled state."""
+    result: list[tuple] = []
+    state = None
+    triggered: list[str] = []
+    for kind, value in events:
+        if kind == "flip":
+            if state is not None:
+                result.append((state, tuple(triggered)))
+            state, triggered = None, []
+        elif kind == "state" and state is None:
+            state = value
+        elif kind == "event":
+            triggered.append(value)
+    if state is not None:
+        result.append((state, tuple(triggered)))
+    return result
+
+
+class GenericSpeedFlipTestPlanTest(unittest.TestCase):
+    def test_every_case_matches_the_test_plan(self) -> None:
+        expected_events = {
+            _WARMBOOT: (),
+            _AGENT_CRASH: (_AGENT_CRASH,),
+            _COOP_CRASH_WARMBOOT: ("coop_crash", "agent_restart"),
+            _COLDBOOT: (_COLDBOOT,),
+            _MICROSERVER_REBOOT: (_MICROSERVER_REBOOT,),
+            _BMC_REBOOT: (_BMC_REBOOT,),
+        }
+        for baseline in (200, 400):
+            config = build_generic_speed_flip_test_config(
+                _bed(baseline_speed_gbps=baseline)
+            )
+            self.assertEqual(len(config.playbooks), len(_TEST_PLAN))
+            for playbook in config.playbooks:
+                utp_id = playbook.name.removeprefix("SPEED_FLIP_TEST_BED_")[:7]
+                state_a, state_b, event, cycles = _TEST_PLAN[utp_id]
+                with self.subTest(baseline=baseline, case=utp_id):
+                    self._check_case(
+                        playbook,
+                        baseline,
+                        state_a,
+                        state_b,
+                        expected_events[event],
+                        cycles,
+                    )
+
+    def _check_case(
+        self,
+        playbook: taac_types.Playbook,
+        baseline: int,
+        state_a: tuple[int, int],
+        state_b: tuple[int, int],
+        want: tuple[str, ...],
+        cycles: int,
+    ) -> None:
+        stages = list(playbook.stages)
+        # The cycles are identical copies of one cycle.
+        self.assertEqual(len(stages) % cycles, 0)
+        per_cycle = len(stages) // cycles
+        cycle = stages[:per_cycle]
+        self.assertEqual(stages, cycle * cycles)
+
+        events = _case_events(taac_types.Playbook(name="cycle", stages=cycle))
+        # Every speed change warmboots the agent ("followed by warmboot";
+        # crash / reboot cases add their event on top of it).
+        for kind, params in events:
+            if kind == "flip":
+                self.assertIn(
+                    params.get("apply_patcher_method", "AGENT_WARMBOOT"),
+                    ("AGENT_WARMBOOT", 1),
+                )
+        # A cycle starts at the bed default speed (no patcher applied).
+        settled = [((baseline, baseline), ())] + _event_after_each_state(events)
+        states = [state for state, _ in settled]
+        windows = [
+            i
+            for i in range(len(states) - 2)
+            if states[i : i + 3] == [state_a, state_b, state_a]
+        ]
+        # Both directions, exactly once per cycle: A -> B, then B -> A.
+        self.assertEqual(len(windows), 1, states)
+        b, back_at_a = windows[0] + 1, windows[0] + 2
+        # The plan's event follows the apply (at B) AND the delete (back at A).
+        self.assertEqual(settled[b][1], want, settled)
+        self.assertEqual(settled[back_at_a][1], want, settled)
+        # Nothing else in the cycle crashes or reboots.
+        others = [ev for i, (_, ev) in enumerate(settled) if i not in (b, back_at_a)]
+        self.assertTrue(all(ev == () for ev in others), settled)
+        # The cycle ends back at the bed default speed.
+        self.assertEqual(states[-1], (baseline, baseline), states)

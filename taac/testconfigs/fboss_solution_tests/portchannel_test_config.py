@@ -30,6 +30,7 @@ from taac.task_definitions import (
     create_wait_for_agent_convergence_task,
     create_wait_for_bgp_convergence_task,
 )
+from taac.utils.common import get_bgp_peer_configs
 from taac.test_as_a_config.types import (
     BasicPortConfig,
     BasicTrafficItemConfig,
@@ -875,7 +876,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"00_add_bgp_policy_statement_{uplink_ixia_ingress_policy}",
             task_name="coop_register_patcher",
             patcher_args={
@@ -886,7 +887,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"00_add_bgp_policy_statement_{uplink_ixia_egress_policy}",
             task_name="coop_register_patcher",
             patcher_args={
@@ -897,7 +898,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"00_add_bgp_policy_statement_{downlink_ixia_ingress_policy}",
             task_name="coop_register_patcher",
             patcher_args={
@@ -908,7 +909,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"00_add_bgp_policy_statement_{downlink_ixia_egress_policy}",
             task_name="coop_register_patcher",
             patcher_args={
@@ -919,7 +920,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"00_add_peer_group_patcher_{uplink_ixia_peergroup_v6}",
             task_name="coop_register_patcher",
             patcher_args={
@@ -948,7 +949,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"00_add_peer_group_patcher_{uplink_ixia_peergroup_v4}",
             task_name="coop_register_patcher",
             patcher_args={
@@ -978,7 +979,7 @@ def test_config_for_portchannel(
         # Downlink IXIA peer groups (analogous to the uplink pair above).
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"00_add_peer_group_patcher_{downlink_ixia_peergroup_v6}",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1007,7 +1008,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"00_add_peer_group_patcher_{downlink_ixia_peergroup_v4}",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1036,7 +1037,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name="configure_bgp_switch_limit",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1046,7 +1047,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name="configure_bgp_switch_limit",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1059,7 +1060,7 @@ def test_config_for_portchannel(
             [
                 create_coop_register_patcher_task(
                     hostname=uplink_device,
-                    config_name="bgpcpp",
+                    config_names=get_bgp_peer_configs(uplink_device),
                     patcher_name=f"add_peer_group_patcher_{uplink_portchannel_peergroup_v4}",
                     task_name="coop_register_patcher",
                     patcher_args={
@@ -1088,7 +1089,7 @@ def test_config_for_portchannel(
                 ),
                 create_coop_register_patcher_task(
                     hostname=downlink_device,
-                    config_name="bgpcpp",
+                    config_names=get_bgp_peer_configs(downlink_device),
                     patcher_name=f"add_peer_group_patcher_{downlink_portchannel_peergroup_v4}",
                     task_name="coop_register_patcher",
                     patcher_args={
@@ -1121,7 +1122,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{uplink_ixia_ingress_policy}_v4_1",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1133,7 +1134,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{uplink_ixia_ingress_policy}_v4_2",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1145,7 +1146,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{uplink_ixia_egress_policy}_v4",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1157,7 +1158,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{uplink_ixia_ingress_policy}_v6_1",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1169,7 +1170,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{uplink_ixia_ingress_policy}_v6_2",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1181,7 +1182,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=uplink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(uplink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{uplink_ixia_egress_policy}_v6",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1193,7 +1194,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{downlink_ixia_ingress_policy}_v4",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1205,7 +1206,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{downlink_ixia_egress_policy}_v4_1",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1217,7 +1218,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{downlink_ixia_egress_policy}_v4_2",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1229,7 +1230,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{downlink_ixia_ingress_policy}_v6",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1241,7 +1242,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{downlink_ixia_egress_policy}_v6_1",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1253,7 +1254,7 @@ def test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname=downlink_device,
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs(downlink_device),
             patcher_name=f"add_bgp_policy_match_prefix_to_propagate_routes_{downlink_ixia_egress_policy}_v6_2",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1985,7 +1986,7 @@ FAN_FAN_LAG_TEST_CONFIG = test_config_for_portchannel(
     additional_setup_tasks=[
         create_coop_register_patcher_task(
             hostname="fx001.b001.p001.s001.qzq1",
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs("fx001.b001.p001.s001.qzq1"),
             patcher_name="00_set_bgp_router_id",
             task_name="coop_register_patcher",
             patcher_args={"router_id": "180.1.1.1"},
@@ -1993,7 +1994,7 @@ FAN_FAN_LAG_TEST_CONFIG = test_config_for_portchannel(
         ),
         create_coop_register_patcher_task(
             hostname="fx001.b001.p001.s001.qzu1",
-            config_name="bgpcpp",
+            config_names=get_bgp_peer_configs("fx001.b001.p001.s001.qzu1"),
             patcher_name="00_set_bgp_router_id",
             task_name="coop_register_patcher",
             patcher_args={"router_id": "180.1.1.2"},

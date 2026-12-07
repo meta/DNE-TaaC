@@ -219,6 +219,8 @@ class SystemRebootStepEosTest(TestCase):
         self.driver = MagicMock(spec=AristaSwitch)
         self.driver.async_power_cycle_reload = AsyncMock()
         self.driver.wait_for_ssh_reachable = AsyncMock()
+        self.driver.async_get_ok_modules = AsyncMock(return_value={"5", "6"})
+        self.driver.async_wait_for_modules_ok = AsyncMock()
         self.step.driver = self.driver
         for target in ("wait_for_ping_reachable", "run_bmc_cmd_hwcontrol"):
             patcher = patch.object(step_definitions, target)
@@ -237,6 +239,18 @@ class SystemRebootStepEosTest(TestCase):
         )
         self.driver.async_power_cycle_reload.assert_awaited_once_with()
         self.driver.wait_for_ssh_reachable.assert_awaited_once_with()
+        self.driver.async_wait_for_modules_ok.assert_awaited_once_with({"5", "6"})
+
+    async def test_reload_waits_for_the_modules_ok_before_it(self) -> None:
+        self.driver.async_full_system_reboot = AsyncMock()
+        await self.step.run(
+            taac_types.SystemRebootInput(
+                trigger=taac_types.SystemRebootTrigger.FULL_SYSTEM_REBOOT
+            ),
+            {},
+        )
+        self.driver.async_full_system_reboot.assert_awaited_once_with()
+        self.driver.async_wait_for_modules_ok.assert_awaited_once_with({"5", "6"})
 
     async def test_microserver_only_reset_is_rejected_on_eos(self) -> None:
         with self.assertRaisesRegex(NotImplementedError, "BMC_MICROSERVER_ONLY_RESET"):
@@ -248,3 +262,4 @@ class SystemRebootStepEosTest(TestCase):
             )
         self.driver.async_power_cycle_reload.assert_not_awaited()
         self.driver.wait_for_ssh_reachable.assert_not_awaited()
+        self.driver.async_wait_for_modules_ok.assert_not_awaited()

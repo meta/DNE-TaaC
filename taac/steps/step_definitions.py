@@ -13557,6 +13557,11 @@ class SystemRebootStep(StepBase[taac_types.SystemRebootInput]):
         start_time = time.time()
         sleep_time_after_reboot = params.get("sleep_time_after_reboot", 0)
         boot_id_before = await self._async_read_boot_id() if self.is_fboss else None
+        modules_before = None
+        if _is_eos_driver(self.driver):
+            # A reloaded EOS chassis answers SSH minutes before its linecards boot.
+            # pyre-ignore
+            modules_before = await self.driver.async_get_ok_modules()
         if input.trigger == taac_types.SystemRebootTrigger.FULL_SYSTEM_REBOOT:
             await self.driver.async_full_system_reboot()
             self.logger.info(
@@ -13617,6 +13622,9 @@ class SystemRebootStep(StepBase[taac_types.SystemRebootInput]):
         self.logger.debug(
             f"{self.device.name} is ssh-able {time.time() - start_time} seconds after {input.trigger.name}"
         )
+        if modules_before is not None:
+            # pyre-ignore
+            await self.driver.async_wait_for_modules_ok(modules_before)
         if boot_id_before is not None:
             await self._async_wait_for_new_boot_id(
                 boot_id_before,

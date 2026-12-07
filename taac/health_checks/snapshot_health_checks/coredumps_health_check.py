@@ -179,16 +179,34 @@ class CoreDumpsHealthCheck(
             if isinstance(raw_core_dumps_to_ignore, str)
             else raw_core_dumps_to_ignore
         )
+        pre_core_dumps = pre_snapshot.data
+        # FBOSS (incl. NetOS) keeps one core path per process and overwrites it
+        # on the next crash, so a new crash keeps the same key and only its
+        # mtime moves. Treat a newer mtime on an existing key as a new core.
+        # EOS core names embed pid+epoch (a new crash always gets a new name),
+        # and some EOS timestamps fall back to the snapshot time, so EOS stays
+        # name-only to avoid flagging every pre-existing core.
+        compare_mtime = (
+            getattr(getattr(obj, "attributes", None), "operating_system", None) != "EOS"
+        )
         new_core_dumps = {
-            k: post_snapshot.data[k]
-            for k in set(post_snapshot.data) - set(pre_snapshot.data)
-            if not _core_dump_is_ignored(k, core_dumps_to_ignore)
+            k: ts
+            for k, ts in post_snapshot.data.items()
+            if (k not in pre_core_dumps or (compare_mtime and ts > pre_core_dumps[k]))
+            and not _core_dump_is_ignored(k, core_dumps_to_ignore)
             and not is_fboss_core_dump_from_process(
                 k, check_params.get("core_dump_processes_to_ignore", [])
             )
         }
         if new_core_dumps:
             details = _format_core_dump_details(new_core_dumps)
+            overwritten = sorted(k for k in new_core_dumps if k in pre_core_dumps)
+            if overwritten:
+                details += "\n" + "\n".join(
+                    f"  (overwrote previous {k} core from "
+                    f"{format_timestamp(pre_core_dumps[k])})"
+                    for k in overwritten
+                )
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.FAIL,
                 message=(f"New core dumps found on {obj.name} during test:\n{details}"),

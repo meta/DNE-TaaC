@@ -149,6 +149,72 @@ class TestCoreDumpsHealthCheck(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS)
 
+    async def test_overwritten_fboss_core_with_newer_mtime_returns_fail(self):
+        """NetOS keeps one core per process and overwrites it on the next
+        crash: same key, newer mtime. Seen on rsw005.p001.m001.qzr1, where
+        repeated fboss_sw_agent watchdog-abort cores were missed because only
+        new keys counted."""
+        self.device.attributes = MagicMock(operating_system="FBOSS")
+        pre = Snapshot(
+            data={"fboss_sw_agent": 1796370882, "agent_executor_": 1796370881},
+            timestamp=self.timestamp,
+        )
+        post = Snapshot(
+            data={"fboss_sw_agent": 1796373426, "agent_executor_": 1796373425},
+            timestamp=self.timestamp + 100,
+        )
+
+        result = await self.health_check.compare_snapshots(
+            self.device, self.input, {}, pre, post
+        )
+
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("fboss_sw_agent", result.message or "")
+        self.assertIn("agent_executor_", result.message or "")
+        self.assertIn("overwrote previous", result.message or "")
+
+    async def test_unchanged_fboss_core_mtime_returns_pass(self):
+        self.device.attributes = MagicMock(operating_system="FBOSS")
+        pre = Snapshot(data={"fboss_sw_agent": 1796370882}, timestamp=self.timestamp)
+        post = Snapshot(
+            data={"fboss_sw_agent": 1796370882}, timestamp=self.timestamp + 100
+        )
+
+        result = await self.health_check.compare_snapshots(
+            self.device, self.input, {}, pre, post
+        )
+
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS)
+
+    async def test_overwritten_core_of_ignored_process_returns_pass(self):
+        self.device.attributes = MagicMock(operating_system="FBOSS")
+        pre = Snapshot(data={"bgpd_main": 1796370000}, timestamp=self.timestamp)
+        post = Snapshot(data={"bgpd_main": 1796373000}, timestamp=self.timestamp + 100)
+
+        result = await self.health_check.compare_snapshots(
+            self.device,
+            self.input,
+            {"core_dumps_to_ignore": ["bgpd_main"]},
+            pre,
+            post,
+        )
+
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS)
+
+    async def test_eos_same_name_newer_timestamp_returns_pass(self):
+        """EOS names embed pid+epoch and some timestamps fall back to the
+        snapshot time, so a changed timestamp on the same name is not a new
+        core there."""
+        self.device.attributes = MagicMock(operating_system="EOS")
+        pre = Snapshot(data={"not_a_core_dump.txt": 1700000000}, timestamp=1)
+        post = Snapshot(data={"not_a_core_dump.txt": 1700000500}, timestamp=2)
+
+        result = await self.health_check.compare_snapshots(
+            self.device, self.input, {}, pre, post
+        )
+
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS)
+
 
 class EosCoreDumpSymlinkListingTest(unittest.IsolatedAsyncioTestCase):
     """`ls -ltr` on EOS /var/core mostly returns SYMLINKS into

@@ -27,6 +27,7 @@ from taac.utils.qos_constants import ClassOfService
 from taac.constants import (
     ARP_SOFT_LIMIT,
     FBOSS_COLD_BOOT_ONCE_GLOBS,
+    FBOSS_SW_AGENT_BINDS_TO_CASCADE,
     Gigabyte,
     MAC_SOFT_LIMIT,
     NDP_SOFT_LIMIT,
@@ -23730,8 +23731,9 @@ def create_fboss_hw_agent_0_coldboot_playbook(
     that `test_fboss_hw_agent_0_crash` already relies on.
 
     The restart check monitors every critical service. A hardware-agent
-    coldboot is allowed to restart `fboss_hw_agent@0`, `fboss_sw_agent`, and
-    `bgpd`; any other service restart remains a failure.
+    coldboot is allowed to restart `fboss_hw_agent@0`, `fboss_sw_agent` and
+    the daemons bound to it, `bgpd` and `openr`; any other service restart
+    remains a failure.
 
     Args:
         iteration: Number of coldboot cycles. Default 15.
@@ -23745,11 +23747,7 @@ def create_fboss_hw_agent_0_coldboot_playbook(
             create_ixia_packet_loss_check(clear_traffic_stats=True),
             create_service_restart_health_check(
                 DEFAULT_SERVICE_NAMES,
-                expected_restarted_services=[
-                    "bgpd",
-                    "fboss_sw_agent",
-                    "fboss_hw_agent@0",
-                ],
+                expected_restarted_services=FBOSS_SW_AGENT_BINDS_TO_CASCADE,
             ),
         ],
         stages=[

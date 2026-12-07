@@ -16,7 +16,10 @@ Contents:
 
 import json
 
-from taac.constants import WEDGE_AGENT_BINDS_TO_CASCADE
+from taac.constants import (
+    FBOSS_SW_AGENT_BINDS_TO_CASCADE,
+    WEDGE_AGENT_BINDS_TO_CASCADE,
+)
 from taac.health_checks.healthcheck_definitions import (
     create_cpu_utilization_check,
     create_device_core_dumps_check,
@@ -43,46 +46,14 @@ _PLAYBOOK_EXPECTED_RESTARTED_SERVICES = {
     "test_agent_coldboot": WEDGE_AGENT_BINDS_TO_CASCADE + ["openr"],
     "test_agent_crash": WEDGE_AGENT_BINDS_TO_CASCADE + ["openr"],
     "test_agent_warmboot_wedge_and_sw_agent": WEDGE_AGENT_BINDS_TO_CASCADE + ["openr"],
-    "test_fboss_sw_agent_warmboot": [
-        "bgpd",
-        "fboss_sw_agent",
-        "fboss_hw_agent@0",
-    ],
-    "test_fboss_sw_agent_crash": [
-        "bgpd",
-        "fboss_sw_agent",
-        "fboss_hw_agent@0",
-    ],
-    "test_fboss_sw_agent_and_hw_agent_0_crash": [
-        "bgpd",
-        "fboss_sw_agent",
-        "fboss_hw_agent@0",
-    ],
-    "test_fboss_hw_agent_0_coldboot": [
-        "bgpd",
-        "fboss_sw_agent",
-        "fboss_hw_agent@0",
-    ],
-    "test_fboss_hw_agent_0_warmboot": [
-        "bgpd",
-        "fboss_sw_agent",
-        "fboss_hw_agent@0",
-    ],
-    "test_fboss_hw_agent_0_restart": [
-        "bgpd",
-        "fboss_sw_agent",
-        "fboss_hw_agent@0",
-    ],
-    "test_fboss_hw_agent_0_crash": [
-        "bgpd",
-        "fboss_sw_agent",
-        "fboss_hw_agent@0",
-    ],
-    "test_fboss_sw_agent_and_hw_agent_0_restart": [
-        "bgpd",
-        "fboss_sw_agent",
-        "fboss_hw_agent@0",
-    ],
+    "test_fboss_sw_agent_warmboot": FBOSS_SW_AGENT_BINDS_TO_CASCADE,
+    "test_fboss_sw_agent_crash": FBOSS_SW_AGENT_BINDS_TO_CASCADE,
+    "test_fboss_sw_agent_and_hw_agent_0_crash": FBOSS_SW_AGENT_BINDS_TO_CASCADE,
+    "test_fboss_hw_agent_0_coldboot": FBOSS_SW_AGENT_BINDS_TO_CASCADE,
+    "test_fboss_hw_agent_0_warmboot": FBOSS_SW_AGENT_BINDS_TO_CASCADE,
+    "test_fboss_hw_agent_0_restart": FBOSS_SW_AGENT_BINDS_TO_CASCADE,
+    "test_fboss_hw_agent_0_crash": FBOSS_SW_AGENT_BINDS_TO_CASCADE,
+    "test_fboss_sw_agent_and_hw_agent_0_restart": FBOSS_SW_AGENT_BINDS_TO_CASCADE,
     "test_bgpd_restart": ["bgpd"],
     "test_bgpd_crash": ["bgpd"],
     "test_bgp_longevity_bgpd_crash": ["bgpd"],

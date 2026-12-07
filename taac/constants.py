@@ -114,6 +114,15 @@ WEDGE_AGENT_BINDS_TO_CASCADE: list[str] = [
     "fboss_hw_agent@0",
 ]
 
+# On multi-switch devices fboss-updater binds bgpd and openr to fboss_sw_agent,
+# so they restart whenever fboss_sw_agent or fboss_hw_agent@0 restarts.
+FBOSS_SW_AGENT_BINDS_TO_CASCADE: list[str] = [
+    "bgpd",
+    "openr",
+    "fboss_sw_agent",
+    "fboss_hw_agent@0",
+]
+
 TEST_AS_A_CONFIG_NAME: str = "taac"
 
 TAAC_HEALTH_CHECK_SCUBA_TABLE = "taac_health_checks"

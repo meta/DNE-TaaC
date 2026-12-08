@@ -24,7 +24,8 @@ def _snapshot(out_packets: dict, discards: dict, timestamp: int) -> Snapshot:
     port_stats.queueOutDiscardPackets_ = dict(discards)
     data = MagicMock()
     data.portStats_ = port_stats
-    return Snapshot(data=data, timestamp=timestamp)
+    # Snapshot.data is the getAll map {switch_index: CpuPortStats}.
+    return Snapshot(data={0: data}, timestamp=timestamp)
 
 
 class TestCpuQueueFailureWindow(unittest.IsolatedAsyncioTestCase):

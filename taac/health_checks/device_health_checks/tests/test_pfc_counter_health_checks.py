@@ -784,7 +784,7 @@ class TestPfcCounterHealthChecks(TestCase):
         )
 
         self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status)
-        mock_get_client.assert_awaited_once_with("gtsw002.example")
+        mock_get_client.assert_awaited_once_with("gtsw002.example", "eth1/1/1")
         self.assertEqual(
             (11, 12),
             DsfPfcHealthCheck._snapshots[key],
@@ -1103,7 +1103,7 @@ class TestPfcCounterHealthChecks(TestCase):
         )
 
         self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status)
-        mock_get_client.assert_awaited_once_with("gtsw002.example")
+        mock_get_client.assert_awaited_once_with("gtsw002.example", "eth1/1/1")
         self.assertEqual(
             (3, 2),
             PfcWdHealthCheck._snapshots[("current-run", "gtsw002.example", "eth1/1/1")],

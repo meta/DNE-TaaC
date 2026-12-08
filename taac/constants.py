@@ -71,6 +71,13 @@ FBOSS_COLD_BOOT_ONCE_GLOBS: t.List[str] = [
     f"{FBOSS_WARM_BOOT_DIR}/hw_cold_boot_once_[0-9]*",
 ]
 
+# qsfp_service's own cold-boot flag (outside warm_boot and the agent
+# flag globs, so clearing the agent's flag never touches it).
+QSFP_COLD_BOOT_ONCE_FILE: str = (
+    # patternlint-disable-next-line no-dev-shm-usage
+    "/dev/shm/fboss/qsfp_service/cold_boot_once_qsfp_service"
+)
+
 # Single source of truth for the systemd `BindsTo` cascade that fires when
 # wedge_agent is restarted. In practice the observable effect is that
 # `bgpd` restarts alongside wedge_agent — bgpd's RIB state depends on

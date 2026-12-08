@@ -1035,42 +1035,64 @@ class TrafficGenerator:
             elif basic_port_config.device_group_configs:
                 thrift_device_group_configs = []
                 for device_group_config in basic_port_config.device_group_configs:
-                    thrift_ip_addresses_config = (
-                        await self.async_create_ip_addresses_config(
-                            endpoint_str,
-                            device_group_config.v4_addresses_config,
-                            device_group_config.v6_addresses_config,
-                        )
-                    )
-                    thrift_v4_bgp_config = None
-                    thrift_v6_bgp_config = None
-                    thrift_bgp_config = None
-                    if device_group_config.v4_bgp_config:
-                        thrift_v4_bgp_config = (
-                            await self.async_create_bgp_config_thrift(
-                                hostname,
-                                device_group_config.v4_bgp_config,
-                                none_throws(
-                                    thrift_ip_addresses_config.ipv4_addresses_config
-                                ),
-                                ixia_types.IpAddressFamily.IPV4,
+                    if device_group_config.l2_only:
+                        # L2-only groups have no IP stack; a BGP config
+                        # on one is contradictory.
+                        if (
+                            device_group_config.v4_bgp_config
+                            or device_group_config.v6_bgp_config
+                        ):
+                            raise ValueError(
+                                f"L2-only device group "
+                                f"{device_group_config.device_group_index} "
+                                f"on {endpoint_str} cannot have a BGP "
+                                f"config (BGP needs an IP stack)."
+                            )
+                        thrift_ip_addresses_config = None
+                    else:
+                        thrift_ip_addresses_config = (
+                            await self.async_create_ip_addresses_config(
+                                endpoint_str,
+                                device_group_config.v4_addresses_config,
+                                device_group_config.v6_addresses_config,
                             )
                         )
-                    if device_group_config.v6_bgp_config:
-                        thrift_v6_bgp_config = (
-                            await self.async_create_bgp_config_thrift(
-                                hostname,
-                                device_group_config.v6_bgp_config,
-                                none_throws(
-                                    thrift_ip_addresses_config.ipv6_addresses_config
-                                ),
-                                ixia_types.IpAddressFamily.IPV6,
+                    # L2-only: pass bgp_config=None (rejected above if set).
+                    if device_group_config.l2_only:
+                        thrift_bgp_config = None
+                    else:
+                        thrift_v4_bgp_config = None
+                        thrift_v6_bgp_config = None
+                        if device_group_config.v4_bgp_config:
+                            thrift_v4_bgp_config = (
+                                await self.async_create_bgp_config_thrift(
+                                    hostname,
+                                    device_group_config.v4_bgp_config,
+                                    none_throws(
+                                        none_throws(
+                                            thrift_ip_addresses_config
+                                        ).ipv4_addresses_config
+                                    ),
+                                    ixia_types.IpAddressFamily.IPV4,
+                                )
                             )
+                        if device_group_config.v6_bgp_config:
+                            thrift_v6_bgp_config = (
+                                await self.async_create_bgp_config_thrift(
+                                    hostname,
+                                    device_group_config.v6_bgp_config,
+                                    none_throws(
+                                        none_throws(
+                                            thrift_ip_addresses_config
+                                        ).ipv6_addresses_config
+                                    ),
+                                    ixia_types.IpAddressFamily.IPV6,
+                                )
+                            )
+                        thrift_bgp_config = ixia_types.BgpConfigInfo(
+                            bgp_v4_config=thrift_v4_bgp_config,
+                            bgp_v6_config=thrift_v6_bgp_config,
                         )
-                    thrift_bgp_config = ixia_types.BgpConfigInfo(
-                        bgp_v4_config=thrift_v4_bgp_config,
-                        bgp_v6_config=thrift_v6_bgp_config,
-                    )
                     thrift_device_group_configs.append(
                         ixia_types.DeviceGroupConfig(
                             multiplier=device_group_config.multiplier,
@@ -1080,6 +1102,9 @@ class TrafficGenerator:
                             enable=device_group_config.enable,
                             tag_name=device_group_config.tag_name,
                             device_group_name=device_group_config.device_group_name,
+                            l2_only=device_group_config.l2_only,
+                            mac_address=device_group_config.mac_address,
+                            vlan_id=device_group_config.vlan_id,
                         )
                     )
                 port_configs.append(

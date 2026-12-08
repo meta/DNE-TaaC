@@ -79,20 +79,23 @@ def is_same_device(left: str, right: str) -> bool:
 FB303_READ_TIMEOUT_SECONDS: float = float(DEFAULT_THRIFT_TIMEOUT)
 
 
-async def _resolve_fb303_port(host: str) -> int:
-    """Pick the fb303 monitoring port for ``host``.
-
-    A monolithic box exports the swagent's counters on :5909; a multi-switch
-    (DNX) box exports them on :5931.
-    """
+async def _resolve_fb303_port(host: str, interface: t.Optional[str] = None) -> int:
+    """Pick the fb303 monitoring port (per-interface on multi-switch)."""
     driver = await async_get_device_driver(host)
     # pyre-fixme[16]: `AbstractSwitch` has no attribute `async_is_multi_switch`.
     is_multi_switch = await driver.async_is_multi_switch()
-    return FBOSS_MNPU_FB303_PORT if is_multi_switch else FBOSS_FB303_PORT
+    if not is_multi_switch:
+        return FBOSS_FB303_PORT
+    if interface is not None:
+        # pyre-fixme[16]: `AbstractSwitch` has no attribute `get_hw_agent_port`.
+        return await driver.get_hw_agent_port(interface)
+    return FBOSS_MNPU_FB303_PORT
 
 
-async def get_fb303_client(host: str):
+async def get_fb303_client(host: str, interface: t.Optional[str] = None):
     """Get an fb303 client as an async context manager.
+
+    ``interface`` selects the owning switch's hw_agent port.
 
     OSS uses a direct fbthrift connection to the agent's fb303 monitoring port,
     the same way OSSClientFactory reaches FbossCtrl/TBgpService. fb303 itself is
@@ -102,7 +105,7 @@ async def get_fb303_client(host: str):
     raise NotImplementedError and take every per-queue / buffer / PFC / DSF
     health check down with it.
     """
-    port = await _resolve_fb303_port(host)
+    port = await _resolve_fb303_port(host, interface)
 
     if TAAC_OSS:
         from fb303.thrift_clients import FacebookService

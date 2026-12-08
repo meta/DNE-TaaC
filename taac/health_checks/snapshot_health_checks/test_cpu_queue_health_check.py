@@ -20,6 +20,7 @@ from taac.health_checks.healthcheck_definitions import (
     create_cpu_queue_snapshot_check,
 )
 from taac.health_checks.snapshot_health_checks.cpu_queue_health_check import (
+    _CPU_STATS_CAPTURE_ATTEMPTS,
     CpuQueueHealthCheck,
 )
 from taac.health_check.health_check import types as hc_types
@@ -38,12 +39,28 @@ def _make_stats_snapshot(
     discard_packets_per_queue: dict,
     timestamp: int,
 ) -> Snapshot:
-    """Build a Snapshot whose .data.portStats_.queueOut(Discard)Packets_ are dicts."""
+    """Build a Snapshot whose .data is the getAll map."""
     port_stats = MagicMock()
     port_stats.queueOutPackets_ = dict(out_packets_per_queue)
     port_stats.queueOutDiscardPackets_ = dict(discard_packets_per_queue)
     data = MagicMock()
     data.portStats_ = port_stats
+    return Snapshot(data={0: data}, timestamp=timestamp)
+
+
+def _make_multi_npu_snapshot(
+    per_npu: dict,
+    timestamp: int,
+) -> Snapshot:
+    """Build a Snapshot whose .data is the getAll map."""
+    data = {}
+    for npu, (out_packets, discard_packets) in per_npu.items():
+        port_stats = MagicMock()
+        port_stats.queueOutPackets_ = dict(out_packets)
+        port_stats.queueOutDiscardPackets_ = dict(discard_packets)
+        stats = MagicMock()
+        stats.portStats_ = port_stats
+        data[npu] = stats
     return Snapshot(data=data, timestamp=timestamp)
 
 
@@ -153,6 +170,11 @@ class TestCpuQueueHealthCheckCompareSnapshots(unittest.IsolatedAsyncioTestCase):
         post = _make_stats_snapshot(
             post_out, post_disc or {}, timestamp=1060
         )  # 60s window
+        return await self.hc.compare_snapshots(self.device, input_, {}, pre, post)
+
+    async def _compare_multi_npu(self, input_, pre_per_npu, post_per_npu):
+        pre = _make_multi_npu_snapshot(pre_per_npu, timestamp=1000)
+        post = _make_multi_npu_snapshot(post_per_npu, timestamp=1060)  # 60s window
         return await self.hc.compare_snapshots(self.device, input_, {}, pre, post)
 
     async def test_active_queue_with_growth_passes(self):
@@ -334,6 +356,126 @@ class TestCpuQueueHealthCheckCompareSnapshots(unittest.IsolatedAsyncioTestCase):
             post_disc={9: 1},
         )
         self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS)
+
+    async def test_both_npus_grow_passes(self):
+        """same expectations applied to every NPU in the getAll map."""
+        result = await self._compare_multi_npu(
+            hc_types.CpuQueueHealthCheckIn(
+                active_queues=[2],
+                active_min_out_pps_per_queue={2: 10},
+            ),
+            pre_per_npu={0: ({2: 0}, {}), 1: ({2: 0}, {})},
+            post_per_npu={0: ({2: 6000}, {}), 1: ({2: 6000}, {})},
+        )
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS)
+
+    async def test_second_npu_flat_active_queue_fails_with_npu_label(self):
+        """a flat active queue on NPU 1 fails, and the reason names NPU 1."""
+        result = await self._compare_multi_npu(
+            hc_types.CpuQueueHealthCheckIn(
+                active_queues=[2],
+                active_min_out_pps_per_queue={2: 10},
+            ),
+            pre_per_npu={0: ({2: 0}, {}), 1: ({2: 0}, {})},
+            post_per_npu={0: ({2: 6000}, {}), 1: ({2: 0}, {})},
+        )
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("NPU 1", result.message)
+        self.assertIn("queue 2", result.message)
+
+    async def test_second_npu_missing_from_post_snapshot_fails(self):
+        """an NPU present pre but absent post is a failure, not a skip."""
+        result = await self._compare_multi_npu(
+            hc_types.CpuQueueHealthCheckIn(active_queues=[2]),
+            pre_per_npu={0: ({2: 0}, {}), 1: ({2: 0}, {})},
+            post_per_npu={0: ({2: 6000}, {})},
+        )
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("NPU 1", result.message)
+
+    async def test_second_npu_inactive_leakage_fails_with_npu_label(self):
+        """leakage on NPU 1's inactive queue fails with the NPU label."""
+        result = await self._compare_multi_npu(
+            hc_types.CpuQueueHealthCheckIn(
+                active_queues=[2],
+                inactive_queues=[9],
+                active_min_out_pps_per_queue={2: 10, 9: 100},
+            ),
+            pre_per_npu={0: ({2: 0, 9: 0}, {}), 1: ({2: 0, 9: 0}, {})},
+            post_per_npu={
+                0: ({2: 6000, 9: 600}, {}),
+                1: ({2: 6000, 9: 60000}, {}),
+            },
+        )
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("NPU 1", result.message)
+
+    async def test_second_npu_no_discard_growth_fails_with_npu_label(self):
+        """discards on NPU 1's no-discard queue fail with the NPU label."""
+        result = await self._compare_multi_npu(
+            hc_types.CpuQueueHealthCheckIn(
+                active_queues=[],
+                no_discard_queues=[0],
+            ),
+            pre_per_npu={0: ({0: 0}, {0: 100}), 1: ({0: 0}, {0: 100})},
+            post_per_npu={0: ({0: 0}, {0: 100}), 1: ({0: 0}, {0: 500})},
+        )
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("NPU 1", result.message)
+
+
+class TestCpuQueueHealthCheckCapture(unittest.IsolatedAsyncioTestCase):
+    """Snapshot capture retries an empty getAllCpuPortStats map."""
+
+    def setUp(self):
+        self.device = MagicMock(spec=TestDevice)
+        self.device.name = "gtsw001.l1001.c085.ash6"
+        self.hc = CpuQueueHealthCheck(
+            obj=self.device,
+            input=hc_types.CpuQueueHealthCheckIn(active_queues=[]),
+            pre_snapshot_checkpoint_id="pre",
+            post_snapshot_checkpoint_id="post",
+            check_params={},
+            logger=MagicMock(spec=ConsoleFileLogger),
+        )
+        self.hc.driver = AsyncMock()
+
+    async def _capture_pre(self):
+        return await self.hc.capture_pre_snapshot(
+            self.device,
+            hc_types.CpuQueueHealthCheckIn(active_queues=[]),
+            {},
+            1000,
+        )
+
+    async def test_capture_retries_empty_map_then_returns_stats(self):
+        stats = {0: MagicMock(), 1: MagicMock()}
+        self.hc.driver.async_get_all_cpu_port_stats = AsyncMock(
+            side_effect=[{}, {}, stats]
+        )
+        with patch(f"{_HC_MODULE}._CPU_STATS_CAPTURE_RETRY_SLEEP_SEC", 0):
+            got = await self._capture_pre()
+        self.assertEqual(got.data, stats)
+        self.assertEqual(self.hc.driver.async_get_all_cpu_port_stats.await_count, 3)
+
+    async def test_capture_retries_on_exception_then_returns_stats(self):
+        stats = {0: MagicMock(), 1: MagicMock()}
+        self.hc.driver.async_get_all_cpu_port_stats = AsyncMock(
+            side_effect=[ConnectionError("agent down"), stats]
+        )
+        with patch(f"{_HC_MODULE}._CPU_STATS_CAPTURE_RETRY_SLEEP_SEC", 0):
+            got = await self._capture_pre()
+        self.assertEqual(got.data, stats)
+
+    async def test_capture_returns_empty_after_retries_exhausted(self):
+        self.hc.driver.async_get_all_cpu_port_stats = AsyncMock(return_value={})
+        with patch(f"{_HC_MODULE}._CPU_STATS_CAPTURE_RETRY_SLEEP_SEC", 0):
+            got = await self._capture_pre()
+        self.assertEqual(got.data, {})
+        self.assertEqual(
+            self.hc.driver.async_get_all_cpu_port_stats.await_count,
+            _CPU_STATS_CAPTURE_ATTEMPTS,
+        )
 
 
 if __name__ == "__main__":

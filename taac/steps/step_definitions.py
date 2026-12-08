@@ -187,6 +187,7 @@ from taac.utils.oss_taac_lib_utils import (
 )
 from taac.utils.system_stress_utils import (
     async_get_memory_current_pct,
+    async_get_memory_current_pct_summed,
 )
 from taac.utils.taac_log_formatter import log_results_table
 
@@ -12076,7 +12077,6 @@ class ServiceConvergenceStep(StepBase[taac_types.ServiceConvergenceInput]):
                 f"fsdb reached active state in {end_time - start_time} seconds"
             )
 
-
 # Services whose start consumes the agent's cold-boot flag. qsfp_service owns a
 # separate `cold_boot_once_qsfp_service` and is deliberately absent.
 _COLD_BOOT_FLAG_SERVICES: t.FrozenSet[taac_types.Service] = frozenset(
@@ -12122,6 +12122,35 @@ class ServiceInterruptionStep(StepBase[taac_types.ServiceInterruptionInput]):
     ) -> None:
         service = self.service_factory(input.name)
         agents = list(input.agents) if input.agents is not None else None
+        combined_services = (
+            list(input.services) if input.services is not None else None
+        )
+        if combined_services:
+            # Combined single-transaction interruption: SYSTEMCTL_RESTART
+            # only (no per-service cold-boot flags).
+            if input.create_cold_boot_file:
+                raise ValueError(
+                    "combined services interruption does not support "
+                    "create_cold_boot_file"
+                )
+            if agents is not None:
+                raise ValueError(
+                    "combined services interruption does not support "
+                    "per-agent service control"
+                )
+            if (
+                input.trigger
+                != taac_types.ServiceInterruptionTrigger.SYSTEMCTL_RESTART
+            ):
+                raise ValueError(
+                    "combined services interruption supports only "
+                    "SYSTEMCTL_RESTART in the prototype"
+                )
+            driver_services = [
+                self.service_factory(service) for service in combined_services
+            ]
+            await self.driver.async_restart_services(driver_services)
+            return
 
         if self.is_fboss and oss_agent_restart_paths_enabled():
             # Only the agent reads its cold-boot flags, so interrupting
@@ -12585,7 +12614,12 @@ class AllocateCgroupSliceMemory(StepBase[taac_types.BaseInput]):
 
         end_time = int(time.time())
         start_time = end_time - ods_query_duration
-        p90_memory_current = await async_get_memory_current_pct(
+        get_memory_current = (
+            async_get_memory_current_pct_summed
+            if params.get("sum_memory_leaves")
+            else async_get_memory_current_pct
+        )
+        p90_memory_current = await get_memory_current(
             self.hostname,
             slice_name,
             start_time,

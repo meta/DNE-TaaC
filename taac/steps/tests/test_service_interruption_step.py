@@ -85,6 +85,57 @@ class TestServiceInterruptionStep(_ServiceInterruptionStepFixture):
             FbossSystemctlServiceName.AGENT, None
         )
 
+    async def test_run_combined_restart_calls_restart_services_once(self):
+        """`services` set -> one combined driver call, no per-service calls."""
+        input_data = taac_types.ServiceInterruptionInput(
+            name=taac_types.Service.AGENT,
+            trigger=taac_types.ServiceInterruptionTrigger.SYSTEMCTL_RESTART,
+            services=[taac_types.Service.AGENT, taac_types.Service.BGP],
+        )
+        await self.si_step.run(input_data, {})
+        self.driver_mock.async_restart_services.assert_called_once_with(
+            [
+                FbossSystemctlServiceName.AGENT,
+                FbossSystemctlServiceName.BGP,
+            ]
+        )
+        self.driver_mock.async_restart_service.assert_not_called()
+        self.driver_mock.async_remove_cold_boot_file.assert_not_called()
+        self.driver_mock.async_create_cold_boot_file.assert_not_called()
+
+    async def test_combined_restart_rejects_cold_boot_file(self):
+        input_data = taac_types.ServiceInterruptionInput(
+            name=taac_types.Service.AGENT,
+            trigger=taac_types.ServiceInterruptionTrigger.SYSTEMCTL_RESTART,
+            create_cold_boot_file=True,
+            services=[taac_types.Service.AGENT, taac_types.Service.BGP],
+        )
+        with self.assertRaises(ValueError):
+            await self.si_step.run(input_data, {})
+        self.driver_mock.async_restart_services.assert_not_called()
+
+    async def test_combined_restart_rejects_non_restart_triggers(self):
+        input_data = taac_types.ServiceInterruptionInput(
+            name=taac_types.Service.AGENT,
+            trigger=taac_types.ServiceInterruptionTrigger.CRASH,
+            services=[taac_types.Service.AGENT, taac_types.Service.BGP],
+        )
+        with self.assertRaises(ValueError):
+            await self.si_step.run(input_data, {})
+        self.driver_mock.async_restart_services.assert_not_called()
+        self.driver_mock.async_crash_service.assert_not_called()
+
+    async def test_combined_restart_rejects_agents(self):
+        input_data = taac_types.ServiceInterruptionInput(
+            name=taac_types.Service.AGENT,
+            trigger=taac_types.ServiceInterruptionTrigger.SYSTEMCTL_RESTART,
+            agents=["Bgp"],
+            services=[taac_types.Service.AGENT, taac_types.Service.BGP],
+        )
+        with self.assertRaises(ValueError):
+            await self.si_step.run(input_data, {})
+        self.driver_mock.async_restart_services.assert_not_called()
+
     async def test_run_systemctl_stop(self):
         """Test that SYSTEMCTL_STOP trigger calls async_stop_service."""
         input_data = taac_types.ServiceInterruptionInput(

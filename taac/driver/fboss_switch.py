@@ -201,6 +201,7 @@ from taac.constants import (  # oss-rewrite (force ShipIt re-export to taac.* ro
     FBOSS_COLD_BOOT_ONCE_GLOBS,
     FBOSS_SPLIT_HW_COLD_BOOT_ONCE_FILE_FMT,
     FBOSS_SPLIT_SW_COLD_BOOT_ONCE_FILE,
+    QSFP_COLD_BOOT_ONCE_FILE,
 )
 from taac.driver.abstract_switch import (
     AbstractSwitch,
@@ -2368,8 +2369,9 @@ class FbossSwitch(AbstractSwitch):
             service: Pure OSS only. A single split agent (``fboss_sw_agent`` /
                 ``fboss_hw_agent@<N>``) gets only its own flag: one written for
                 an agent that is not restarted lingers and cold boots its next,
-                unrelated, warm restart. Anything else -- ``None`` or
-                ``Service.AGENT`` -- gets the flag for every agent.
+                unrelated, warm restart. ``qsfp_service`` gets only its own
+                flag (``cold_boot_once_qsfp_service``). Anything else --
+                ``None`` or ``Service.AGENT`` -- gets the flag for every agent.
         """
         if not oss_agent_restart_paths_enabled():
             await self.async_run_cmd_on_shell(f"touch {FBOSS_COLD_BOOT_ONCE_FILE}")
@@ -2381,6 +2383,8 @@ class FbossSwitch(AbstractSwitch):
         self, service: Optional[Service] = None
     ) -> List[str]:
         if service is not None:
+            if service.value == FbossSystemctlServiceName.QSFP.value:
+                return [QSFP_COLD_BOOT_ONCE_FILE]
             if service.value == FbossSystemctlServiceName.FBOSS_SW_AGENT.value:
                 return [FBOSS_SPLIT_SW_COLD_BOOT_ONCE_FILE]
             for switch_index, hw_agent in self.HW_AGENT_SERVICE_BY_INDEX.items():
@@ -4033,6 +4037,46 @@ class FbossSwitch(AbstractSwitch):
         )
         self.logger.debug(
             f"Successfully restarted service {service.value} on {self.hostname} "
+        )
+
+    async def async_restart_services(
+        self,
+        services: t.List[Service],
+    ) -> None:
+        """One ``systemctl restart A B`` transaction (systemd orders units).
+        NOT retryable; verified per-unit. Never combine AGENT on OSS."""
+        if oss_agent_restart_paths_enabled() and any(
+            service.value == FbossSystemctlServiceName.AGENT.value
+            for service in services
+        ):
+            raise ValueError(
+                "combined restart of AGENT is not supported on OSS "
+                "split-agent paths"
+            )
+        start_times_before = {
+            service: await self.async_get_service_monotonic_start_time(service)
+            for service in services
+        }
+        unit_names = [
+            await self.async_get_systemctl_service_name(service)
+            for service in services
+        ]
+        cmd = "systemctl restart " + " ".join(unit_names)
+        self.logger.debug(
+            f"Attempting combined restart on {self.hostname}: {cmd}..."
+        )
+        await self.async_run_cmd_on_shell(cmd)
+        for service in services:
+            start_time_after = (
+                await self.async_get_service_monotonic_start_time(service)
+            )
+            assert start_time_after > start_times_before[service], (
+                f"combined restart did not cycle {service.value} on "
+                f"{self.hostname} (uptime unchanged)"
+            )
+        self.logger.debug(
+            f"Successfully combined-restarted "
+            f"{[service.value for service in services]} on {self.hostname} "
         )
 
     async def async_wait_for_service_exit(
@@ -6100,6 +6144,11 @@ class FbossSwitch(AbstractSwitch):
     async def async_get_cpu_port_stats(self) -> CpuPortStats:
         async with self.async_agent_client as client:
             return await client.getCpuPortStats()
+
+    async def async_get_all_cpu_port_stats(self) -> t.Mapping[int, CpuPortStats]:
+        """Per-NPU CPU port stats in one call."""
+        async with self.async_agent_client as client:
+            return await client.getAllCpuPortStats()
 
     @memoize_on_app_overload()
     async def async_get_route_table_by_client(

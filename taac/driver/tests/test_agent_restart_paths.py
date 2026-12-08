@@ -228,6 +228,74 @@ class ColdBootThenRestartTest(_RestartTestBase):
         self.split_restart.assert_awaited_once()
 
 
+class CombinedRestartTest(_RestartTestBase):
+    """One ``systemctl restart A B`` transaction, not sequential restarts."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        unit_names = {
+            FbossSystemctlServiceName.AGENT: "wedge_agent",
+            FbossSystemctlServiceName.BGP: "bgpd",
+            FbossSystemctlServiceName.FBOSS_HW_AGENT_0: "fboss_hw_agent@0",
+            FbossSystemctlServiceName.FBOSS_HW_AGENT_1: "fboss_hw_agent@1",
+        }
+        self.switch.async_get_systemctl_service_name = AsyncMock(
+            side_effect=lambda service: unit_names[service]
+        )
+
+    async def test_agent_plus_bgpd_is_one_systemctl_command(self) -> None:
+        # before: AGENT=100, BGP=300; after: AGENT=200, BGP=400.
+        self.start_times.side_effect = [100, 300, 200, 400]
+        with _taac_env(taac_oss=False, meta_internal=False):
+            await self.switch.async_restart_services(
+                [FbossSystemctlServiceName.AGENT, FbossSystemctlServiceName.BGP]
+            )
+        self.assertEqual(
+            self._restart_commands(), ["systemctl restart wedge_agent bgpd"]
+        )
+
+    async def test_dual_hw_agents_are_one_systemctl_command(self) -> None:
+        self.start_times.side_effect = [100, 300, 200, 400]
+        with _taac_env(taac_oss=False, meta_internal=False):
+            await self.switch.async_restart_services(
+                [
+                    FbossSystemctlServiceName.FBOSS_HW_AGENT_0,
+                    FbossSystemctlServiceName.FBOSS_HW_AGENT_1,
+                ]
+            )
+        self.assertEqual(
+            self._restart_commands(),
+            ["systemctl restart fboss_hw_agent@0 fboss_hw_agent@1"],
+        )
+
+    async def test_a_unit_that_never_cycled_fails(self) -> None:
+        # A unit whose uptime never moved fails the combined restart.
+        self.start_times.side_effect = [100, 300, 200, 300]
+        with _taac_env(taac_oss=False, meta_internal=False):
+            with self.assertRaises(AssertionError):
+                await self.switch.async_restart_services(
+                    [
+                        FbossSystemctlServiceName.AGENT,
+                        FbossSystemctlServiceName.BGP,
+                    ]
+                )
+        # Exactly one combined command; no retry after partial completion.
+        self.assertEqual(
+            self._restart_commands(), ["systemctl restart wedge_agent bgpd"]
+        )
+
+    async def test_combined_agent_restart_rejected_on_pure_oss(self) -> None:
+        with _taac_env(taac_oss=True, meta_internal=False):
+            with self.assertRaises(ValueError):
+                await self.switch.async_restart_services(
+                    [
+                        FbossSystemctlServiceName.AGENT,
+                        FbossSystemctlServiceName.BGP,
+                    ]
+                )
+        self.run_cmd.assert_not_awaited()
+
+
 class GateWiringTest(unittest.TestCase):
     def test_driver_reads_the_shared_gate(self) -> None:
         """A local copy of the flag would drift from the step's gate."""

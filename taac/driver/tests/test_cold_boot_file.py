@@ -22,6 +22,7 @@ from taac.constants import (
     FBOSS_COLD_BOOT_ONCE_GLOBS,
     FBOSS_SPLIT_SW_COLD_BOOT_ONCE_FILE,
     FBOSS_WARM_BOOT_DIR,
+    QSFP_COLD_BOOT_ONCE_FILE,
 )
 from taac.driver.driver_constants import FbossSystemctlServiceName
 from taac.driver.fboss_switch import FbossSwitch
@@ -98,6 +99,13 @@ class ColdBootFileTest(unittest.IsolatedAsyncioTestCase):
                 f"{FBOSS_WARM_BOOT_DIR}/hw_cold_boot_once_1",
             ],
         )
+
+    async def test_create_touches_only_the_qsfp_flag_for_qsfp_service(self) -> None:
+        """qsfp coldboot must not also flag the agents."""
+        await self.switch.async_create_cold_boot_file(
+            service=FbossSystemctlServiceName.QSFP
+        )
+        self.assertEqual(self._touched_files(), [QSFP_COLD_BOOT_ONCE_FILE])
 
     async def test_remove_clears_monolithic_and_split_flags(self) -> None:
         await self.switch.async_remove_cold_boot_file()

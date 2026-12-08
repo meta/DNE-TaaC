@@ -73,6 +73,45 @@ if not TAAC_OSS:
         )
         LOGGER.debug(result)
         return float(list(result[hostname][key_desc].values())[-1])
+
+    async def async_get_memory_current_pct_summed(
+        hostname: str,
+        slice: str,
+        start_time: int,
+        end_time: int,
+        pct: t.Optional[int] = None,
+    ) -> float:
+        # memory.current is exported only for leaf cgroups, never the
+        # slice aggregate: regex-sum the leaves per timestamp (no
+        # intermediate aggregates, so no double-counting). Empty result
+        # (e.g. ODS throttling) falls back to 0, not KeyError.
+        key_desc = f"regex(cgroup.slice.{slice}.*.memory.current)"
+        result = await async_query_ods(
+            entity_desc=hostname,
+            key_desc=key_desc,
+            transform_desc=f"pct({pct})" if pct else "",
+            start_time=start_time,
+            end_time=end_time,
+        )
+        LOGGER.debug(result)
+        series_by_key = result.get(hostname, {}) if result else {}
+        if not series_by_key:
+            LOGGER.warning(
+                f"No ODS memory.current data for {hostname} slice={slice}; "
+                "using 0 for current memory"
+            )
+            return 0.0
+        totals: dict[int, float] = {}
+        for series in series_by_key.values():
+            for timestamp, value in series.items():
+                totals[timestamp] = totals.get(timestamp, 0.0) + float(value)
+        if not totals:
+            LOGGER.warning(
+                f"Empty ODS memory.current series for {hostname} slice={slice}; "
+                "using 0 for current memory"
+            )
+            return 0.0
+        return float(totals[max(totals)])
 else:
     # OSS stub - this function requires Meta-internal ODS
     async def async_get_memory_current_pct(
@@ -84,6 +123,17 @@ else:
     ) -> float:
         raise NotImplementedError(
             "async_get_memory_current_pct requires Meta-internal ODS and is not available in OSS mode"
+        )
+
+    async def async_get_memory_current_pct_summed(
+        hostname: str,
+        slice: str,
+        start_time: int,
+        end_time: int,
+        pct: t.Optional[int] = None,
+    ) -> float:
+        raise NotImplementedError(
+            "async_get_memory_current_pct_summed requires Meta-internal ODS and is not available in OSS mode"
         )
 
 

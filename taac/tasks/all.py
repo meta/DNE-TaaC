@@ -63,6 +63,7 @@ from taac.utils.oss_taac_lib_utils import (
 # TAAC_OSS=1 instead of the intended NotImplementedError.
 from taac.utils.system_stress_utils import (
     async_get_memory_current_pct,
+    async_get_memory_current_pct_summed,
 )
 
 # `t.TYPE_CHECKING or` keeps the real VipService types visible to Pyre (which
@@ -1665,7 +1666,12 @@ class AllocateCgroupSliceMemory(BaseTask):
             )
         end_time = int(time.time())
         start_time = end_time - ods_query_duration
-        p90_memory_current = await async_get_memory_current_pct(
+        get_memory_current = (
+            async_get_memory_current_pct_summed
+            if params.get("sum_memory_leaves")
+            else async_get_memory_current_pct
+        )
+        p90_memory_current = await get_memory_current(
             hostname, slice_name, start_time, end_time, percentile
         )  # In B
         # pyre-fixme[16]: `AbstractSwitch` has no attribute `async_get_memory_total`.

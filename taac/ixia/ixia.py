@@ -3484,12 +3484,32 @@ class Ixia:
             )
             time.sleep(poll_seconds)
 
+    def _all_device_groups_l2_only(self) -> bool:
+        """True when every device group is L2-only (verification vacuous)."""
+        port_configs = self.ixia_config.port_configs if self.ixia_config else None
+        if not port_configs:
+            return False
+        device_groups = [
+            dg
+            for port in port_configs
+            for dg in (port.device_group_configs or [])
+        ]
+        return bool(device_groups) and all(dg.l2_only for dg in device_groups)
+
     def verify_protocols(self) -> None:
         """API to verify the status of the protocols in the topology"""
         if self.skip_ixia_protocol_verification:
             # We need to skip the protocol verification
             if self.ixia_protocol_verification_timeout:
                 time.sleep(self.ixia_protocol_verification_timeout)
+            return
+        if self._all_device_groups_l2_only():
+            # L2-only groups run no protocols: the Protocols Summary
+            # view is empty, so verification is vacuous.
+            self.logger.info(
+                "[GLOBAL] All device groups are L2-only — no protocols "
+                "to verify, skipping protocol verification"
+            )
             return
         StatViewAssistant = (
             UhdStatViewAssistant if self.is_uhd_chassis else IxnStatViewAssistant
@@ -3597,7 +3617,7 @@ class Ixia:
         endpoint: ixia_types.Endpoint,
         traffic_type: ixia_types.TrafficType,
         #  UhdNetworkGroup, UhdVport]` but got implicit return value of `None`.
-    ) -> t.Union["Ipv6", "NetworkGroup", "Vport", "Ipv4"]:
+    ) -> t.Union["Ipv6", "NetworkGroup", "Vport", "Ipv4", "DeviceGroup"]:
         port_identifier: str = Ixia.get_port_identifier(endpoint.port_name)
         if traffic_type == ixia_types.TrafficType.RAW:
             desired_vport_name: str = DESIRED_VPORT_NAME.format(
@@ -3610,6 +3630,10 @@ class Ixia:
         device_group_index = vport_index.device_group_indices[
             endpoint.device_group_index
         ]
+        if traffic_type == ixia_types.TrafficType.ETHERNET_VLAN:
+            # ethernetVlan endpointSets reference the device groups: the
+            # ConfigElement's eth/vlan stacks come from the DG stacks.
+            return device_group_index.device_group
         if traffic_type == ixia_types.TrafficType.IPV6:
             ipv6_obj: "Ipv6" = none_throws(device_group_index.ipv6)
             if endpoint.network_group_index is None:
@@ -4169,7 +4193,12 @@ class Ixia:
                     traffic_item_info.traffic_type
                 ],
             )
-            if traffic_item_info.traffic_type == ixia_types.TrafficType.RAW:
+            # New items default to "raw" (no ConfigElement): pin l2L3 for
+            # every type carrying an L2/L3 stack.
+            if traffic_item_info.traffic_type in (
+                ixia_types.TrafficType.RAW,
+                ixia_types.TrafficType.ETHERNET_VLAN,
+            ):
                 traffic_item_obj.TrafficItemType = "l2L3"
             self.logger.debug(
                 f"[{traffic_item_name}] Successfully found or created the base "
@@ -8653,11 +8682,17 @@ class Ixia:
                         f"to parent DG {chained_parent_idx} Ethernet stack"
                     )
 
-            # MAC address configuration for multiplied device groups:
-            # - NDP_HANDLER: Uses same MAC for all (single device with multiple IPs)
-            # - Other device groups: Increment MAC for each device
+            # Explicit mac_address pins the Ethernet stack MAC (FDB
+            # forwarding); otherwise multiplied groups get Increment MACs.
             # Use unique starting MAC per port/DG to avoid collisions
-            if device_group_config.multiplier > 1:
+            if device_group_config.mac_address:
+                ethernet.Mac.Single(device_group_config.mac_address)
+                self.logger.info(
+                    f"[{port_identifier}] Device group "
+                    f"{device_group_config.device_group_index} Ethernet "
+                    f"MAC pinned to {device_group_config.mac_address}"
+                )
+            elif device_group_config.multiplier > 1:
                 # Generate unique starting MAC based on port and DG index
                 # Format: 00:11:PP:DD:00:01 where PP=port_index, DD=dg_index
                 dg_idx = device_group_config.device_group_index
@@ -8674,9 +8709,27 @@ class Ixia:
                         start_value=start_mac,
                         step_value="00:00:00:00:00:01",
                     )
+            # vlan_id pins the DG Ethernet stack VLAN (absent = untagged).
+            if device_group_config.vlan_id is not None:
+                ethernet.VlanCount = 1
+                vlans = ethernet.Vlan.find()
+                if vlans:
+                    vlans[0].VlanId.Single(device_group_config.vlan_id)
+                self.logger.info(
+                    f"[{port_identifier}] Device group "
+                    f"{device_group_config.device_group_index} VLAN pinned "
+                    f"to {device_group_config.vlan_id}"
+                )
             device_group_index.ethernet = ethernet
             ip_addr_res = None
-            if device_group_config.ip_addresses_config:
+            if device_group_config.l2_only:
+                # L2-only: no IP stack -- skip IP assignment (bgp_config
+                # is None, so the BGP block below is skipped too).
+                self.logger.info(
+                    f"{_CYAN}[IXIA]{_RESET}       L2-only device group "
+                    f"— skipping IP addresses"
+                )
+            elif device_group_config.ip_addresses_config:
                 self.logger.info(
                     f"{_CYAN}[IXIA]{_RESET}       Configuring IP addresses"
                 )

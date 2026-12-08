@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 # pyre-unsafe
+import asyncio
 import typing as t
 
 from taac.constants import TestDevice
@@ -11,12 +12,40 @@ from taac.health_checks.constants import Snapshot
 from taac.utils.common import async_everpaste_str
 from taac.health_check.health_check import types as hc_types
 
+# The agent can report CONFIGURED before getAllCpuPortStats serves:
+# an empty map means "not ready yet" -- retry briefly, fail-closed.
+_CPU_STATS_CAPTURE_ATTEMPTS = 10
+_CPU_STATS_CAPTURE_RETRY_SLEEP_SEC = 3
+
 
 class CpuQueueHealthCheck(
     AbstractDeviceSnapshotHealthCheck[hc_types.CpuQueueHealthCheckIn],
 ):
     CHECK_NAME = hc_types.CheckName.CPU_QUEUE_CHECK
     OPERATING_SYSTEMS = ["FBOSS"]
+
+    async def _capture_cpu_port_stats(self) -> t.Dict[int, t.Any]:
+        last_error: t.Optional[BaseException] = None
+        stats: t.Dict[int, t.Any] = {}
+        for attempt in range(1, _CPU_STATS_CAPTURE_ATTEMPTS + 1):
+            try:
+                # pyrefly: ignore [missing-attribute]
+                stats = await self.driver.async_get_all_cpu_port_stats()
+            except Exception as error:
+                last_error = error
+                stats = {}
+            if stats:
+                return stats
+            if attempt < _CPU_STATS_CAPTURE_ATTEMPTS:
+                self.logger.warning(
+                    f"getAllCpuPortStats empty on attempt {attempt}/"
+                    f"{_CPU_STATS_CAPTURE_ATTEMPTS}; retrying in "
+                    f"{_CPU_STATS_CAPTURE_RETRY_SLEEP_SEC}s (agent may "
+                    "still be settling after a boot)"
+                    + (f"; last error: {last_error}" if last_error else "")
+                )
+                await asyncio.sleep(_CPU_STATS_CAPTURE_RETRY_SLEEP_SEC)
+        return stats
 
     async def capture_pre_snapshot(
         self,
@@ -25,10 +54,9 @@ class CpuQueueHealthCheck(
         check_params: t.Dict[str, t.Any],
         timestamp: int,
     ) -> Snapshot:
-        # pyrefly: ignore [missing-attribute]
-        cpu_port_stats = await self.driver.async_get_cpu_port_stats()
+        all_cpu_port_stats = await self._capture_cpu_port_stats()
         return Snapshot(
-            data=cpu_port_stats,
+            data=all_cpu_port_stats,
             timestamp=timestamp,
         )
 
@@ -39,10 +67,9 @@ class CpuQueueHealthCheck(
         check_params: t.Dict[str, t.Any],
         timestamp: int,
     ) -> Snapshot:
-        # pyrefly: ignore [missing-attribute]
-        cpu_port_stats = await self.driver.async_get_cpu_port_stats()
+        all_cpu_port_stats = await self._capture_cpu_port_stats()
         return Snapshot(
-            data=cpu_port_stats,
+            data=all_cpu_port_stats,
             timestamp=timestamp,
         )
 
@@ -54,7 +81,6 @@ class CpuQueueHealthCheck(
         pre_snapshot: Snapshot,
         post_snapshot: Snapshot,
     ) -> hc_types.HealthCheckResult:
-        failure_reasons = []
         elapsed_secs = post_snapshot.timestamp - pre_snapshot.timestamp
         if elapsed_secs < 0:
             return hc_types.HealthCheckResult(
@@ -68,6 +94,58 @@ class CpuQueueHealthCheck(
         # can legitimately share a timestamp; evaluate it as a one-second
         # window rather than rejecting otherwise valid counter deltas.
         elapsed_secs = max(1, elapsed_secs)
+
+        # Snapshots hold the getAll map {switch_index: CpuPortStats};
+        # the same expectations apply to every NPU in the snapshots.
+        pre_map = pre_snapshot.data
+        post_map = post_snapshot.data
+        npus = sorted(set(pre_map) | set(post_map))
+        failure_reasons = []
+        for npu in npus:
+            if npu not in pre_map:
+                failure_reasons.append(
+                    f"No CPU port stats for NPU {npu} in pre-snapshot "
+                    "(NPU appeared mid-window)"
+                )
+                continue
+            if npu not in post_map:
+                failure_reasons.append(
+                    f"No CPU port stats for NPU {npu} in post-snapshot"
+                )
+                continue
+            failure_reasons.extend(
+                f"NPU {npu}: {reason}"
+                for reason in self._compare_one_npu(
+                    input, pre_map[npu], post_map[npu], elapsed_secs
+                )
+            )
+
+        if failure_reasons:
+            # Everpaste URL is already clickable; skip the throttled fburl tier.
+            everpaste_url = await async_everpaste_str("\n".join(failure_reasons))
+            inline_summary = failure_reasons[:5]
+            suffix = (
+                f" (+{len(failure_reasons) - 5} more)"
+                if len(failure_reasons) > 5
+                else ""
+            )
+            return hc_types.HealthCheckResult(
+                status=hc_types.HealthCheckStatus.FAIL,
+                message=f"CPU queue check failed with {len(failure_reasons)} issue(s): "
+                f"{inline_summary}{suffix}. Full details: {everpaste_url}",
+            )
+
+        return hc_types.HealthCheckResult(status=hc_types.HealthCheckStatus.PASS)
+
+    def _compare_one_npu(
+        self,
+        input: hc_types.CpuQueueHealthCheckIn,
+        pre_stats: t.Any,
+        post_stats: t.Any,
+        elapsed_secs: int,
+    ) -> t.List[str]:
+        """Per-NPU queue assertions (caller prefixes with the NPU)."""
+        failure_reasons = []
 
         all_queues = set(
             # pyre-ignore
@@ -85,11 +163,11 @@ class CpuQueueHealthCheck(
         out_pps = {}
         min_out_pps_threshold = {}
         for queue in all_queues:
-            pre_snapshot_out_packets[queue] = (
-                pre_snapshot.data.portStats_.queueOutPackets_.get(queue)
+            pre_snapshot_out_packets[queue] = pre_stats.portStats_.queueOutPackets_.get(
+                queue
             )
             post_snapshot_out_packets[queue] = (
-                post_snapshot.data.portStats_.queueOutPackets_.get(queue)
+                post_stats.portStats_.queueOutPackets_.get(queue)
             )
             min_out_pps_threshold[queue] = (
                 input.active_min_out_pps_per_queue.get(queue, input.active_min_out_pps)
@@ -98,10 +176,10 @@ class CpuQueueHealthCheck(
             )
 
             pre_snapshot_discard_packets[queue] = (
-                pre_snapshot.data.portStats_.queueOutDiscardPackets_.get(queue)
+                pre_stats.portStats_.queueOutDiscardPackets_.get(queue)
             )
             post_snapshot_discard_packets[queue] = (
-                post_snapshot.data.portStats_.queueOutDiscardPackets_.get(queue)
+                post_stats.portStats_.queueOutDiscardPackets_.get(queue)
             )
 
             pre_out_packets = pre_snapshot_out_packets[queue]
@@ -203,8 +281,8 @@ class CpuQueueHealthCheck(
             if post_discards > pre_discards:
                 failure_reasons.append(
                     f"Detected packet discards on queue {queue}. The number of out byte discards "
-                    f"increased from {pre_discards} at {pre_snapshot.timestamp} to "
-                    f"{post_discards} at {post_snapshot.timestamp}"
+                    f"increased from {pre_discards} to {post_discards} "
+                    f"over {elapsed_secs}s"
                 )
 
         for queue in input.active_discard_queues or []:
@@ -222,20 +300,4 @@ class CpuQueueHealthCheck(
                     f"pre={pre_discards!r}, post={post_discards}"
                 )
 
-        if failure_reasons:
-            # Use the Everpaste URL directly; it is already a clickable internalfb.com
-            # link, so the throttled fburl tier (createFBUrl) is unnecessary here.
-            everpaste_url = await async_everpaste_str("\n".join(failure_reasons))
-            inline_summary = failure_reasons[:5]
-            suffix = (
-                f" (+{len(failure_reasons) - 5} more)"
-                if len(failure_reasons) > 5
-                else ""
-            )
-            return hc_types.HealthCheckResult(
-                status=hc_types.HealthCheckStatus.FAIL,
-                message=f"CPU queue check failed with {len(failure_reasons)} issue(s): "
-                f"{inline_summary}{suffix}. Full details: {everpaste_url}",
-            )
-
-        return hc_types.HealthCheckResult(status=hc_types.HealthCheckStatus.PASS)
+        return failure_reasons

@@ -1172,6 +1172,12 @@ class AbstractSwitch(ABC):
     ) -> None:
         raise NotImplementedError()
 
+    async def async_restart_services(
+        self,
+        services: List[Service],
+    ) -> None:
+        raise NotImplementedError()
+
     async def async_start_service(
         self,
         service: Service,

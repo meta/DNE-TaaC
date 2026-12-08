@@ -457,7 +457,7 @@ class DsfPfcHealthCheck(AbstractDeviceHealthCheck[hc_types.DsfPfcHealthCheckIn])
         out_pfc_sum = 0
         in_pfc_sum = 0
         expected_counter_keys = {out_key, in_key}
-        async with await get_fb303_client(device) as client:
+        async with await get_fb303_client(device, interface) as client:
             for attempt in range(max_attempts):
                 # Require a complete counter pair in the current retry attempt.
                 # Accumulating presence across attempts can hide counters that
@@ -522,7 +522,7 @@ class DsfPfcHealthCheck(AbstractDeviceHealthCheck[hc_types.DsfPfcHealthCheckIn])
                 device, interface = _parse_endpoint(endpoint)
                 priority = int(threshold.priority)
                 try:
-                    async with await get_fb303_client(device) as client:
+                    async with await get_fb303_client(device, interface) as client:
                         counter = await client.getSelectedCounters(
                             [
                                 f"{interface}.out_pfc_frames.priority{priority}.sum.60",

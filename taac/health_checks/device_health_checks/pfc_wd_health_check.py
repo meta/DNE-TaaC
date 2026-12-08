@@ -284,7 +284,7 @@ class PfcWdHealthCheck(AbstractDeviceHealthCheck[hc_types.PfcWdHealthCheckIn]):
         recovery_sum = 0
         expected_counter_keys = {deadlock_key, recovery_key}
         max_attempts = 5
-        async with await get_fb303_client(device) as client:
+        async with await get_fb303_client(device, interface) as client:
             for attempt in range(max_attempts):
                 # A retry is valid only when that attempt's sample window contains
                 # both counters; retaining keys from an earlier attempt can mask a
@@ -348,7 +348,7 @@ class PfcWdHealthCheck(AbstractDeviceHealthCheck[hc_types.PfcWdHealthCheckIn]):
                 device, interface = _parse_endpoint(endpoint)
                 # Fetch counters for the interface from the selected device
                 try:
-                    async with await get_fb303_client(device) as client:
+                    async with await get_fb303_client(device, interface) as client:
                         counter = await client.getSelectedCounters(
                             [
                                 f"{interface}.pfc_deadlock_detection.sum.60",

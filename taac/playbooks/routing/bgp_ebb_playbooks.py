@@ -317,6 +317,10 @@ _RESTART_MATRIX_MAX_RSS_GROWTH_PCT = 10.0
 # how long that takes.
 _RESTART_MATRIX_MAX_RESOURCE_DELTA = 2
 _RESTART_MATRIX_RESOURCE_OBSERVE_SECONDS = 180.0
+# A FibAgentBgp alive through a BGP++ reconvergence is read only once the
+# counters are back: 5-10 minutes after the restart at FY27 scale.
+_RESTART_MATRIX_RSS_AFTER_RESOURCE_RECOVERY: tuple[str, ...] = ("FibAgentBgp",)
+_RESTART_MATRIX_RESOURCE_RECOVERY_SECONDS = 900.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -425,6 +429,8 @@ def _verified_restart_block(
             observe_resources=True,
             resource_max_delta=_RESTART_MATRIX_MAX_RESOURCE_DELTA,
             resource_observe_seconds=_RESTART_MATRIX_RESOURCE_OBSERVE_SECONDS,
+            rss_after_resource_recovery=_RESTART_MATRIX_RSS_AFTER_RESOURCE_RECOVERY,
+            resource_recovery_seconds=_RESTART_MATRIX_RESOURCE_RECOVERY_SECONDS,
         ),
     ]
     memory_checks = [

@@ -5381,6 +5381,8 @@ def create_daemon_identity_step(
     observe_resources: bool = False,
     resource_max_delta: int = 0,
     resource_observe_seconds: float = 0,
+    rss_after_resource_recovery: t.Sequence[str] = (),
+    resource_recovery_seconds: float = 0,
 ) -> Step:
     """Record or verify EOS daemon PIDs and memory around a planned restart.
 
@@ -5393,9 +5395,23 @@ def create_daemon_identity_step(
     ``observe_resources`` also records the NHG and hardware-table counters and,
     on ``verify``, logs whether they come back within ``resource_max_delta``
     in ``resource_observe_seconds``. It never fails the step.
+
+    On ``verify``, the memory of each restarted daemon in
+    ``rss_after_resource_recovery`` is read only after those counters have
+    recovered, waiting up to ``resource_recovery_seconds`` in total.
     """
     if action not in ("record", "verify"):
         raise ValueError(f"action must be 'record' or 'verify', got {action!r}")
+    if rss_after_resource_recovery and not (
+        action == "verify"
+        and observe_resources
+        and resource_recovery_seconds >= resource_observe_seconds
+    ):
+        raise ValueError(
+            "rss_after_resource_recovery needs a verify step with "
+            "observe_resources and resource_recovery_seconds of at least "
+            "resource_observe_seconds"
+        )
     summary_daemons = set(rss_summary_jq_vars or {})
     if action == "verify" and summary_daemons != set(restarted_daemons):
         raise ValueError("verify needs a summary jq var per restarted daemon")
@@ -5414,6 +5430,9 @@ def create_daemon_identity_step(
         if action == "verify":
             params["resource_max_delta"] = resource_max_delta
             params["resource_observe_seconds"] = resource_observe_seconds
+    if rss_after_resource_recovery:
+        params["rss_after_resource_recovery"] = list(rss_after_resource_recovery)
+        params["resource_recovery_seconds"] = resource_recovery_seconds
     if description is None:
         restarted = ", ".join(restarted_daemons)
         kept = (

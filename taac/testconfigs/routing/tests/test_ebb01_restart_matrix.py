@@ -7,6 +7,9 @@ import unittest
 from taac.playbooks.routing.bgp_ebb_playbooks import (
     get_bgp_ebb_daemon_restart_playbook,
 )
+from taac.steps.step_definitions import (
+    create_daemon_identity_step,
+)
 from taac.testconfigs.routing import cicd_ebb_int_tc
 from taac.utils.json_thrift_utils import json_to_thrift
 from taac.health_check.health_check import types as hc_types
@@ -324,6 +327,30 @@ class Ebb01RestartMatrixTest(unittest.TestCase):
                 if params["action"] == "verify":
                     self.assertEqual(2, params["resource_max_delta"])
                     self.assertEqual(180.0, params["resource_observe_seconds"])
+                    self.assertEqual(
+                        ["FibAgentBgp"], params["rss_after_resource_recovery"]
+                    )
+                    self.assertEqual(900.0, params["resource_recovery_seconds"])
+
+    def test_deferred_memory_read_needs_a_long_enough_observation(self) -> None:
+        for action, observe, recovery_seconds in (
+            ("record", True, 900.0),
+            ("verify", False, 900.0),
+            ("verify", True, 60.0),
+        ):
+            with self.subTest(action=action, observe=observe):
+                with self.assertRaisesRegex(ValueError, "rss_after_resource_recovery"):
+                    create_daemon_identity_step(
+                        "dut",
+                        action,
+                        "v",
+                        ["FibAgentBgp"],
+                        rss_summary_jq_vars={"FibAgentBgp": "s"},
+                        observe_resources=observe,
+                        resource_observe_seconds=180.0,
+                        rss_after_resource_recovery=["FibAgentBgp"],
+                        resource_recovery_seconds=recovery_seconds,
+                    )
 
     def test_log_checks_scan_only_their_stage(self) -> None:
         for index, stage_id in enumerate(_STAGE_IDS):

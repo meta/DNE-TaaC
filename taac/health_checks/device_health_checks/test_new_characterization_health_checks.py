@@ -196,6 +196,74 @@ class RssDeltaHealthCheckRunTest(unittest.IsolatedAsyncioTestCase):
             "[memory did not settle within the settle limit]", result.message or ""
         )
 
+    async def test_memory_read_before_counters_recovered_is_noted(self) -> None:
+        result = await self._run(
+            {
+                "summary": {
+                    **_summary(),
+                    "fib_churn_settled": False,
+                    "fib_churn_wait_seconds": 900.4,
+                },
+                "max_growth_pct": 15.0,
+            }
+        )
+        self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status)
+        self.assertIn(
+            "[NHG/hardware counters had not recovered after 900s]",
+            result.message or "",
+        )
+
+    async def test_recovered_counters_add_no_note(self) -> None:
+        result = await self._run(
+            {
+                "summary": {
+                    **_summary(),
+                    "fib_churn_settled": True,
+                    "fib_churn_wait_seconds": 307.0,
+                },
+                "max_growth_pct": 15.0,
+            }
+        )
+        self.assertNotIn("counters", result.message or "")
+
+    async def test_missing_baseline_read_once_steady_is_noted(self) -> None:
+        result = await self._run(
+            {
+                "summary": {
+                    **_summary(),
+                    "fib_churn_baseline_missing": True,
+                    "fib_churn_settled": True,
+                    "fib_churn_wait_seconds": 312.2,
+                },
+                "max_growth_pct": 15.0,
+            }
+        )
+        self.assertIn(
+            "[no NHG/hardware baseline recorded; read after 312s, once the "
+            "counters held steady with no unused NHGs]",
+            result.message or "",
+        )
+        self.assertNotIn("had not recovered", result.message or "")
+
+    async def test_missing_baseline_never_steady_is_noted(self) -> None:
+        result = await self._run(
+            {
+                "summary": {
+                    **_summary(),
+                    "fib_churn_baseline_missing": True,
+                    "fib_churn_settled": False,
+                    "fib_churn_wait_seconds": 900.0,
+                },
+                "max_growth_pct": 15.0,
+            }
+        )
+        self.assertIn(
+            "[no NHG/hardware baseline recorded; read after 900s, with the "
+            "counters still changing]",
+            result.message or "",
+        )
+        self.assertNotIn("after 0s", result.message or "")
+
 
 class RssDeltaFactoryTest(unittest.TestCase):
     def test_restart_params_reach_the_check(self) -> None:

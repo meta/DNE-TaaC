@@ -18,7 +18,11 @@ STOP step) or a missing summary FAILs loudly -- never a silent pass.
 ``daemon_name`` names the daemon in the messages. ``restart_expected`` reports a
 summary that spans a planned restart (before = old process, after = new one)
 instead of failing it. A summary with ``settled`` False is reported with a note
-that the memory never stopped moving within the settle limit.
+that the memory never stopped moving within the settle limit, and one with
+``fib_churn_settled`` False with a note that it was read before the NHG and
+hardware-table counters recovered from the restart. One with
+``fib_churn_baseline_missing`` gets a note that no counters were recorded
+before the restart, so it was read once they held steady, or at the budget.
 """
 
 import typing as t
@@ -61,6 +65,18 @@ class RssDeltaHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckIn])
             detail = f"{daemon_name}: {detail}"
         if summary.get("settled") is False:
             detail += " [memory did not settle within the settle limit]"
+        wait = float(summary.get("fib_churn_wait_seconds", 0))
+        if summary.get("fib_churn_baseline_missing"):
+            detail += (
+                f" [no NHG/hardware baseline recorded; read after {wait:.0f}s, "
+                + (
+                    "once the counters held steady with no unused NHGs]"
+                    if summary.get("fib_churn_settled")
+                    else "with the counters still changing]"
+                )
+            )
+        elif summary.get("fib_churn_settled") is False:
+            detail += f" [NHG/hardware counters had not recovered after {wait:.0f}s]"
         return detail
 
     async def _run(

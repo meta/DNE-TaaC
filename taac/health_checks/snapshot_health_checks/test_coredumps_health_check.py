@@ -5,7 +5,7 @@
 
 import time
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from neteng.netcastle.logger import ConsoleFileLogger
 from taac.constants import TestDevice
@@ -16,6 +16,11 @@ from taac.health_checks.snapshot_health_checks.coredumps_health_check import (
     CoreDumpsHealthCheck,
 )
 from taac.health_check.health_check import types as hc_types
+
+MODULE = (
+    "neteng.test_infra.dne.taac.health_checks.snapshot_health_checks."
+    "coredumps_health_check"
+)
 
 
 class TestParseEosCoreDumpTimestamp(unittest.TestCase):
@@ -72,6 +77,12 @@ class TestCoreDumpsHealthCheck(unittest.IsolatedAsyncioTestCase):
             logger=self.logger,
         )
         self.health_check.driver = AsyncMock()
+        upload_patcher = patch(
+            f"{MODULE}.async_upload_core_dumps_to_manifold_if_internal",
+            new=AsyncMock(return_value=""),
+        )
+        self.mock_upload = upload_patcher.start()
+        self.addCleanup(upload_patcher.stop)
 
     async def test_no_new_core_dumps_returns_pass(self):
         """No new core dumps between pre and post should PASS."""
@@ -109,6 +120,24 @@ class TestCoreDumpsHealthCheck(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
         self.assertIn("core", result.message.lower())
+
+    async def test_manifold_links_appended_on_fail(self):
+        self.mock_upload.return_value = "Core dumps uploaded to Manifold:\n  - URL"
+        pre = Snapshot(data={}, timestamp=self.timestamp)
+        post = Snapshot(
+            data={"core.999.1700000001.openr.gz": 1700000001},
+            timestamp=self.timestamp + 100,
+        )
+        result = await self.health_check.compare_snapshots(
+            self.device, self.input, {}, pre, post
+        )
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("openr", result.message or "")
+        self.assertIn("uploaded to Manifold:\n  - URL", result.message or "")
+        self.assertEqual(
+            list(self.mock_upload.call_args.args[2]),
+            ["core.999.1700000001.openr.gz"],
+        )
 
     async def test_ignored_process_core_does_not_hide_other_new_cores(self):
         pre = Snapshot(data={}, timestamp=self.timestamp)

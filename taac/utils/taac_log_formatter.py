@@ -138,8 +138,10 @@ def log_results_table(
     for result in results:
         check_name = result.get("check_name", "Unknown")
         status = result.get("status", "UNKNOWN")
-        message = result.get("message", "")
-        _logger.info(f"  {check_name:<{name_w}} {status:<10} {message}")
+        first, *rest = (result.get("message") or "").splitlines() or [""]
+        _logger.info(f"  {check_name:<{name_w}} {status:<10} {first}")
+        for line in rest:
+            _logger.info(f"  {'':<{name_w}} {'':<10} {line}")
         if status.upper() in ("PASS", "PASSED", "SUCCESS"):
             passed += 1
         elif status.upper() in ("SKIP", "SKIPPED"):

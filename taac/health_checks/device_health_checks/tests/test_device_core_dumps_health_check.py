@@ -43,6 +43,12 @@ class DeviceCoreDumpsWindowTest(unittest.IsolatedAsyncioTestCase):
         )
         self.device = _make_device("gtsw002")
         self.input = hc_types.BaseHealthCheckIn()
+        upload_patcher = patch(
+            f"{MODULE}.async_upload_core_dumps_to_manifold_if_internal",
+            new=AsyncMock(return_value=""),
+        )
+        self.mock_upload = upload_patcher.start()
+        self.addCleanup(upload_patcher.stop)
 
     # ---- FBOSS path (_run) -------------------------------------------------
 
@@ -106,6 +112,19 @@ class DeviceCoreDumpsWindowTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
         self.assertIn("bgpd_main.core.9", result.message or "")
+
+    @patch(f"{MODULE}.time.time", return_value=NOW)
+    @patch(f"{MODULE}.async_find_critical_core_dumps", new_callable=AsyncMock)
+    async def test_manifold_links_appended_on_fail(self, mock_find, _mock_time) -> None:
+        mock_find.return_value = {"bgpd_main.core.9": IN_WINDOW_TS}
+        self.mock_upload.return_value = "Core dumps uploaded to Manifold:\n  - URL"
+        result = await self.check._run(
+            self.device, self.input, {"start_time": TEST_START}
+        )
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("bgpd_main.core.9", result.message or "")
+        self.assertIn("uploaded to Manifold:\n  - URL", result.message or "")
+        self.assertEqual(list(self.mock_upload.call_args.args[2]), ["bgpd_main.core.9"])
 
     @patch(f"{MODULE}.time.time", return_value=NOW)
     @patch(f"{MODULE}.async_find_critical_core_dumps", new_callable=AsyncMock)
@@ -223,6 +242,12 @@ class DeviceCoreDumpsRealJqPathTest(unittest.IsolatedAsyncioTestCase):
         )
         self.device = _make_device("gtsw002")
         self.input = hc_types.BaseHealthCheckIn()
+        upload_patcher = patch(
+            f"{MODULE}.async_upload_core_dumps_to_manifold_if_internal",
+            new=AsyncMock(return_value=""),
+        )
+        self.mock_upload = upload_patcher.start()
+        self.addCleanup(upload_patcher.stop)
 
     @staticmethod
     def _resolve_params(check, jq_vars):

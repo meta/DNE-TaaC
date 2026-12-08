@@ -131,10 +131,19 @@ def message_with_url(message: t.Optional[str], message_url: t.Optional[str]) -> 
 def _message_cell(result: trr_types.CheckResult) -> str:
     """The MESSAGE column: wrapped text, with any link on its own line.
 
-    The link is kept out of ``wrap`` so the column never breaks a URL across
-    lines and makes it unclickable.
+    Each line of the message is wrapped on its own, a line holding a URL is
+    left whole, and words are never split, so links stay clickable and keep
+    their surrounding text.
     """
-    lines = wrap(result.message) if result.message else []
+    lines = [
+        wrapped
+        for line in (result.message or "").splitlines()
+        for wrapped in (
+            [line]
+            if "://" in line
+            else wrap(line, break_long_words=False, break_on_hyphens=False)
+        )
+    ]
     if result.message_url:
         lines.append(f"Full message: {result.message_url}")
     return "\n".join(lines)

@@ -331,7 +331,8 @@ class AbstractPointInTimeHealthCheck(t.Generic[HealthCheckIn, Object], ABC):
     def _append_annotation(existing_message: t.Optional[str], annotation: str) -> str:
         if not existing_message:
             return annotation
-        return f"{existing_message} {annotation}"
+        separator = "\n" if "\n" in existing_message else " "
+        return f"{existing_message}{separator}{annotation}"
 
     def _format_timing_annotation(
         self,

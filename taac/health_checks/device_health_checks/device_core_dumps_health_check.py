@@ -13,6 +13,7 @@ from taac.health_checks.constants import (
 )
 from taac.utils.health_check_utils import (
     async_find_critical_core_dumps,
+    async_upload_core_dumps_to_manifold_if_internal,
     format_timestamp,
     is_fboss_core_dump_from_process,
 )
@@ -60,6 +61,18 @@ class DeviceCoreDumpsHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCh
         end_time = float(raw_end) if raw_end is not None else now
         return start_time, end_time
 
+    async def _async_append_manifold_links(
+        self,
+        message: str,
+        obj: TestDevice,
+        core_dumps: t.Iterable[str],
+        check_params: t.Dict[str, t.Any],
+    ) -> str:
+        links = await async_upload_core_dumps_to_manifold_if_internal(
+            self.driver, obj, core_dumps, check_params, self.logger
+        )
+        return f"{message}\n{links}" if links else message
+
     async def _run(
         self,
         obj: TestDevice,
@@ -87,9 +100,12 @@ class DeviceCoreDumpsHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCh
             ):
                 new_core_dumps.append(core_dump)
         if new_core_dumps:
+            message = f"New Critical core dumps found on {obj.name}: {new_core_dumps}"
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.FAIL,
-                message=f"New Critical core dumps found on {obj.name}: {new_core_dumps}",
+                message=await self._async_append_manifold_links(
+                    message, obj, new_core_dumps, check_params
+                ),
             )
         return hc_types.HealthCheckResult(status=hc_types.HealthCheckStatus.PASS)
 
@@ -136,11 +152,14 @@ class DeviceCoreDumpsHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCh
                 else:
                     details.append(f"  - {filename} (time={format_timestamp(ts)})")
             detail_str = "\n".join(details)
+            message = (
+                f"New critical core dumps found on {obj.name} "
+                f"since {format_timestamp(start_time)}:\n{detail_str}"
+            )
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.FAIL,
-                message=(
-                    f"New critical core dumps found on {obj.name} "
-                    f"since {format_timestamp(start_time)}:\n{detail_str}"
+                message=await self._async_append_manifold_links(
+                    message, obj, new_core_dumps, check_params
                 ),
             )
         return hc_types.HealthCheckResult(status=hc_types.HealthCheckStatus.PASS)

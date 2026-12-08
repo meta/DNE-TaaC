@@ -16,6 +16,7 @@ from taac.health_checks.constants import (
 )
 from taac.utils.health_check_utils import (
     async_find_critical_core_dumps,
+    async_upload_core_dumps_to_manifold_if_internal,
     format_timestamp,
     is_fboss_core_dump_from_process,
 )
@@ -207,9 +208,13 @@ class CoreDumpsHealthCheck(
                     f"{format_timestamp(pre_core_dumps[k])})"
                     for k in overwritten
                 )
+            message = f"New core dumps found on {obj.name} during test:\n{details}"
+            links = await async_upload_core_dumps_to_manifold_if_internal(
+                self.driver, obj, new_core_dumps, check_params, self.logger
+            )
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.FAIL,
-                message=(f"New core dumps found on {obj.name} during test:\n{details}"),
+                message=f"{message}\n{links}" if links else message,
             )
         return hc_types.HealthCheckResult(
             status=hc_types.HealthCheckStatus.PASS,

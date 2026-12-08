@@ -256,6 +256,31 @@ def is_fboss_core_dump_from_process(
     )
 
 
+async def async_upload_core_dumps_to_manifold_if_internal(
+    driver: t.Any,
+    device: t.Any,
+    core_dumps: t.Iterable[str],
+    check_params: t.Mapping[str, t.Any],
+    logger: t.Any,
+) -> str:
+    """Upload new core dumps to Manifold and return their links as a text block
+    to append to the health check message. Returns "" under TAAC_OSS."""
+    if TAAC_OSS:
+        return ""
+    from taac.internal.utils.core_dump_manifold_uploader import (
+        async_upload_core_dumps_to_manifold,
+    )
+
+    return await async_upload_core_dumps_to_manifold(
+        driver=driver,
+        hostname=device.name,
+        operating_system=device.attributes.operating_system,
+        core_dumps=core_dumps,
+        check_params=check_params,
+        logger=logger,
+    )
+
+
 async def async_is_critical_core_dump(
     core_dump_filename: str,
     critical_core_dump_keywords: t.Optional[t.List[str]] = None,

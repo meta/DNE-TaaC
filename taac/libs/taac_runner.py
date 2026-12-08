@@ -2870,7 +2870,8 @@ class TaacRunner:
                         message,
                     ]
                     url = await async_everpaste_str("\n".join(detail_lines))
-                    message = f"{message}  |  Details: {url}"
+                    separator = "\n" if "\n" in message else "  |  "
+                    message = f"{message}{separator}Details: {url}"
                 except Exception:
                     pass
 
@@ -2914,7 +2915,9 @@ class TaacRunner:
                 msg_lines = check.message.split("\n")
                 for j, line in enumerate(msg_lines[:10]):  # Limit to 10 lines
                     prefix = "      Error: " if j == 0 else "             "
-                    self.logger.info(f"{prefix}{line[:100]}")
+                    # URLs (e.g. Manifold core dump links) must stay clickable.
+                    shown = line if "://" in line else line[:100]
+                    self.logger.info(f"{prefix}{shown}")
                 if len(msg_lines) > 10:
                     self.logger.info(
                         f"             ... ({len(msg_lines) - 10} more lines)"

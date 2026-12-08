@@ -13,7 +13,10 @@ from taac.libs.collectors.registry import get_collector
 from taac.libs.collectors.systemd_state_collector import (
     SystemdStateCollector,
 )
-from taac.utils.health_check_utils import collector_window_start
+from taac.utils.health_check_utils import (
+    async_wait_for_fresh_collector_samples,
+    collector_window_start,
+)
 from taac.health_check.health_check import types as hc_types
 
 TAAC_OSS = os.environ.get("TAAC_OSS", "").lower() in ("1", "true", "yes")
@@ -126,6 +129,11 @@ class SystemctlActiveStateHealthCheck(
                 ),
             )
 
+        # The newest row can predate the end of a restart the playbook just
+        # finished; make sure the verdict includes samples from check time.
+        await async_wait_for_fresh_collector_samples(
+            collector, check_params, self.logger
+        )
         now = time.time()
         window_end = check_params.get("window_end", now)
         lookback_sec = check_params.get("lookback_sec", 900)

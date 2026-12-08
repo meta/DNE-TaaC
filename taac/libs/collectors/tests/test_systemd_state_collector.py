@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 # pyre-unsafe
+import asyncio
+import time
 import typing as t
 import unittest
 from unittest.mock import AsyncMock, MagicMock
@@ -868,6 +870,90 @@ class TestSystemdStateCollector(unittest.IsolatedAsyncioTestCase):
         per_service = collector.rows[0].per_service
         self.assertEqual(per_service["bgpd"].n_restarts, 0)
         self.assertEqual(per_service["fsdb"].n_restarts, 5)
+
+
+class WaitForRowsAfterTest(unittest.IsolatedAsyncioTestCase):
+    """``BaseCollector.async_wait_for_rows_after`` -- the fresh-sample gate the
+    OSS collector-backed health checks call before evaluating."""
+
+    def setUp(self) -> None:
+        self.collector = SystemdStateCollector(
+            driver=MagicMock(),
+            services=["fboss_sw_agent"],
+            host="dut1",
+            tmp_path="/dev/null",
+            interval_sec=0.05,
+        )
+        # Stand in for a live poll thread; rows are appended by the test.
+        self.thread = MagicMock()
+        self.thread.is_alive.return_value = True
+        self.collector._thread = self.thread
+
+    def _append_row(self, epoch: float) -> None:
+        self.collector.rows.append(
+            SystemdStateSample(
+                timestamp="ts",
+                epoch=epoch,
+                per_service={"fboss_sw_agent": SystemdUnitState(active_state="active")},
+            )
+        )
+
+    async def test_counts_only_rows_strictly_after_since(self) -> None:
+        self._append_row(100.0)
+        self._append_row(101.0)
+        self._append_row(102.0)
+        self.assertEqual(self.collector.count_rows_after(101.0), 1)
+        self.assertEqual(self.collector.count_rows_after(99.0), 3)
+
+    async def test_returns_immediately_when_enough_rows_exist(self) -> None:
+        now = time.time()
+        self._append_row(now + 1)
+        self._append_row(now + 2)
+        self.assertTrue(
+            await self.collector.async_wait_for_rows_after(now, min_rows=2, timeout=0)
+        )
+
+    async def test_waits_for_rows_polled_after_since(self) -> None:
+        since = time.time()
+        self._append_row(since - 3)  # stale row from before the check
+
+        async def poll() -> None:
+            for _ in range(3):
+                await asyncio.sleep(0.05)
+                self._append_row(time.time())
+
+        poller = asyncio.create_task(poll())
+        fresh = await self.collector.async_wait_for_rows_after(
+            since, min_rows=2, timeout=5
+        )
+        await poller
+        self.assertTrue(fresh)
+        self.assertGreaterEqual(self.collector.count_rows_after(since), 2)
+
+    async def test_times_out_when_no_new_rows(self) -> None:
+        since = time.time()
+        self._append_row(since - 1)
+        self.assertFalse(
+            await self.collector.async_wait_for_rows_after(
+                since, min_rows=2, timeout=0.2
+            )
+        )
+
+    async def test_returns_false_at_once_when_collector_not_running(self) -> None:
+        self.thread.is_alive.return_value = False
+        started = time.monotonic()
+        fresh = await self.collector.async_wait_for_rows_after(
+            time.time(), min_rows=2, timeout=30
+        )
+        self.assertFalse(fresh)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    async def test_returns_false_after_stop_requested(self) -> None:
+        self.collector._stop_flag.set()
+        self.assertFalse(self.collector.is_running())
+        self.assertFalse(
+            await self.collector.async_wait_for_rows_after(time.time(), timeout=30)
+        )
 
 
 if __name__ == "__main__":

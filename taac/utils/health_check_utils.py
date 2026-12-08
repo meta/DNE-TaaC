@@ -409,6 +409,75 @@ def collector_window_start(
     return anchor if anchor else window_end - lookback_sec
 
 
+# Collector rows a collector-backed check waits for, polled after the check
+# starts, before it evaluates (see ``async_wait_for_fresh_collector_samples``).
+DEFAULT_MIN_FRESH_COLLECTOR_SAMPLES: int = 2
+
+
+class FreshSampleCollector(t.Protocol):
+    """The slice of ``BaseCollector`` the fresh-sample wait needs."""
+
+    interval_sec: float
+
+    async def async_wait_for_rows_after(
+        self,
+        since: float,
+        min_rows: int = DEFAULT_MIN_FRESH_COLLECTOR_SAMPLES,
+        timeout: t.Optional[float] = None,
+    ) -> bool: ...
+
+
+async def async_wait_for_fresh_collector_samples(
+    collector: FreshSampleCollector,
+    check_params: t.Dict[str, t.Any],
+    logger: ConsoleFileLogger,
+) -> None:
+    """Wait until ``collector`` has polled the device after this call began.
+
+    A collector-backed check that defaults ``window_end`` to "now" otherwise
+    judges the newest row the collector happens to have, which can be up to a
+    full poll interval old. When the playbook's last step is a restart that
+    takes longer than that interval, the newest row still shows the unit mid
+    restart (``deactivating``) even though it has recovered, and the check
+    fails on stale data. Waiting for ``min_fresh_collector_samples`` (default
+    2) rows polled after the check started guarantees the verdict reflects
+    the device's state at check time.
+
+    Skipped when the caller pins ``window_end`` (it asked for a fixed window)
+    or sets ``min_fresh_collector_samples`` to 0. Never fails the check on its
+    own: on timeout, or if the collector has stopped, it logs a warning and
+    the check evaluates the rows it has, as before.
+    """
+    if "window_end" in check_params:
+        return
+    min_rows = int(
+        check_params.get(
+            "min_fresh_collector_samples", DEFAULT_MIN_FRESH_COLLECTOR_SAMPLES
+        )
+    )
+    if min_rows <= 0:
+        return
+    started = time.time()
+    fresh = await collector.async_wait_for_rows_after(
+        started,
+        min_rows=min_rows,
+        timeout=check_params.get("fresh_collector_sample_timeout_sec"),
+    )
+    waited = time.time() - started
+    if fresh:
+        logger.info(
+            f"Waited {waited:.1f}s for {min_rows} collector sample(s) polled "
+            "after the check started"
+        )
+    else:
+        logger.warning(
+            f"Collector did not record {min_rows} sample(s) within {waited:.1f}s "
+            f"of the check starting (poll interval {collector.interval_sec}s); "
+            "evaluating the samples already collected, which may predate the "
+            "device's current state"
+        )
+
+
 def generate_prefix_nh_list_map(
     nh_list: t.List[str], max_member: int, max_group: int
 ) -> t.List[t.Set[str]]:

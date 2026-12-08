@@ -23,7 +23,9 @@ import asyncio
 import atexit
 import json
 import logging
+import math
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -284,6 +286,42 @@ class BaseCollector:
             if window_start <= row_ts <= window_end:
                 windowed.append(row)
         return windowed
+
+    def is_running(self) -> bool:
+        """Whether the poll thread is alive and has not been asked to stop."""
+        thread = self._thread
+        return thread is not None and thread.is_alive() and not self._stop_flag.is_set()
+
+    def count_rows_after(self, since: float) -> int:
+        """Number of rows recorded strictly after epoch ``since``."""
+        return len(self.get_rows_in_window(math.nextafter(since, math.inf), math.inf))
+
+    async def async_wait_for_rows_after(
+        self,
+        since: float,
+        min_rows: int = 2,
+        timeout: Optional[float] = None,
+        check_interval_sec: float = 0.2,
+    ) -> bool:
+        """Block until at least ``min_rows`` rows were recorded after ``since``.
+
+        A row's epoch is stamped when its poll *completes*, so the first row
+        after ``since`` may come from a poll that started earlier and reports
+        older device state. The second row's poll always starts after
+        ``since``, which is why the default is 2.
+
+        Returns True once satisfied, False if the collector is not running or
+        ``timeout`` elapses first. ``timeout`` defaults to ``min_rows`` poll
+        intervals plus 30s of slack for slow polls.
+        """
+        if timeout is None:
+            timeout = min_rows * self.interval_sec + 30.0
+        deadline = time.monotonic() + timeout
+        while self.count_rows_after(since) < min_rows:
+            if not self.is_running() or time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(check_interval_sec)
+        return True
 
     def format_window_table(
         self, window_start: float, window_end: float, max_rows: int = 4000

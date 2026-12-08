@@ -986,6 +986,7 @@ KODIAK3_STANDALONE_TEST_CONFIG_ZR4_800G = gen_snake_test_config(
     ),
     iteration=10,
     include_link_flap_longevity=True,
+    link_flap_longevity_enable_delay_s=300,
 )
 
 

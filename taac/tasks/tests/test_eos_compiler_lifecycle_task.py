@@ -1614,6 +1614,140 @@ class EosCompilerLifecycleTaskTest(TestCase):
             remove_call.args[0],
         )
 
+    async def test_snapshot_rejects_a_leftover_setup_artifact(self) -> None:
+        """R335 nrqeb009: an OOM-killed run left the peer file behind."""
+        driver = MagicMock()
+        driver.async_read_file = AsyncMock(return_value="[]")
+        driver.async_execute_show_or_configure_cmd_on_shell = AsyncMock()
+        shared_data: dict[object, object] = {}
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com",
+            logger=MagicMock(),
+            shared_data=shared_data,
+        )
+        params = _file_snapshot_params(
+            "ns:peer_input_json", "/tmp/experiment_peers.json"
+        )
+        params["require_absent"] = True
+
+        with patch(
+            f"{_MODULE}.async_get_device_driver",
+            AsyncMock(return_value=driver),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "found /tmp/experiment_peers.json on dut.example.com before setup",
+            ):
+                await task.run(params)
+
+        self.assertEqual({}, shared_data)
+        driver.async_execute_show_or_configure_cmd_on_shell.assert_not_awaited()
+
+    async def test_snapshot_records_an_absent_setup_artifact(self) -> None:
+        driver = MagicMock()
+        driver.async_read_file = AsyncMock(side_effect=FileNotFoundError)
+        shared_data: dict[object, object] = {}
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com",
+            logger=MagicMock(),
+            shared_data=shared_data,
+        )
+        params = _file_snapshot_params(
+            "ns:peer_input_json", "/tmp/experiment_peers.json"
+        )
+        params["require_absent"] = True
+
+        with patch(
+            f"{_MODULE}.async_get_device_driver",
+            AsyncMock(return_value=driver),
+        ):
+            await task.run(params)
+
+        self.assertEqual(
+            {
+                "__eos_compiler_lifecycle__:routing_config_snapshot:ns:peer_input_json": {
+                    "exists": False,
+                    "content_base64": "",
+                }
+            },
+            shared_data,
+        )
+
+    async def test_symlink_snapshot_rejects_a_leftover_setup_artifact(self) -> None:
+        for kind_line in (
+            "taac-file-kind:symlink:"
+            + base64.b64encode(_OPENR_CONFIG_TARGET).decode("ascii")
+            + ":0:0",
+            "taac-file-kind:file",
+        ):
+            with self.subTest(kind_line=kind_line):
+                driver = MagicMock()
+                driver.async_read_file = AsyncMock()
+                driver.async_execute_show_or_configure_cmd_on_shell = AsyncMock(
+                    return_value=f"switch#\n{kind_line}\nswitch#"
+                )
+                shared_data: dict[object, object] = {}
+                task = EosCompilerLifecycleTask(
+                    hostname="dut.example.com",
+                    logger=MagicMock(),
+                    shared_data=shared_data,
+                )
+                params = _symlink_snapshot_params()
+                params["require_absent"] = True
+
+                with patch(
+                    f"{_MODULE}.async_get_device_driver",
+                    AsyncMock(return_value=driver),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "earlier run did not finish teardown"
+                    ):
+                        await task.run(params)
+
+                self.assertEqual({}, shared_data)
+                driver.async_read_file.assert_not_awaited()
+
+    async def test_symlink_snapshot_records_an_absent_setup_artifact(self) -> None:
+        driver = MagicMock()
+        driver.async_execute_show_or_configure_cmd_on_shell = AsyncMock(
+            return_value="switch#\ntaac-file-kind:absent\nswitch#"
+        )
+        shared_data: dict[object, object] = {}
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com",
+            logger=MagicMock(),
+            shared_data=shared_data,
+        )
+        params = _symlink_snapshot_params()
+        params["require_absent"] = True
+
+        with patch(
+            f"{_MODULE}.async_get_device_driver",
+            AsyncMock(return_value=driver),
+        ):
+            await task.run(params)
+
+        self.assertEqual(
+            {_SYMLINK_SNAPSHOT_KEY: {"exists": False, "content_base64": ""}},
+            shared_data,
+        )
+
+    async def test_invalid_require_absent_flag_is_rejected(self) -> None:
+        params = _routing_config_params("routing_config_snapshot")
+        params["require_absent"] = "yes"
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com",
+            logger=MagicMock(),
+            shared_data={},
+        )
+        get_driver = AsyncMock()
+
+        with patch(f"{_MODULE}.async_get_device_driver", get_driver):
+            with self.assertRaisesRegex(ValueError, "require_absent must be a bool"):
+                await task.run(params)
+
+        get_driver.assert_not_awaited()
+
     async def test_routing_config_snapshot_reports_transport_failure(self) -> None:
         driver = MagicMock()
         driver.async_read_file = AsyncMock(

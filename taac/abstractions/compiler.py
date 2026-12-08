@@ -185,6 +185,16 @@ _EBB_FULL_SCALE_STATE_GUARD_FILES = (
     ("openr_config", "/mnt/flash/openr_config"),
     ("openr_config_link", "/etc/openr_config"),
 )
+# Full-scale setup creates these and `_teardown_cleanup_task` deletes them, so a
+# DUT at its baseline never has them.
+_EBB_FULL_SCALE_SETUP_ARTIFACTS = frozenset(
+    {
+        "/tmp/peers.b64",
+        "/tmp/experiment_peers.json",
+        "/mnt/flash/openr_config",
+        "/etc/openr_config",
+    }
+)
 _EBB_STATE_GUARD_FIREWALL_CHAINS = (
     {"family": "ipv4", "chain": "EOS_BGP"},
     {"family": "ipv6", "chain": "EOS_BGP"},
@@ -6580,6 +6590,7 @@ def _ebb_device_state_guard_tasks(
     operation_namespace: str,
     symlink_aware_files: t.Sequence[tuple[str, str]] = (),
     scoped_config: EbbScopedRoutingConfigParams | None = None,
+    setup_artifacts: t.AbstractSet[str] = frozenset(),
 ) -> tuple[list[t.Any], list[t.Any]]:
     component_operation_id = f"{operation_namespace}:routing_component"
     guarded_files = [
@@ -6612,6 +6623,7 @@ def _ebb_device_state_guard_tasks(
                 operation_id=operation_id,
                 destination=destination,
                 **({"preserve_symlink": True} if preserve_symlink else {}),
+                **({"require_absent": True} if destination in setup_artifacts else {}),
             )
             for operation_id, destination, preserve_symlink in guarded_files
         ),
@@ -6699,6 +6711,7 @@ def _ebb_full_scale_state_guard_tasks(
         operation_namespace=operation_namespace,
         symlink_aware_files=_EBB_FULL_SCALE_STATE_GUARD_FILES,
         scoped_config=scoped_config,
+        setup_artifacts=_EBB_FULL_SCALE_SETUP_ARTIFACTS,
     )
     # Teardown may mutate the devices only once every snapshot exists.
     arm = _state_guard_arm_task(

@@ -5408,21 +5408,20 @@ def create_daemon_identity_step(
     on ``verify``, logs whether they come back within ``resource_max_delta``
     in ``resource_observe_seconds``. It never fails the step.
 
-    On ``verify``, the memory of each restarted daemon in
-    ``rss_after_resource_recovery`` is read only after those counters have
-    recovered, waiting up to ``resource_recovery_seconds`` in total.
+    The memory of each restarted daemon in ``rss_after_resource_recovery``
+    is read only once those counters are steady (``record``) or have
+    recovered (``verify``), waiting up to ``resource_recovery_seconds``.
     """
     if action not in ("record", "verify"):
         raise ValueError(f"action must be 'record' or 'verify', got {action!r}")
     if rss_after_resource_recovery and not (
-        action == "verify"
-        and observe_resources
-        and resource_recovery_seconds >= resource_observe_seconds
+        observe_resources
+        and resource_recovery_seconds > 0
+        and (action == "record" or resource_recovery_seconds >= resource_observe_seconds)
     ):
         raise ValueError(
-            "rss_after_resource_recovery needs a verify step with "
-            "observe_resources and resource_recovery_seconds of at least "
-            "resource_observe_seconds"
+            "rss_after_resource_recovery needs observe_resources and a positive "
+            "resource_recovery_seconds, on verify at least resource_observe_seconds"
         )
     summary_daemons = set(rss_summary_jq_vars or {})
     if action == "verify" and summary_daemons != set(restarted_daemons):

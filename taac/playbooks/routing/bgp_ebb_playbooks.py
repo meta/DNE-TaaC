@@ -417,6 +417,8 @@ def _verified_restart_block(
             restarted,
             unchanged,
             observe_resources=True,
+            rss_after_resource_recovery=_RESTART_MATRIX_RSS_AFTER_RESOURCE_RECOVERY,
+            resource_recovery_seconds=_RESTART_MATRIX_RESOURCE_RECOVERY_SECONDS,
         ),
         *restart_steps,
         create_daemon_identity_step(

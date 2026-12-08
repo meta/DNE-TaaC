@@ -324,17 +324,16 @@ class Ebb01RestartMatrixTest(unittest.TestCase):
             self.assertTrue(identity, stage_id)
             for params in identity:
                 self.assertTrue(params["observe_resources"], stage_id)
+                self.assertEqual(["FibAgentBgp"], params["rss_after_resource_recovery"])
+                self.assertEqual(900.0, params["resource_recovery_seconds"])
                 if params["action"] == "verify":
                     self.assertEqual(2, params["resource_max_delta"])
                     self.assertEqual(180.0, params["resource_observe_seconds"])
-                    self.assertEqual(
-                        ["FibAgentBgp"], params["rss_after_resource_recovery"]
-                    )
-                    self.assertEqual(900.0, params["resource_recovery_seconds"])
 
     def test_deferred_memory_read_needs_a_long_enough_observation(self) -> None:
         for action, observe, recovery_seconds in (
-            ("record", True, 900.0),
+            ("record", False, 900.0),
+            ("record", True, 0.0),
             ("verify", False, 900.0),
             ("verify", True, 60.0),
         ):

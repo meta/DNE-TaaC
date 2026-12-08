@@ -23,6 +23,9 @@ that the memory never stopped moving within the settle limit, and one with
 hardware-table counters recovered from the restart. One with
 ``fib_churn_baseline_missing`` gets a note that no counters were recorded
 before the restart, so it was read once they held steady, or at the budget.
+One with ``recovered_by`` ``steady`` gets a note that the counters settled
+at values other than the record, and one with ``baseline_steady`` False a note
+that the baseline was taken while the counters were still changing.
 """
 
 import typing as t
@@ -77,6 +80,16 @@ class RssDeltaHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckIn])
             )
         elif summary.get("fib_churn_settled") is False:
             detail += f" [NHG/hardware counters had not recovered after {wait:.0f}s]"
+        elif summary.get("recovered_by") == "steady":
+            detail += (
+                " [NHG/hardware counters settled at values other than the record "
+                f"after {wait:.0f}s]"
+            )
+        if summary.get("baseline_steady") is False:
+            detail += (
+                " [baseline recorded with the NHG/hardware counters still changing "
+                f"after {float(summary.get('baseline_wait_seconds', 0)):.0f}s]"
+            )
         return detail
 
     async def _run(

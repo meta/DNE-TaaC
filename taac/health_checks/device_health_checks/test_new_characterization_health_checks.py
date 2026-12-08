@@ -264,6 +264,46 @@ class RssDeltaHealthCheckRunTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("after 0s", result.message or "")
 
+    async def test_recovery_at_other_steady_values_is_noted(self) -> None:
+        result = await self._run(
+            {
+                "summary": {
+                    **_summary(),
+                    "fib_churn_settled": True,
+                    "recovered_by": "steady",
+                    "fib_churn_wait_seconds": 590.0,
+                },
+                "max_growth_pct": 15.0,
+            }
+        )
+        self.assertIn(
+            "[NHG/hardware counters settled at values other than the record "
+            "after 590s]",
+            result.message or "",
+        )
+
+    async def test_unsteady_baseline_is_noted(self) -> None:
+        result = await self._run(
+            {
+                "summary": {
+                    **_summary(),
+                    "fib_churn_settled": True,
+                    "recovered_by": "baseline",
+                    "fib_churn_wait_seconds": 300.0,
+                    "baseline_was_churning": True,
+                    "baseline_steady": False,
+                    "baseline_wait_seconds": 900.0,
+                },
+                "max_growth_pct": 15.0,
+            }
+        )
+        self.assertIn(
+            "[baseline recorded with the NHG/hardware counters still changing "
+            "after 900s]",
+            result.message or "",
+        )
+        self.assertNotIn("settled at values other", result.message or "")
+
 
 class RssDeltaFactoryTest(unittest.TestCase):
     def test_restart_params_reach_the_check(self) -> None:

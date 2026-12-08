@@ -3629,6 +3629,10 @@ class Ixia:
                     endpoint.network_group_index
                 ]
                 return network_group_index.network_group
+        else:
+            # Fail-closed on future TrafficType values: implicit None
+            # would violate the declared return type downstream.
+            raise ValueError(f"Unsupported traffic type: {traffic_type}")
 
     def configure_frame_size(
         self, config_element: "ConfigElement", frame_size: ixia_types.FrameSize

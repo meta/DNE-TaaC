@@ -3179,6 +3179,7 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
     restoration_stage_prefix_count: int | None = None,
     ixia_apply_timeout_seconds: int | None = None,
     ixia_operation_timeout_seconds: int | None = None,
+    entry_stage_prefix_count: int | None = None,
     enable_update_group: bool = True,
     exclude_bgp_mon: bool = True,
     bgp_mon_parent_network: str | None = None,
@@ -3206,6 +3207,9 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
             or None for the step default.
         ixia_operation_timeout_seconds: Bound for one whole IXIA epoch
             operation, or None for the step default.
+        entry_stage_prefix_count: When set, move the first epoch away from the
+            baseline this many prefixes per AFI at a time, for the same
+            FecLevel2 reason as `restoration_stage_prefix_count`.
     """
     target_prefix_counts = tuple(
         items.get("target_prefix_count") for items in ixia_items_by_afi.values()
@@ -3321,6 +3325,7 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
                     ),
                     ixia_apply_timeout_seconds=ixia_apply_timeout_seconds,
                     ixia_operation_timeout_seconds=ixia_operation_timeout_seconds,
+                    entry_stage_prefix_count=entry_stage_prefix_count,
                 ),
                 create_steps_stage(
                     steps=[

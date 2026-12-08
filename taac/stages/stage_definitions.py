@@ -2105,6 +2105,7 @@ def create_bgp_nhg_random_storm_stage(
     fibagent_restart_after_epoch: int | None = None,
     ixia_apply_timeout_seconds: int | None = None,
     ixia_operation_timeout_seconds: int | None = None,
+    entry_stage_prefix_count: int | None = None,
 ) -> Stage:
     """Create C16 as one failure-safe, topology-bound random-storm step."""
     return Stage(
@@ -2140,6 +2141,7 @@ def create_bgp_nhg_random_storm_stage(
                 fibagent_restart_after_epoch=fibagent_restart_after_epoch,
                 ixia_apply_timeout_seconds=ixia_apply_timeout_seconds,
                 ixia_operation_timeout_seconds=ixia_operation_timeout_seconds,
+                entry_stage_prefix_count=entry_stage_prefix_count,
             )
         ]
     )

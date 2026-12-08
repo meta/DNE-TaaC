@@ -172,6 +172,9 @@ class EbbScaleProfile:
             CICD-EBB-16 IXIA epoch operation, or None to keep the step default.
             Set it together with `nhg_storm_ixia_apply_timeout_seconds`, and
             larger than it.
+        nhg_storm_entry_stage_prefix_count: Prefixes per AFI the CICD-EBB-16
+            first epoch moves away from the baseline at a time, or None to move
+            them all at once.
         drain_convergence_quiescence_seconds: Stability floor the
             plane drain/undrain convergence poll requires before declaring
             reconvergence. FY26 keeps the historical 30s; FY27 resolves a
@@ -228,6 +231,7 @@ class EbbScaleProfile:
     route_oscillation_advertise_threshold_seconds: int | None = None
     nhg_storm_ixia_apply_timeout_seconds: int | None = None
     nhg_storm_ixia_operation_timeout_seconds: int | None = None
+    nhg_storm_entry_stage_prefix_count: int | None = None
     drain_convergence_quiescence_seconds: int = 30
     restart_reactivate_device_groups: bool = False
     restart_cycle_device_groups: bool = False
@@ -270,6 +274,12 @@ class EbbScaleProfile:
                 minimum=1,
             )
         self._validate_nhg_storm_ixia_budgets()
+        if self.nhg_storm_entry_stage_prefix_count is not None:
+            _require_count(
+                "nhg_storm_entry_stage_prefix_count",
+                self.nhg_storm_entry_stage_prefix_count,
+                minimum=1,
+            )
         _require_count(
             "openr_injection_headroom", self.openr_injection_headroom, minimum=0
         )
@@ -404,6 +414,13 @@ EBB_FY27_SCALE = EbbScaleProfile(
     # rounded up to 60s.
     nhg_storm_ixia_apply_timeout_seconds=360,
     nhg_storm_ixia_operation_timeout_seconds=540,
+    # Leaving the 140-wide FY27 baseline in one break let FibAgentBgp hold 997
+    # wide intermediate NHGs in use (R337). At about 115 FecLevel2 entries
+    # each, FecLevel2 (104,856) filled at 879 programmed and left 118 routed
+    # NHGs out of hardware. 150 prefixes per AFI is the window staged
+    # restoration already uses: at most 300 wide NHGs in flight, about 42,000
+    # entries.
+    nhg_storm_entry_stage_prefix_count=150,
     # EBB-14 at FY27 full scale certified at most 21.698s of per-peer RIB
     # stability against the historical 30s floor (25 complete 1,880-peer
     # maps, 19 adjacent changes over the 600s window), with exact

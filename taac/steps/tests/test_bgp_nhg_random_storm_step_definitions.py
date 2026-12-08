@@ -71,6 +71,21 @@ class BgpNhgRandomStormStepDefinitionsTest(unittest.TestCase):
                 ):
                     self._step(**budgets)
 
+    def test_entry_stage_prefix_count_is_serialized_only_when_set(self) -> None:
+        self.assertNotIn("entry_stage_prefix_count", _params(self._step()))
+        self.assertEqual(
+            150,
+            _params(self._step(entry_stage_prefix_count=150))[
+                "entry_stage_prefix_count"
+            ],
+        )
+        for value in (0, True, 1.5):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(
+                    ValueError, "entry_stage_prefix_count must be a positive integer"
+                ):
+                    self._step(entry_stage_prefix_count=value)
+
     def test_epoch_budget_must_exceed_the_apply_budget(self) -> None:
         with self.assertRaisesRegex(
             ValueError,

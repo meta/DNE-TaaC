@@ -2785,10 +2785,18 @@ class Ebb16Fy27ContractTest(unittest.TestCase):
         self.assertEqual(360, storm["ixia_apply_timeout_seconds"])
         self.assertEqual(540, storm["ixia_operation_timeout_seconds"])
 
+    def test_fy27_storm_stages_its_first_epoch_like_its_restoration(self) -> None:
+        storm = self._storm_params(EBB_FY27_SCALE)
+        self.assertEqual(150, storm["entry_stage_prefix_count"])
+        self.assertEqual(
+            storm["restoration_stage_prefix_count"], storm["entry_stage_prefix_count"]
+        )
+
     def test_fy26_storm_keeps_the_step_default_ixia_budgets(self) -> None:
         storm = self._storm_params(None)
         self.assertNotIn("ixia_apply_timeout_seconds", storm)
         self.assertNotIn("ixia_operation_timeout_seconds", storm)
+        self.assertNotIn("entry_stage_prefix_count", storm)
 
     def test_fy26_membership_floor_and_sessions_are_unchanged(self) -> None:
         kwargs = self._storm_kwargs(None)

@@ -1466,6 +1466,7 @@ def create_bgp_nhg_random_storm_step(
     fibagent_restart_after_epoch: int | None = None,
     ixia_apply_timeout_seconds: int | None = None,
     ixia_operation_timeout_seconds: int | None = None,
+    entry_stage_prefix_count: int | None = None,
     description: str | None = None,
 ) -> Step:
     """Create the topology-bound CICD-EBB-16 peer-by-prefix random storm.
@@ -1473,6 +1474,9 @@ def create_bgp_nhg_random_storm_step(
     `ixia_apply_timeout_seconds` bounds one accepted IXIA ApplyOnTheFly, and
     `ixia_operation_timeout_seconds` bounds one whole IXIA epoch operation.
     Leave them None to keep the step's defaults.
+
+    `entry_stage_prefix_count`, when set, moves the first epoch away from the
+    baseline this many prefixes per peer at a time instead of all at once.
     """
     if not hostname:
         raise ValueError("hostname must be non-empty")
@@ -1578,6 +1582,14 @@ def create_bgp_nhg_random_storm_step(
                 "epoch_count"
             )
         staged_restore["fibagent_restart_after_epoch"] = fibagent_restart_after_epoch
+    if entry_stage_prefix_count is not None:
+        if (
+            isinstance(entry_stage_prefix_count, bool)
+            or not isinstance(entry_stage_prefix_count, int)
+            or entry_stage_prefix_count <= 0
+        ):
+            raise ValueError("entry_stage_prefix_count must be a positive integer")
+        staged_restore["entry_stage_prefix_count"] = entry_stage_prefix_count
     ixia_budgets = {
         key: value
         for key, value in (

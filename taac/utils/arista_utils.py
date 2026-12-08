@@ -20,7 +20,13 @@ ARISTA_FILE_TRANSFER_CHUNK_SIZE = 30000
 ARISTA_FILE_TRANSFER_MAX_RETRIES = 3
 AGENT_LOGS_PATH = "/var/log/agents"
 ARCHIVED_AGENT_LOGS_PATH = "/mnt/flash/archive/current/var/log/agents"
-_ARCHIVED_LOG_ROTATION_EPOCH_RE = re.compile(r"_(\d{10})\.gz$")
+# EOS also saves agent-log rotations in per-snapshot archive directories:
+#   /mnt/flash/persistent/archive/saved_archive.<timestamp>.dir/var/log/agents/
+PERSISTENT_ARCHIVE_ROOT = "/mnt/flash/persistent/archive"
+_SNAPSHOT_AGENT_LOGS_DIR_RE = re.compile(
+    re.escape(PERSISTENT_ARCHIVE_ROOT) + r"/saved_archive\.[^/]+\.dir/var/log/agents"
+)
+_ARCHIVED_LOG_ROTATION_EPOCH_RE = re.compile(r"_(\d{10})\.(?:gz|rot)$")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # Sentinels that bracket the real payload of a privileged-shell read.
 #
@@ -43,6 +49,7 @@ _OUTPUT_BEGIN_MARKER = "__TAAC_SHELL_OUTPUT_BEGIN__"
 _OUTPUT_END_MARKER = "__TAAC_SHELL_OUTPUT_END__"
 _LIVE_LOG_PRESENT_MARKER = "__TAAC_LIVE_LOG_PRESENT__"
 _LIVE_LOG_TRUNCATED_MARKER = "__TAAC_LIVE_LOG_TRUNCATED__"
+_ROTATION_READ_STATUS_MARKER = "__TAAC_ROTATION_READ_STATUS__:"
 # Passes whole lines until they would exceed ``max`` bytes, then marks the cut.
 _LIVE_LOG_BUDGET_AWK = (
     "{ n += length($0) + 1; if (n > max) { print marker; exit } print }"
@@ -245,6 +252,156 @@ async def get_archived_agent_logs(
     return result
 
 
+def agent_log_rotation_locations() -> tuple[str, ...]:
+    """Where `find_agent_log_rotations` looks, for diagnostics."""
+    return (
+        AGENT_LOGS_PATH,
+        ARCHIVED_AGENT_LOGS_PATH,
+        f"{PERSISTENT_ARCHIVE_ROOT}/saved_archive.*.dir/var/log/agents",
+    )
+
+
+async def find_agent_log_rotations(
+    driver: t.Any,
+    daemon_name: str,
+    pid: str,
+    *,
+    start_time: Optional[int] = None,
+    end_time: Optional[int] = None,
+) -> List[str]:
+    """Find the rotations of one agent's live log for one PID.
+
+    A rotated live log leaves `AGENT_LOGS_PATH`. Its rotation can be under a
+    rotated name in `AGENT_LOGS_PATH`, in the current archive, or in a saved
+    snapshot under `PERSISTENT_ARCHIVE_ROOT`, gzip-compressed or not. Unlike
+    `get_archived_agent_logs`, this returns the files themselves, so a caller
+    can tell "no rotation exists" apart from "no line matched".
+
+    Only `<log name>.<suffix>` names match, so PID 1234 never selects the logs
+    of PID 12345. A rotation saved in several places is returned once. With a
+    window, rotations stamped with an epoch are selected as in
+    `get_archived_agent_logs`; unstamped ones are kept and filtered on read.
+    """
+    log_name = get_agent_log_file(daemon_name, pid).rsplit("/", 1)[-1]
+    roots = " ".join(
+        shlex.quote(root)
+        for root in (AGENT_LOGS_PATH, ARCHIVED_AGENT_LOGS_PATH, PERSISTENT_ARCHIVE_ROOT)
+    )
+    find_cmd = _wrap_in_privileged_shell(
+        f"find {roots} -maxdepth 5 -type f -name {shlex.quote(log_name + '.*')} "
+        "2>/dev/null"
+    )
+    output = await driver.async_execute_show_or_configure_cmd_on_shell(find_cmd)
+    listed = _extract_marked_output(output, f"{log_name} rotations")
+    rotations: dict[str, str] = {}
+    for path in sorted(line.strip() for line in listed.splitlines()):
+        directory, _, name = path.rpartition("/")
+        if not name.startswith(f"{log_name}.") or not (
+            directory in (AGENT_LOGS_PATH, ARCHIVED_AGENT_LOGS_PATH)
+            or _SNAPSHOT_AGENT_LOGS_DIR_RE.fullmatch(directory)
+        ):
+            continue
+        rotations.setdefault(name, path)
+    stamped = [
+        path
+        for path in rotations.values()
+        if _get_archived_log_rotation_epoch(path) is not None
+    ]
+    unstamped = [path for path in rotations.values() if path not in stamped]
+    selected = (
+        _select_archived_agent_logs(stamped, start_time=start_time, end_time=end_time)
+        + unstamped
+    )
+    logger.info(
+        f"[ARISTA_UTILS] Found {len(rotations)} rotation(s) of {log_name}; "
+        f"selected {len(selected)} for the requested window: {selected}"
+    )
+    return selected
+
+
+async def read_agent_log_rotations(
+    driver: t.Any,
+    rotations: t.Sequence[str],
+    *,
+    start_time: Optional[int] = None,
+    end_time: Optional[int] = None,
+    matching_literal: Optional[str] = None,
+    max_bytes: int = LIVE_AGENT_LOG_MAX_BYTES,
+) -> str:
+    """Read rotations, filtered on the device by window and literal.
+
+    An empty result means every rotation was read in full and nothing in it
+    matched. Together the reads return at most ``max_bytes``.
+
+    Raises:
+        RotatedAgentLogUnreadableError: A rotation was gone when read, e.g.
+            moved or compressed after it was found, or could not be read in
+            full.
+        AgentLogTooLargeError: More than ``max_bytes`` remain after filtering.
+    """
+    contents = []
+    remaining = max_bytes
+    for rotation in rotations:
+        read_cmd = _build_rotation_read_cmd(
+            rotation,
+            start_time=start_time,
+            end_time=end_time,
+            matching_literal=matching_literal,
+            max_bytes=remaining,
+        )
+        try:
+            output = await driver.async_execute_show_or_configure_cmd_on_shell(read_cmd)
+            reply = _extract_marked_output(output, rotation)
+        except Exception as e:
+            raise ArchivedLogError(
+                f"[ARISTA_UTILS] Failed to read rotated log {rotation}: {e}"
+            ) from e
+        content = _parse_rotation_read(
+            reply,
+            rotation,
+            start_time=start_time,
+            end_time=end_time,
+            matching_literal=matching_literal,
+            max_bytes=max_bytes,
+        )
+        if content:
+            contents.append(content)
+            remaining -= len(content.encode("utf-8", errors="surrogateescape")) + 1
+    return "\n".join(contents)
+
+
+def _parse_rotation_read(
+    reply: str,
+    rotation: str,
+    *,
+    start_time: Optional[int],
+    end_time: Optional[int],
+    matching_literal: Optional[str],
+    max_bytes: int,
+) -> str:
+    present, _, rest = reply.partition("\n")
+    if present.strip() != _LIVE_LOG_PRESENT_MARKER:
+        raise RotatedAgentLogUnreadableError(f"{rotation} is no longer present")
+    content, _, status_line = rest.rpartition("\n")
+    if not status_line.startswith(_ROTATION_READ_STATUS_MARKER):
+        raise RotatedAgentLogUnreadableError(
+            f"{rotation} could not be read in full (no read status)"
+        )
+    if content.rpartition("\n")[2].strip() == _LIVE_LOG_TRUNCATED_MARKER:
+        window = log_parsing_utils.format_time_range(start_time, end_time)
+        raise AgentLogTooLargeError(
+            f"{rotation}: more than {max_bytes} bytes of rotated logs remain after "
+            f"filtering on the device{window or ' (no time window)'} with literal "
+            f"{matching_literal!r}; too large to read over FCR"
+        )
+    status = status_line.removeprefix(_ROTATION_READ_STATUS_MARKER).strip()
+    if status != "0":
+        raise RotatedAgentLogUnreadableError(
+            f"{rotation} could not be read in full (read exit status {status or 'missing'})"
+        )
+    return content
+
+
 def _get_archived_log_rotation_epoch(archived_file: str) -> Optional[int]:
     match = _ARCHIVED_LOG_ROTATION_EPOCH_RE.search(archived_file)
     return int(match.group(1)) if match else None
@@ -354,6 +511,33 @@ def _build_archived_log_read_cmd(
     if matching_literal is not None:
         payload += " || true"
     return _wrap_in_privileged_shell(payload)
+
+
+def _build_rotation_read_cmd(
+    rotation: str,
+    *,
+    start_time: Optional[int],
+    end_time: Optional[int],
+    matching_literal: Optional[str],
+    max_bytes: int,
+) -> str:
+    quoted_file = shlex.quote(rotation)
+    source = "gzip -cd" if rotation.endswith(".gz") else "cat"
+    pipeline = _build_log_filter_pipeline(
+        f"{source} -- {quoted_file} 2>/dev/null",
+        start_time=start_time,
+        end_time=end_time,
+        matching_literal=matching_literal,
+    )
+    # PIPESTATUS[0] is the reader's own status: a rotation moved or truncated
+    # after `test -f` must not read as an empty, matchless log.
+    return _wrap_in_privileged_shell(
+        f"if test -f {quoted_file}; then echo {_LIVE_LOG_PRESENT_MARKER}; "
+        f"{pipeline} | LC_ALL=C awk -v max={max(max_bytes, 0)} "
+        f"-v marker={_LIVE_LOG_TRUNCATED_MARKER} "
+        f"{shlex.quote(_LIVE_LOG_BUDGET_AWK)}; "
+        f'echo "{_ROTATION_READ_STATUS_MARKER}${{PIPESTATUS[0]}}"; fi'
+    )
 
 
 def _build_live_log_read_cmd(
@@ -618,6 +802,10 @@ class ArchivedLogError(Exception):
 
 class AgentLogTooLargeError(Exception):
     """An agent log still exceeds one FCR read after filtering on the device."""
+
+
+class RotatedAgentLogUnreadableError(Exception):
+    """A rotation found on the device could not be read in full."""
 
 
 def parse_daemon_output(daemon_name: str, output: str) -> DaemonStatus:

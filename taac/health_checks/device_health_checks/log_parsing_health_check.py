@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 # pyre-unsafe
+import asyncio
 import math
 import re
 import time
@@ -32,6 +33,10 @@ _EOS_LOG_MNEMONIC_RE = re.compile(
     re.IGNORECASE,
 )
 _EOS_RESOURCE_STATE_SUFFIX_RE = re.compile(r"_(?:FULL|NORMAL)$", re.IGNORECASE)
+# EOS can move a rotated live agent log into an archive a little after the
+# rotation, so a missing live log gets a bounded wait for its rotation.
+_ROTATION_LOOKUP_ATTEMPTS = 4
+_ROTATION_LOOKUP_INTERVAL_SECONDS = 20.0
 _RESOURCE_ACCOUNTANT_GREP_PATTERN = (
     "Total (NDP|ARP|l2|unified neighbor) entries in new switchState: "
     "[0-9]+ exceeds the limit: [0-9]+|"
@@ -354,7 +359,6 @@ class LogParsingHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckIn
         log_file = arista_utils.get_agent_log_file(agent_name, pid)
         self.logger.info(f"[LOG_PARSING] Getting log content from: {log_file}")
         matching_literal = self._get_matching_literal(params)
-        live_log_found = True
         try:
             live_content = await arista_utils.read_live_agent_log(
                 self.driver,
@@ -364,10 +368,11 @@ class LogParsingHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckIn
                 matching_literal=matching_literal,
             )
         except FileNotFoundError:
-            live_log_found = False
-            live_content = ""
             self.logger.info(
                 f"[LOG_PARSING] Live agent log is no longer present: {log_file}"
+            )
+            return await self._check_rotated_agent_log(
+                agent_name, pid, log_file, params, matching_literal
             )
 
         archived_content = await arista_utils.get_archived_agent_logs(
@@ -376,13 +381,8 @@ class LogParsingHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckIn
             pid,
             start_time=params["start_time"],
             end_time=params["end_time"],
-            matching_literal=matching_literal if live_log_found else None,
+            matching_literal=matching_literal,
         )
-        if not live_log_found and not archived_content:
-            return hc_types.HealthCheckResult(
-                status=hc_types.HealthCheckStatus.ERROR,
-                message=(f"No live or archived {agent_name} logs found for PID {pid}"),
-            )
 
         log_content = "\n".join(
             content for content in (live_content, archived_content) if content
@@ -390,6 +390,69 @@ class LogParsingHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckIn
         log_content = self._filter_log_content_with_time_filter(log_content, params)
 
         return self._check_log_content(log_content, params, agent_name)
+
+    async def _check_rotated_agent_log(
+        self,
+        agent_name: str,
+        pid: str,
+        log_file: str,
+        params: t.Dict[str, t.Any],
+        matching_literal: t.Optional[str],
+    ) -> hc_types.HealthCheckResult:
+        """Check a running agent whose live log was rotated away.
+
+        Rotations are found before they are read and each read must prove it
+        read the whole file, so an empty filtered read means no line matched.
+        A rotation that is missing, or that moved before it was read, is looked
+        up again; it is never treated as a clean log.
+        """
+        problem = "no rotation of it was found"
+        for attempt in range(1, _ROTATION_LOOKUP_ATTEMPTS + 1):
+            if attempt > 1:
+                self.logger.info(
+                    f"[LOG_PARSING] {log_file}: {problem} (attempt "
+                    f"{attempt - 1}/{_ROTATION_LOOKUP_ATTEMPTS}); retrying in "
+                    f"{_ROTATION_LOOKUP_INTERVAL_SECONDS:g}s"
+                )
+                await asyncio.sleep(_ROTATION_LOOKUP_INTERVAL_SECONDS)
+            rotations = await arista_utils.find_agent_log_rotations(
+                self.driver,
+                agent_name,
+                pid,
+                start_time=params["start_time"],
+                end_time=params["end_time"],
+            )
+            if not rotations:
+                problem = "no rotation of it was found"
+                continue
+            self.logger.info(
+                f"[LOG_PARSING] Reading {len(rotations)} rotation(s) of {log_file}"
+            )
+            try:
+                rotated_content = await arista_utils.read_agent_log_rotations(
+                    self.driver,
+                    rotations,
+                    start_time=params["start_time"],
+                    end_time=params["end_time"],
+                    matching_literal=matching_literal,
+                )
+            except arista_utils.RotatedAgentLogUnreadableError as error:
+                problem = f"its rotation could not be read ({error})"
+                continue
+            log_content = self._filter_log_content_with_time_filter(
+                rotated_content, params
+            )
+            return self._check_log_content(log_content, params, agent_name)
+        waited = (_ROTATION_LOOKUP_ATTEMPTS - 1) * _ROTATION_LOOKUP_INTERVAL_SECONDS
+        return hc_types.HealthCheckResult(
+            status=hc_types.HealthCheckStatus.ERROR,
+            message=(
+                f"No live or archived {agent_name} logs found for PID {pid}: "
+                f"{log_file} is gone and {problem}; searched "
+                f"{', '.join(arista_utils.agent_log_rotation_locations())} "
+                f"{_ROTATION_LOOKUP_ATTEMPTS} times over {waited:g}s"
+            ),
+        )
 
     def _get_matching_literal(self, params: t.Dict[str, t.Any]) -> t.Optional[str]:
         pattern = params["include_regex"] or params["exclude_regex"]

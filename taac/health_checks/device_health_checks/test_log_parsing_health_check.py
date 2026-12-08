@@ -4,6 +4,7 @@
 """Unit tests for LogParsingHealthCheck (FBOSS `_run` path)."""
 
 import calendar
+import contextlib
 import json
 import time
 import unittest
@@ -455,20 +456,54 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
         params.update(overrides)
         return params
 
-    async def test_arista_uses_archive_when_live_log_rotated(self):
-        self.read_live.side_effect = FileNotFoundError
-        with (
+    def _patch_rotations(self, *, found, content="", read_effect=None):
+        """Patch the rotated-log lookup and read for a running Bgpcpp PID 13317."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(
             patch.object(
                 log_parsing_health_check_module.arista_utils,
                 "get_daemon_pid",
-                new=AsyncMock(return_value="26775"),
-            ),
+                new=AsyncMock(return_value="13317"),
+            )
+        )
+        find = stack.enter_context(
+            patch.object(
+                log_parsing_health_check_module.arista_utils,
+                "find_agent_log_rotations",
+                new=AsyncMock(side_effect=found),
+            )
+        )
+        read = stack.enter_context(
+            patch.object(
+                log_parsing_health_check_module.arista_utils,
+                "read_agent_log_rotations",
+                new=AsyncMock(return_value=content, side_effect=read_effect),
+            )
+        )
+        archived = stack.enter_context(
             patch.object(
                 log_parsing_health_check_module.arista_utils,
                 "get_archived_agent_logs",
-                new=AsyncMock(return_value="healthy archived BGP log"),
-            ) as archived_logs,
-        ):
+                new=AsyncMock(return_value=""),
+            )
+        )
+        sleep = stack.enter_context(
+            patch.object(
+                log_parsing_health_check_module.asyncio, "sleep", new=AsyncMock()
+            )
+        )
+        return stack, find, read, archived, sleep
+
+    async def test_arista_uses_rotation_when_live_log_rotated(self):
+        self.read_live.side_effect = FileNotFoundError
+        rotation = (
+            "/mnt/flash/archive/current/var/log/agents/"
+            "Bgpcpp-13317.2026-12-06_1796563500.gz"
+        )
+        stack, find, read, archived, sleep = self._patch_rotations(
+            found=[[rotation]], content="healthy archived BGP log"
+        )
+        with stack:
             result = await self.health_check._run_arista(
                 self.device,
                 self.input,
@@ -476,14 +511,54 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status)
-        archived_logs.assert_awaited_once_with(
+        find.assert_awaited_once_with(
             self.health_check.driver,
             "Bgpcpp",
-            "26775",
+            "13317",
             start_time=100,
             end_time=200,
-            matching_literal=None,
         )
+        read.assert_awaited_once_with(
+            self.health_check.driver,
+            [rotation],
+            start_time=100,
+            end_time=200,
+            matching_literal="Memory Limit Reached",
+        )
+        archived.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    async def test_arista_waits_for_a_rotation_that_lands_late(self):
+        """R336 nrqeb008 cold start: live Bgpcpp-13317 gone while PID 13317 ran."""
+        self.read_live.side_effect = FileNotFoundError
+        rotation = "/var/log/agents/Bgpcpp-13317.rot"
+        stack, find, _, _, sleep = self._patch_rotations(found=[[], [], [rotation]])
+        with stack:
+            result = await self.health_check._run_arista(
+                self.device, self.input, self._arista_params()
+            )
+
+        self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status)
+        self.assertIn("excluded by regex", result.message)
+        self.assertEqual(3, find.await_count)
+        self.assertEqual(2, sleep.await_count)
+
+    async def test_arista_exclude_literal_match_in_rotation_fails(self):
+        self.read_live.side_effect = FileNotFoundError
+        stack, _, _, _, _ = self._patch_rotations(
+            found=[["/var/log/agents/Bgpcpp-13317.rot"]],
+            content=(
+                "E1206 13:29:00.000000 13317 MemoryLimitChecker.cpp:150] "
+                "Memory Limit Reached"
+            ),
+        )
+        with stack:
+            result = await self.health_check._run_arista(
+                self.device, self.input, self._arista_params()
+            )
+
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn("Found 1 lines matching exclude regex", result.message)
 
     async def test_arista_combines_live_and_archived_logs(self):
         self.read_live.return_value = "healthy live BGP log"
@@ -537,20 +612,80 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hc_types.HealthCheckStatus.ERROR, result.status)
         self.assertIn("archive transport failed", result.message)
 
-    async def test_arista_archive_error_is_not_hidden_when_live_log_missing(self):
+    async def test_arista_regex_check_over_an_oversized_rotation_is_an_error(self):
         self.read_live.side_effect = FileNotFoundError
-        with (
-            patch.object(
-                log_parsing_health_check_module.arista_utils,
-                "get_daemon_pid",
-                new=AsyncMock(return_value="26775"),
+        stack, _, read, _, _ = self._patch_rotations(
+            found=[["/var/log/agents/Bgpcpp-13317.rot"]],
+            read_effect=log_parsing_health_check_module.arista_utils.AgentLogTooLargeError(
+                "/var/log/agents/Bgpcpp-13317.rot: more than 67108864 bytes of "
+                "rotated logs remain after filtering on the device; too large to "
+                "read over FCR"
             ),
-            patch.object(
-                log_parsing_health_check_module.arista_utils,
-                "get_archived_agent_logs",
-                new=AsyncMock(side_effect=RuntimeError("archive read failed")),
+        )
+        with stack:
+            result = await self.health_check._run_arista(
+                self.device,
+                self.input,
+                self._arista_params(exclude_regex="Memory.*Reached"),
+            )
+
+        self.assertEqual(hc_types.HealthCheckStatus.ERROR, result.status)
+        self.assertIn("too large to read over FCR", result.message)
+        self.assertIsNone(read.await_args.kwargs["matching_literal"])
+
+    async def test_arista_rotation_gone_before_every_read_never_passes(self):
+        self.read_live.side_effect = FileNotFoundError
+        rotation = "/var/log/agents/Bgpcpp-13317.rot"
+        stack, find, read, _, sleep = self._patch_rotations(
+            found=[[rotation]] * 4,
+            read_effect=log_parsing_health_check_module.arista_utils.RotatedAgentLogUnreadableError(
+                f"{rotation} is no longer present"
             ),
-        ):
+        )
+        with stack:
+            result = await self.health_check._run_arista(
+                self.device, self.input, self._arista_params()
+            )
+
+        self.assertEqual(hc_types.HealthCheckStatus.ERROR, result.status)
+        self.assertIn("could not be read", result.message)
+        self.assertIn(f"{rotation} is no longer present", result.message)
+        self.assertEqual(4, find.await_count)
+        self.assertEqual(4, read.await_count)
+        self.assertEqual(3, sleep.await_count)
+
+    async def test_arista_rotation_moved_before_the_read_is_found_again(self):
+        self.read_live.side_effect = FileNotFoundError
+        moved = "/var/log/agents/Bgpcpp-13317.rot"
+        archived = (
+            "/mnt/flash/archive/current/var/log/agents/"
+            "Bgpcpp-13317.2026-12-06_1796563500.gz"
+        )
+        stack, find, read, _, sleep = self._patch_rotations(
+            found=[[moved], [archived]],
+            read_effect=[
+                log_parsing_health_check_module.arista_utils.RotatedAgentLogUnreadableError(
+                    f"{moved} is no longer present"
+                ),
+                "",
+            ],
+        )
+        with stack:
+            result = await self.health_check._run_arista(
+                self.device, self.input, self._arista_params()
+            )
+
+        self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status)
+        self.assertEqual([archived], read.await_args.args[1])
+        self.assertEqual(2, find.await_count)
+        self.assertEqual(1, sleep.await_count)
+
+    async def test_arista_rotation_lookup_error_is_not_hidden(self):
+        self.read_live.side_effect = FileNotFoundError
+        stack, _, _, _, _ = self._patch_rotations(
+            found=RuntimeError("archive read failed")
+        )
+        with stack:
             result = await self.health_check._run_arista(
                 self.device, self.input, self._arista_params()
             )
@@ -560,24 +695,20 @@ class LogParsingHealthCheckTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_arista_errors_when_live_and_archived_logs_are_missing(self):
         self.read_live.side_effect = FileNotFoundError
-        with (
-            patch.object(
-                log_parsing_health_check_module.arista_utils,
-                "get_daemon_pid",
-                new=AsyncMock(return_value="26775"),
-            ),
-            patch.object(
-                log_parsing_health_check_module.arista_utils,
-                "get_archived_agent_logs",
-                new=AsyncMock(return_value=""),
-            ),
-        ):
+        stack, find, read, _, sleep = self._patch_rotations(found=[[], [], [], []])
+        with stack:
             result = await self.health_check._run_arista(
                 self.device, self.input, self._arista_params()
             )
 
         self.assertEqual(hc_types.HealthCheckStatus.ERROR, result.status)
-        self.assertIn("No live or archived Bgpcpp logs", result.message)
+        self.assertIn(
+            "No live or archived Bgpcpp logs found for PID 13317", result.message
+        )
+        self.assertIn("/mnt/flash/persistent/archive", result.message)
+        self.assertEqual(4, find.await_count)
+        self.assertEqual(3, sleep.await_count)
+        read.assert_not_awaited()
 
     async def _run_arista_agent_check(self, **overrides):
         with (

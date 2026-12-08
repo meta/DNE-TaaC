@@ -50,6 +50,59 @@ __all__ = [
     "get_openr_scale_physical_link_flap_playbook",
 ]
 
+# Link-flap checks that run while the injector must still be serving retry on
+# a fixed 2-second spacing, so each one's retry budget is bounded (40 s).
+_LINK_FLAP_CHECK_RETRY_COUNT = 20
+_LINK_FLAP_CHECK_RETRY_DELAY_SECONDS = 2.0
+_LINK_FLAP_CHECK_RETRY_DELAY_MULTIPLIER = 1.0
+# `openr_scale_performance` validate waits up to its default
+# `publication_timeout_seconds` for a fresh counter publication.
+_PERFORMANCE_PUBLICATION_TIMEOUT_SECONDS = 30
+# `create_openr_scale_kvstore_state_step` defaults to 6 retries, 5 s apart.
+_KVSTORE_STATE_RETRY_SLEEP_SECONDS = 6 * 5
+# Device time inside the injector window that the budgets above do not cover:
+# two interface commands (at most 4 s each), up to 84 health-check attempts (at
+# most 1.3 s each), the performance counter reads, and the KvStore state reads
+# (at most 39 s for the whole step), as observed on R330-R337.
+_LINK_FLAP_EXECUTION_ALLOWANCE_SECONDS = 180
+
+
+def _retry_sleep_seconds(
+    retry_count: int, retry_delay_seconds: float, retry_delay_multiplier: float
+) -> float:
+    """Total sleep of `AbstractHealthCheck`'s retry schedule."""
+    return sum(
+        retry_delay_seconds * retry_delay_multiplier**attempt
+        for attempt in range(retry_count)
+    )
+
+
+def _link_flap_injector_window_seconds(
+    injection_ready_timeout_sec: int,
+    decision_settle_seconds: int,
+    link_down_hold_seconds: int,
+) -> float:
+    """Upper bound on the time the link flap needs the injector to keep serving.
+
+    Counts from injector launch, through the readiness wait, the settle, both
+    brackets with their four LAG/Spark checks and counter publications, the
+    hold, and the final KvStore state validation.
+    """
+    return (
+        injection_ready_timeout_sec
+        + decision_settle_seconds
+        + link_down_hold_seconds
+        + 4
+        * _retry_sleep_seconds(
+            _LINK_FLAP_CHECK_RETRY_COUNT,
+            _LINK_FLAP_CHECK_RETRY_DELAY_SECONDS,
+            _LINK_FLAP_CHECK_RETRY_DELAY_MULTIPLIER,
+        )
+        + 2 * _PERFORMANCE_PUBLICATION_TIMEOUT_SECONDS
+        + _KVSTORE_STATE_RETRY_SLEEP_SECONDS
+        + _LINK_FLAP_EXECUTION_ALLOWANCE_SECONDS
+    )
+
 
 def get_openr_scale_kvstore_injection_playbook(
     helper_name: str,
@@ -497,8 +550,28 @@ def get_openr_scale_physical_link_flap_playbook(
     injection_run_duration_sec: int = 900,
     injection_ready_timeout_sec: int = 90,
     link_down_hold_seconds: int = 305,
+    decision_settle_seconds: int = 30,
 ) -> Playbook:
-    """Run one physical port-channel down/up cycle under injected BBF scale."""
+    """Run one physical port-channel down/up cycle under injected BBF scale.
+
+    Args:
+        decision_settle_seconds: wait between the injector's readiness barrier
+            and the link-down bracket. The readiness barrier proves only that
+            KvStore received the fabric; Decision is still processing it, and a
+            link-down event queued behind that work inflates
+            ``decision.linkstate.down.propagation_time_ms``.
+    """
+    if decision_settle_seconds <= 0:
+        raise ValueError("decision_settle_seconds must be positive")
+    injector_window = _link_flap_injector_window_seconds(
+        injection_ready_timeout_sec, decision_settle_seconds, link_down_hold_seconds
+    )
+    if injector_window >= injection_run_duration_sec:
+        raise ValueError(
+            f"the link flap can need the injector for {injector_window:g}s, which "
+            f"is not shorter than injection_run_duration_sec "
+            f"({injection_run_duration_sec}s)"
+        )
     spark_baseline = create_openr_spark_neighbor_check(
         expected_neighbor_count=2,
         check_scope=hc_types.Scope.TOPOLOGY,
@@ -508,9 +581,22 @@ def get_openr_scale_physical_link_flap_playbook(
     spark_degraded = create_openr_spark_neighbor_check(
         expected_neighbor_count=1,
         check_scope=hc_types.Scope.TOPOLOGY,
-        retry_count=20,
-        retry_delay_seconds=2,
+        retry_count=_LINK_FLAP_CHECK_RETRY_COUNT,
+        retry_delay_seconds=_LINK_FLAP_CHECK_RETRY_DELAY_SECONDS,
+        retry_delay_multiplier=_LINK_FLAP_CHECK_RETRY_DELAY_MULTIPLIER,
     )
+    spark_restored = create_openr_spark_neighbor_check(
+        expected_neighbor_count=2,
+        check_scope=hc_types.Scope.TOPOLOGY,
+        retry_count=_LINK_FLAP_CHECK_RETRY_COUNT,
+        retry_delay_seconds=_LINK_FLAP_CHECK_RETRY_DELAY_SECONDS,
+        retry_delay_multiplier=_LINK_FLAP_CHECK_RETRY_DELAY_MULTIPLIER,
+    )
+    lag_retry = {
+        "retry_count": _LINK_FLAP_CHECK_RETRY_COUNT,
+        "retry_delay_seconds": _LINK_FLAP_CHECK_RETRY_DELAY_SECONDS,
+        "retry_delay_multiplier": _LINK_FLAP_CHECK_RETRY_DELAY_MULTIPLIER,
+    }
     port_channel_names = {
         helper_name: [test_port_channel],
         dut_name: [test_port_channel],
@@ -519,8 +605,7 @@ def get_openr_scale_physical_link_flap_playbook(
         json_params={
             "port_channel_names": port_channel_names,
             "expected_up": False,
-            "retry_count": 20,
-            "retry_delay_seconds": 2,
+            **lag_retry,
         },
         check_scope=hc_types.Scope.TOPOLOGY,
     )
@@ -528,8 +613,7 @@ def get_openr_scale_physical_link_flap_playbook(
         json_params={
             "port_channel_names": port_channel_names,
             "expected_up": True,
-            "retry_count": 20,
-            "retry_delay_seconds": 2,
+            **lag_retry,
         },
         check_scope=hc_types.Scope.TOPOLOGY,
     )
@@ -575,6 +659,14 @@ def get_openr_scale_physical_link_flap_playbook(
                         background_log_path=scale_tester_log_path,
                         background_ready_timeout_sec=injection_ready_timeout_sec,
                         jq_var_prefix="openr_scale_link_flap",
+                    ),
+                    create_longevity_step(
+                        duration=decision_settle_seconds,
+                        description=(
+                            f"Let {dut_name} Decision finish the injected fabric "
+                            "before the link-down bracket"
+                        ),
+                        start_traffic=False,
                     ),
                     create_openr_scale_performance_step(
                         dut_name=dut_name,
@@ -639,7 +731,7 @@ def get_openr_scale_physical_link_flap_playbook(
                         start_traffic=False,
                     ),
                     create_validation_step(
-                        point_in_time_checks=[spark_baseline],
+                        point_in_time_checks=[spark_restored],
                         description="Verify the second Open/R adjacency is restored",
                         start_traffic=False,
                     ),

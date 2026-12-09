@@ -2,10 +2,13 @@
 # pyre-unsafe
 import asyncio
 import os
+import re
 import time
 import typing as t
 
 from taac.constants import TestDevice
+from taac.driver.driver_constants import FbossOsType
+from taac.driver.fboss_switch import FbossSwitch
 from taac.health_checks.abstract_health_check import (
     AbstractDeviceHealthCheck,
 )
@@ -22,6 +25,9 @@ from taac.health_check.health_check import types as hc_types
 TAAC_OSS = os.environ.get("TAAC_OSS", "").lower() in ("1", "true", "yes")
 
 DEFAULT_SERVICE_NAMES: t.List[str] = list(hc_types.SERVICE_NAME_MAP.values())
+_NATIVE_HW_UNIT_PATTERN: re.Pattern[str] = re.compile(
+    r"netos\.service\.fboss_wedge_agent_[A-Za-z0-9_]+_([0-9]+)\.service"
+)
 
 
 class SystemctlActiveStateHealthCheck(
@@ -43,7 +49,7 @@ class SystemctlActiveStateHealthCheck(
         elif check_params.get("services"):
             service_names = check_params["services"]
         else:
-            service_names = DEFAULT_SERVICE_NAMES
+            service_names = await self._default_service_names()
 
         if TAAC_OSS:
             return await self._run_oss(obj, service_names, check_params)
@@ -58,7 +64,14 @@ class SystemctlActiveStateHealthCheck(
         results = await asyncio.gather(
             *[
                 self.async_get_inactive_reason(
-                    obj.name, service, min_active_seconds, uptime_seconds
+                    obj.name,
+                    service,
+                    min_active_seconds,
+                    uptime_seconds,
+                    require_loaded=(
+                        not (input.services or check_params.get("services"))
+                        and _NATIVE_HW_UNIT_PATTERN.fullmatch(service) is not None
+                    ),
                 )
                 for service in service_names
             ]
@@ -72,6 +85,45 @@ class SystemctlActiveStateHealthCheck(
         return hc_types.HealthCheckResult(
             status=hc_types.HealthCheckStatus.PASS,
         )
+
+    async def _default_service_names(self) -> list[str]:
+        if TAAC_OSS:
+            return DEFAULT_SERVICE_NAMES
+        driver = t.cast(FbossSwitch, self.driver)
+        if await driver.async_get_fboss_os_type() is not FbossOsType.NETOS_NATIVE:
+            return DEFAULT_SERVICE_NAMES
+        output = await driver.async_run_cmd_on_shell(
+            "systemctl list-unit-files --type=service --no-legend "
+            "--no-pager 'netos.service.fboss_wedge_agent_*.service'"
+        )
+        units = {}
+        for line in output.splitlines():
+            if not line.strip():
+                continue
+            unit = line.split()[0]
+            if unit in (
+                "netos.service.fboss_wedge_agent_init.service",
+                "netos.service.fboss_wedge_agent_hw_test.service",
+            ):
+                continue
+            match = _NATIVE_HW_UNIT_PATTERN.fullmatch(unit)
+            if match is None or int(match[1]) in units:
+                raise ValueError(f"Ambiguous native hardware-agent unit: {line}")
+            units[int(match[1])] = unit
+        hardware = {
+            hc_types.SERVICE_NAME_MAP[hc_types.Service.FBOSS_HW_AGENT_0]: 0,
+            hc_types.SERVICE_NAME_MAP[hc_types.Service.FBOSS_HW_AGENT_1]: 1,
+        }
+        if 0 not in units or not set(units) <= set(hardware.values()):
+            raise ValueError(
+                f"Cannot select default hardware-agent checks for {sorted(units)}"
+            )
+        # Installed unit files include agents that are not loaded or running.
+        return [
+            units[hardware[name]] if name in hardware else name
+            for name in DEFAULT_SERVICE_NAMES
+            if name not in hardware or hardware[name] in units
+        ]
 
     async def _run_oss(
         self,
@@ -230,6 +282,8 @@ class SystemctlActiveStateHealthCheck(
         service: str,
         min_active_seconds: t.Optional[int] = None,
         uptime_seconds: t.Optional[float] = None,
+        *,
+        require_loaded: bool = False,
     ) -> t.Optional[str]:
         """Return why the unit is not healthy, or None if it is."""
         # FBOSS service names are stable inside Classic/NSPAWN, but native
@@ -245,6 +299,8 @@ class SystemctlActiveStateHealthCheck(
             splitted_line = line.split("=")
             if len(splitted_line) == 2:
                 systemctl_unit_data[splitted_line[0]] = splitted_line[1]
+        if require_loaded and systemctl_unit_data.get("LoadState") != "loaded":
+            return f"{service_name}: expected native hardware unit is not loaded"
         if systemctl_unit_data.get("UnitFileState") == "disabled":
             self.logger.debug(
                 "Systemctl service is disabled on the device. Skipping..."

@@ -11,6 +11,7 @@ import typing as t
 from taac.constants import (  # oss-rewrite (force ShipIt re-export to taac.* root)
     FbossPackage,
     IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG,
+    TESTBED_ISOLATION_BEFORE_SETUP_TAG,
     TESTBED_ISOLATION_BYPASS_TAG,
     TestTopology,
 )
@@ -122,13 +123,26 @@ class TestSetupOrchestrator:
         self._skip_ixia_cleanup = skip_ixia_cleanup
         self._skip_post_setup_wait = skip_post_setup_wait
         self._skip_basset_reservation = skip_basset_reservation
-        self._fail_on_foreign_basset_reservation = fail_on_foreign_basset_reservation
         self._test_config_skips_testbed_isolation = test_config_skips_testbed_isolation(
             test_config
         )
         self._skip_testbed_isolation = (
             skip_testbed_isolation or self._test_config_skips_testbed_isolation
         )
+        self.isolate_before_setup = TESTBED_ISOLATION_BEFORE_SETUP_TAG in (
+            test_config.tags or ()
+        )
+        if self.isolate_before_setup and (
+            TAAC_OSS or self._skip_testbed_isolation or self._skip_basset_reservation
+        ):
+            raise ValueError(
+                "Isolation before fixture setup requires internal TAAC, "
+                "Basset reservation and testbed isolation"
+            )
+        self._fail_on_foreign_basset_reservation = (
+            fail_on_foreign_basset_reservation or self.isolate_before_setup
+        )
+        self._internal_testbed_prepared = False
         self._desired_pkg_versions = desired_pkg_versions or {}
         self._dsf_sequential_update = dsf_sequential_update
         self._allow_disruptive_configs = allow_disruptive_configs
@@ -990,19 +1004,14 @@ class TestSetupOrchestrator:
             self.logger.info("  Waiting 180s for interfaces to stabilize after boot...")
             await asyncio.sleep(180)
 
-    async def _async_setUp_internal(  # noqa: C901
-        self, test_device_names: t.List[str]
-    ) -> None:
-        """
-        Internal (Meta) test setup path:
-        1. Reserve devices in Basset; heal Coop file ownership, remove TAAC
-           patchers earlier runs left in COOP (and the copies COOP keeps of
-           them) and pause Chef on them
-        2. Create test bed from Skynet/NetWhoAmI topology discovery
-        3. Isolate test bed connectivity
-        4. Update packages (FBOSS agent, BGP, etc.)
-        5. IXIA setup (if needed)
-        """
+    async def async_prepare_internal_testbed(self) -> None:  # noqa: C901
+        """Reserve devices, discover topology, and apply testbed isolation once."""
+        if self._internal_testbed_prepared:
+            return
+
+        test_device_names = [
+            endpoint.name for endpoint in self.ixia_candidates[0].endpoints
+        ]
         from taac.internal.internal_utils import (
             async_check_and_restart_coop,
             async_pause_chef,
@@ -1010,7 +1019,6 @@ class TestSetupOrchestrator:
             async_remove_taac_coop_patcher_copies,
             async_reserve_devices_in_basset,
             COOP_NOT_RUNNING_MARKER,
-            update_devices_with_desired_packages,
         )
 
         # Use warning level so messages pass through suppress_console_logs
@@ -1053,6 +1061,8 @@ class TestSetupOrchestrator:
         else:
             _log("\033[2m[SETUP] Phase 1: Skipping Basset reservation\033[0m")
 
+        if self.isolate_before_setup:
+            await self.async_restart_coop_if_tmp_unusable()
         coop_markers = await async_check_and_restart_coop(
             test_device_names, self.logger
         )
@@ -1080,7 +1090,7 @@ class TestSetupOrchestrator:
         )
         _tb_start = time.time()
         with timed_phase("Test bed creation", logger=self.logger):
-            self.test_bed_chunker = TestBedChunker(
+            chunker = TestBedChunker(
                 test_device_names,
                 self.test_config.basset_pool,
                 self.logger,
@@ -1088,7 +1098,10 @@ class TestSetupOrchestrator:
                 ignore_down_circuits=self.test_config.ignore_down_circuits,
                 ixia_interface_names=self._get_ixia_interface_names(),
             )
-            self.test_topology = await self.test_bed_chunker.async_create_test_bed()
+            self.test_topology = await chunker.async_create_test_bed(
+                require_isolation=self.isolate_before_setup
+            )
+            self.test_bed_chunker = chunker
         _log(
             f"\033[32m[SETUP]\033[0m Phase 2: Test bed created in "
             f"\033[33m{time.time() - _tb_start:.0f}s\033[0m"
@@ -1113,6 +1126,16 @@ class TestSetupOrchestrator:
             _log(
                 f"\033[2m[SETUP] Phase 3: Skipping test bed isolation ({reason})\033[0m"
             )
+
+        self._internal_testbed_prepared = True
+
+    async def _async_setUp_internal(self, test_device_names: list[str]) -> None:
+        from taac.internal.internal_utils import (
+            update_devices_with_desired_packages,
+        )
+
+        await self.async_prepare_internal_testbed()
+        _log = self.logger.warning
 
         # Step 4: EOS image deployment + Package updates
         if self._eos_image_id:

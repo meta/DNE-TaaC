@@ -1559,12 +1559,20 @@ class TaacRunner:
         self._add_host_to_device_os_type_data()
         self._add_host_driver_args_data()
 
+        isolate_before_setup = self.test_setup_orchestrator.isolate_before_setup
+        if isolate_before_setup:
+            self._skip_test_config_teardown_tasks = True
+            async with self._monitored_section("Early testbed isolation"):
+                with suppress_console_logs(self.logger):
+                    await self.test_setup_orchestrator.async_prepare_internal_testbed()
+            self._skip_test_config_teardown_tasks = False
+
         log_section("OSS SETUP TASKS", logger=self.logger)
         async with self._monitored_section("OSS setup tasks"):
             with suppress_console_logs(self.logger):
                 await self._async_run_oss_setup_tasks()
 
-        if not TAAC_OSS:
+        if not TAAC_OSS and not isolate_before_setup:
             async with self._monitored_section("Coop /tmp heal"):
                 with suppress_console_logs(self.logger):
                     await self.test_setup_orchestrator.async_restart_coop_if_tmp_unusable()
@@ -5267,8 +5275,7 @@ class TaacRunner:
 
         if self._skip_test_config_teardown_tasks:
             self.logger.info(
-                "Skipping test-config teardown tasks because endpoint resolution "
-                "did not complete"
+                "Skipping test-config teardown tasks because fixture setup was not started"
             )
         teardown_candidate = (
             self.selected_ixia_candidate

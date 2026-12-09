@@ -35,7 +35,10 @@ _test_configs = types.ModuleType(_TEST_CONFIGS_MODULE)
 _test_configs.get_test_config = lambda config: config
 sys.modules[_TEST_CONFIGS_MODULE] = _test_configs
 
-from taac.constants import IxiaEndpointInfo
+from taac.constants import (
+    IxiaEndpointInfo,
+    TESTBED_ISOLATION_BEFORE_SETUP_TAG,
+)
 from taac.libs import (
     taac_runner as _taac_runner,
     test_setup_orchestrator as _test_setup_orchestrator,
@@ -143,6 +146,157 @@ class TaacRunnerTimeWindowTest(unittest.TestCase):
         self.assertEqual(200, jq_vars["test_case_start_time"])
         self.assertNotIn("test_case_end_time", jq_vars)
         self.assertEqual("preserved", jq_vars["unrelated"])
+
+
+class EarlyTestbedIsolationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_isolation_failure_prevents_all_fixture_tasks(self) -> None:
+        with patch.object(_test_setup_orchestrator, "TAAC_OSS", False):
+            runner = TaacRunner(
+                _config()(tags=[TESTBED_ISOLATION_BEFORE_SETUP_TAG]),
+                skip_testbed_isolation=False,
+            )
+        orchestrator = runner.test_setup_orchestrator
+        calls = MagicMock()
+        calls.reserve = AsyncMock(return_value={})
+        calls.prepare = AsyncMock(side_effect=RuntimeError("isolation failed"))
+        orchestrator.async_resolve_basset_endpoints = calls.reserve
+        orchestrator.async_prepare_internal_testbed = calls.prepare
+        runner._async_run_oss_setup_tasks = AsyncMock()
+        runner._async_prepare_ixia_candidate = AsyncMock()
+        runner._async_publish_ixia_api_trace = AsyncMock()
+        runner._async_run_lifecycle_investigation_if_enabled = AsyncMock()
+
+        with self.assertRaisesRegex(RuntimeError, "isolation failed"):
+            await runner.async_test_setUp()
+
+        self.assertEqual(["reserve", "prepare"], [c[0] for c in calls.mock_calls])
+        runner._async_run_oss_setup_tasks.assert_not_called()
+        runner._async_prepare_ixia_candidate.assert_not_called()
+        self.assertTrue(runner._skip_test_config_teardown_tasks)
+        self.assertEqual(
+            SectionStatus.FAIL,
+            next(
+                section.status
+                for section in runner.test_summary.sections
+                if section.name == "Early testbed isolation"
+            ),
+        )
+
+    @unittest.skipIf(TAAC_OSS, "Early isolation requires internal Basset and COOP")
+    async def test_setup_does_not_repeat_early_testbed_preparation(self) -> None:
+        orchestrator = TestSetupOrchestrator(
+            _config()(tags=[TESTBED_ISOLATION_BEFORE_SETUP_TAG]),
+            MagicMock(),
+            skip_testbed_isolation=False,
+            skip_ixia_setup=True,
+            skip_package_update=True,
+        )
+        calls = MagicMock()
+        calls.reserve = AsyncMock(return_value=(True, MagicMock()))
+        calls.heal = AsyncMock()
+        calls.isolate = AsyncMock()
+        chunker = MagicMock()
+        chunker.async_create_test_bed = AsyncMock()
+        chunker.async_isolate_test_bed_connectivity = calls.isolate
+        with (
+            patch.object(
+                orchestrator, "async_restart_coop_if_tmp_unusable", calls.heal
+            ),
+            patch(f"{_MODULE}.TestBedChunker", return_value=chunker),
+            patch.multiple(
+                _INTERNAL_UTILS_MODULE,
+                async_reserve_devices_in_basset=calls.reserve,
+                async_check_and_restart_coop=AsyncMock(return_value={}),
+                async_remove_leaked_taac_coop_patchers=AsyncMock(),
+                async_remove_taac_coop_patcher_copies=AsyncMock(),
+                async_pause_chef=AsyncMock(return_value=[]),
+            ),
+        ):
+            await orchestrator.async_prepare_internal_testbed()
+            await orchestrator.async_setUp()
+
+        calls.reserve.assert_awaited_once_with(
+            orchestrator.test_config, ["dut1"], orchestrator.logger, True
+        )
+        self.assertEqual(
+            ["reserve", "heal", "isolate"], [call[0] for call in calls.mock_calls]
+        )
+        chunker.async_create_test_bed.assert_awaited_once_with(require_isolation=True)
+        self.assertIs(
+            orchestrator.selected_ixia_candidate, orchestrator.ixia_candidates[0]
+        )
+
+    @unittest.skipIf(TAAC_OSS, "Early isolation requires internal Basset and COOP")
+    async def test_failed_topology_discovery_only_releases_acquired_resources(
+        self,
+    ) -> None:
+        orchestrator = TestSetupOrchestrator(
+            _config()(tags=[TESTBED_ISOLATION_BEFORE_SETUP_TAG]),
+            MagicMock(),
+            skip_testbed_isolation=False,
+        )
+        butler = MagicMock()
+        release = AsyncMock()
+        resume_chef = AsyncMock()
+        chunker = MagicMock()
+        chunker.async_create_test_bed = AsyncMock(
+            side_effect=RuntimeError("exempt device")
+        )
+        chunker.async_isolate_test_bed_connectivity = AsyncMock()
+        chunker.async_restore_test_bed_connectivity = AsyncMock()
+        with (
+            patch.object(
+                orchestrator, "async_restart_coop_if_tmp_unusable", AsyncMock()
+            ),
+            patch.object(
+                orchestrator, "async_teardown_ixia_setup", AsyncMock()
+            ) as ixia_cleanup,
+            patch(f"{_MODULE}.TestBedChunker", return_value=chunker),
+            patch.multiple(
+                _INTERNAL_UTILS_MODULE,
+                async_reserve_devices_in_basset=AsyncMock(return_value=(True, butler)),
+                async_check_and_restart_coop=AsyncMock(return_value={}),
+                async_remove_leaked_taac_coop_patchers=AsyncMock(),
+                async_remove_taac_coop_patcher_copies=AsyncMock(),
+                async_pause_chef=AsyncMock(return_value=["dut1"]),
+                async_resume_chef=resume_chef,
+                async_release_devices_in_basset=release,
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "exempt device"):
+                await orchestrator.async_prepare_internal_testbed()
+            await orchestrator._async_tearDown_internal(strict_ixia_cleanup=True)
+
+        chunker.async_isolate_test_bed_connectivity.assert_not_awaited()
+        chunker.async_restore_test_bed_connectivity.assert_not_awaited()
+        resume_chef.assert_awaited_once_with(["dut1"], orchestrator.logger)
+        release.assert_awaited_once_with(butler, orchestrator.logger)
+        ixia_cleanup.assert_awaited_once_with(strict=True)
+
+    @unittest.skipIf(TAAC_OSS, "Early isolation requires internal Basset and COOP")
+    async def test_failed_reservation_prevents_coop_heal_and_isolation(self) -> None:
+        orchestrator = TestSetupOrchestrator(
+            _config()(tags=[TESTBED_ISOLATION_BEFORE_SETUP_TAG]),
+            MagicMock(),
+            skip_testbed_isolation=False,
+        )
+        reserve = AsyncMock(return_value=(False, None))
+        heal = AsyncMock()
+        with (
+            patch.object(orchestrator, "async_restart_coop_if_tmp_unusable", heal),
+            patch(f"{_MODULE}.TestBedChunker") as chunker,
+            patch(f"{_INTERNAL_UTILS_MODULE}.async_reserve_devices_in_basset", reserve),
+            self.assertRaisesRegex(
+                Exception, "Failed to reserve test devices in Basset"
+            ),
+        ):
+            await orchestrator.async_prepare_internal_testbed()
+
+        reserve.assert_awaited_once_with(
+            orchestrator.test_config, ["dut1"], orchestrator.logger, True
+        )
+        heal.assert_not_awaited()
+        chunker.assert_not_called()
 
 
 class TaacRunnerFailurePrecedenceTest(unittest.IsolatedAsyncioTestCase):

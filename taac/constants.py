@@ -143,6 +143,7 @@ FAILED_HC_STATUSES: t.List[hc_types.HealthCheckStatus] = [
 
 ISOLATE_TEST_BED_CONNECTIVITY_PATCHER_NAME: str = "isolate_test_bed_connectivity"
 TESTBED_ISOLATION_BYPASS_TAG: str = "testbed_isolation:bypass"
+TESTBED_ISOLATION_BEFORE_SETUP_TAG: str = "testbed_isolation:before_setup"
 # Enables IxNetwork's per-port BGP HighScaleRouteMode (compact route-range
 # storage) before the IXIA protocols start.
 IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG: str = "ixia:bgp_high_scale_route_mode"

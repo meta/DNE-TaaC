@@ -709,7 +709,7 @@ class TaacRunner:
         )
         self.selected_ixia_candidate: t.Optional[IxiaCandidate] = None
         self.topology = ...
-        self.device_to_rsyslog_services = {}
+        self.device_to_rsyslog_services: dict[str, list[taac_types.Service]] = {}
         self.test_setup_orchestrator = TestSetupOrchestrator(
             self.test_config,
             self.logger,
@@ -1634,9 +1634,11 @@ class TaacRunner:
             )
             # pyrefly: ignore [missing-attribute]
             for device in self.topology.devices:
+                override = rsyslog_services_overrides.get(device.name)
                 self.device_to_rsyslog_services[device.name] = (
-                    rsyslog_services_overrides.get(device.name)
-                    or self.test_config.rsyslog_services
+                    [override]
+                    if override is not None
+                    else list(self.test_config.rsyslog_services)
                 )
             for handler in self.custom_test_handlers:
                 await handler._async_test_setUp()

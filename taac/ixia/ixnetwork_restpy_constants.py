@@ -54,4 +54,7 @@ ALLOWED_IPV6_ADVERTISEMENTS = [
     ipaddress.ip_network("2001:db8::/32"),
 ]
 
-ALLOWED_IPV4_ADVERTISEMENTS = [ipaddress.ip_network("10.100.75.0/24")]
+ALLOWED_IPV4_ADVERTISEMENTS = [
+    ipaddress.ip_network("10.100.75.0/24"),
+    ipaddress.ip_network("198.18.0.0/15"),  # RFC 2544 benchmark networks
+]

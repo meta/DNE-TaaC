@@ -60,6 +60,7 @@ from taac.ixia.config_render import (
     render_ixia_config,
     ResolvedCheck,
 )
+from taac.ixia.ixia import IxiaOperationStateError
 from neteng.test_infra.dne.taac.ixia.ixia_tracer import IxiaTraceSlice, slugify_phase
 from taac.ixia.taac_ixia import TaacIxia
 
@@ -3289,6 +3290,13 @@ class TaacRunner:
                             f"playbook {playbook.name!r}"
                         )
                         break
+                    if pb_idx < total_playbooks:
+                        async with self.run_monitor.step(
+                            f"Recover {dut} after {playbook.name}"
+                        ):
+                            await self._recover_dut_for_next_playbook(
+                                test_device, playbook.name, failed_playbooks
+                            )
                     self.logger.info(
                         f"\033[33m  Continuing to next playbook "
                         f"({pb_idx}/{total_playbooks} complete)...\033[0m"
@@ -3383,6 +3391,65 @@ class TaacRunner:
             "were not started",
             [error for _name, _dut, error in failed_playbooks],
         )
+
+    async def _recover_dut_for_next_playbook(
+        self,
+        test_device: TestDevice,
+        failed_playbook: str,
+        failed_playbooks: t.Sequence[t.Tuple[str, str, Exception]],
+    ) -> None:
+        if test_device.attributes.operating_system != "FBOSS":
+            return
+        self.logger.info(
+            f"Waiting for {test_device.name} to recover before the next playbook"
+        )
+        driver = await async_get_device_driver(test_device.name)
+        try:
+            await driver.async_wait_for_agent_configured(timeout=600)
+        except TimeoutError as error:
+            details = "\n".join(
+                f"- {name} ({dut}): {exc}" for name, dut, exc in failed_playbooks
+            )
+            raise TestCaseFailure(
+                f"{error}; remaining Playbooks were not started after Playbook "
+                f"{failed_playbook!r} failed:\n{details}"
+            ) from failed_playbooks[-1][2]
+        try:
+            await driver.async_wait_for_bgp_convergence()
+        except Exception as error:  # the driver raises a bare Exception on timeout
+            self.logger.warning(
+                f"{error}; leaving BGP to the next playbook's prechecks"
+            )
+        if isinstance(self.ixia, TaacIxia):
+            self._refresh_ixia_gateways(self.ixia, failed_playbook, failed_playbooks)
+
+    def _refresh_ixia_gateways(
+        self,
+        ixia: TaacIxia,
+        failed_playbook: str,
+        failed_playbooks: t.Sequence[t.Tuple[str, str, Exception]],
+    ) -> None:
+        try:
+            ixia.ensure_ixia_alive(
+                playbook_name=failed_playbook,
+                testconfig_name=self.test_config.name,
+            )
+            ixia.refresh_and_verify_all_gateway_resolution()
+        except Exception as error:
+            if (
+                isinstance(error, IxiaOperationStateError)
+                and self.test_config.skip_ixia_protocol_verification
+            ):
+                self.logger.warning(
+                    "Continuing with unresolved IXIA gateways, as this TestConfig "
+                    f"skips IXIA protocol verification: {error}"
+                )
+                return
+            raise _topology_baseline_infra_error(
+                f"IXIA gateways did not resolve after Playbook {failed_playbook!r} "
+                "failed; remaining Playbooks were not started",
+                [error, *(exc for _name, _dut, exc in failed_playbooks)],
+            )
 
     async def run_steps(
         self,

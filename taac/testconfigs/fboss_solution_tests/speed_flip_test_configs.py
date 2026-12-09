@@ -228,9 +228,8 @@ def _reboot_undrain_stages(
                     services=[taac_types.Service.AGENT],
                     timeout=_SPEED_FLIP_REBOOT_AGENT_CONVERGENCE_TIMEOUT_S,
                 ),
-                # A reboot leaves the device drained; undrain before validating.
-                # Undrain on-box: the default NDS path sends force_undrain
-                # without a mode, which the drainer service now rejects.
+                # A reboot leaves the device drained on the box; undrain it
+                # there before validating.
                 create_drain_undrain_step(
                     drain=False,
                     drain_handler=taac_types.DrainHandler.LOCAL_DRAINER,

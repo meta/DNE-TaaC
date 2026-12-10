@@ -5,6 +5,7 @@
 Only the driver reads are simulated. No physical ports or devices are touched.
 """
 
+import argparse
 import asyncio
 import json
 import time
@@ -20,6 +21,7 @@ from taac.health_checks.healthcheck_definitions import (
 )
 from taac.health_checks.snapshot_health_checks.bgp_session_health_check import (
     BgpSessionHealthCheck,
+    RuntimeBgpSnapshot,
 )
 from taac.health_check.health_check import types as hc_types
 
@@ -54,15 +56,24 @@ class _FixtureBgpDriver:
 
 
 def _peer_addresses(snapshot: Snapshot) -> list[str]:
-    return sorted(f"{peer.my_addr} -> {peer.peer_addr}" for peer in snapshot.data)
+    data = snapshot.data
+    peers = data.established if isinstance(data, RuntimeBgpSnapshot) else data
+    return sorted(f"{peer.my_addr} -> {peer.peer_addr}" for peer in peers)
 
 
-async def _verify(scenario: _Scenario) -> dict[str, object]:
-    # Use the factory's existing options to isolate endpoint membership from
-    # uptime and flap-count assertions.
-    definition = create_bgp_session_snapshot_check(
-        skip_flap_check=True, skip_uptime_check=True
-    )
+async def _verify(scenario: _Scenario, *, runtime_baseline: bool) -> dict[str, object]:
+    if runtime_baseline:
+        definition = create_bgp_session_snapshot_check(
+            runtime_baseline=True,
+            stable_window_sec=0.05,
+            poll_interval_sec=0.025,
+            baseline_timeout_sec=1,
+            recovery_timeout_sec=1,
+        )
+    else:
+        definition = create_bgp_session_snapshot_check(
+            skip_flap_check=True, skip_uptime_check=True
+        )
     assert definition.check_params is not None
     assert definition.check_params.json_params is not None
     check_params = json.loads(definition.check_params.json_params)
@@ -87,8 +98,10 @@ async def _verify(scenario: _Scenario) -> dict[str, object]:
     before = await check.capture_pre_snapshot(
         device, check_input, check_params, int(time.time())
     )
+    check._pre_snapshot = before
     driver.port_up = scenario.port_up_after
-    await asyncio.sleep(1)
+    if not runtime_baseline:
+        await asyncio.sleep(1)
     after = await check.capture_post_snapshot(
         device, check_input, check_params, int(time.time())
     )
@@ -109,17 +122,25 @@ async def _verify(scenario: _Scenario) -> dict[str, object]:
     }
 
 
-async def _run() -> int:
+async def _run(*, runtime_baseline: bool) -> int:
     status = hc_types.HealthCheckStatus
     scenarios = (
         _Scenario("unchanged", True, True, status.PASS),
         _Scenario("baseline_peer_goes_down", True, False, status.FAIL),
         _Scenario("initially_idle_peer_comes_up", False, True, status.PASS),
     )
-    results = [await _verify(scenario) for scenario in scenarios]
+    results = [
+        await _verify(scenario, runtime_baseline=runtime_baseline)
+        for scenario in scenarios
+    ]
     print(json.dumps({"fixture": True, "results": results}, indent=2))
     return 0 if all(result["matched_expected"] for result in results) else 1
 
 
 def main() -> None:
-    raise SystemExit(asyncio.run(_run()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--runtime", action="store_true", help="Exercise Thrift's runtime baseline mode"
+    )
+    args = parser.parse_args()
+    raise SystemExit(asyncio.run(_run(runtime_baseline=args.runtime)))

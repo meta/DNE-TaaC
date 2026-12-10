@@ -34,8 +34,15 @@ class RuntimeBgpCaptureError(RuntimeError):
 
 @dataclass
 class RuntimeBgpSnapshot:
-    established: dict[BgpSessionId, TBgpSession]
-    configured: frozenset[BgpSessionId]
+    configured: dict[BgpSessionId, TBgpPeerState]
+
+    @property
+    def established(self) -> set[BgpSessionId]:
+        return {
+            peer
+            for peer, state in self.configured.items()
+            if state == TBgpPeerState.ESTABLISHED
+        }
 
 
 class BgpSessionHealthCheck(
@@ -209,7 +216,7 @@ class BgpSessionHealthCheck(
         deadline = time.monotonic() + timeout
         stable_since = None
         previous = None
-        last = RuntimeBgpSnapshot({}, frozenset())
+        last = RuntimeBgpSnapshot({})
         reason = "No nonempty stable runtime BGP baseline"
         expected = None
         if recovery:
@@ -239,11 +246,16 @@ class BgpSessionHealthCheck(
                 )
                 continue
             now = time.monotonic()
-            matches = bool(last.established) and (
-                expected is None or last.configured == expected.configured
-            )
-            if matches:
+            if expected is None:
+                issue = (
+                    None if last.established else "Runtime BGP has no established peers"
+                )
                 if last.configured != previous:
+                    stable_since = None
+            else:
+                issue = self._runtime_recovery_issue(expected, last)
+            if issue is None:
+                if stable_since is None:
                     stable_since = now
                 if stable_since is not None and now - stable_since >= stable_window:
                     return self._runtime_snapshot_result(
@@ -251,7 +263,7 @@ class BgpSessionHealthCheck(
                     )
             else:
                 stable_since = None
-                reason = "Runtime BGP is empty or differs from quiet PRE"
+                reason = issue
             previous = last.configured
             await asyncio.sleep(min(poll_interval, max(0, deadline - now)))
         return self._runtime_snapshot_result(
@@ -264,25 +276,21 @@ class BgpSessionHealthCheck(
             sessions = await driver.async_get_bgp_sessions()
         except Exception as error:
             raise RuntimeBgpCaptureError(f"BGP device query failed: {error}") from error
-        configured = {}
-        for session in sessions:
-            key = BgpSessionId(
-                session.my_addr, session.peer_addr, session.peer.peer_state
-            )
-            configured[key] = session
-        established = {
-            key: session
-            for key, session in configured.items()
-            if key.peer_session_state == TBgpPeerState.ESTABLISHED
-        }
-        return RuntimeBgpSnapshot(established, frozenset(configured))
+        return RuntimeBgpSnapshot(
+            {
+                BgpSessionId(
+                    session.my_addr, session.peer_addr
+                ): session.peer.peer_state
+                for session in sessions
+            }
+        )
 
     def _runtime_snapshot_result(
         self, data: RuntimeBgpSnapshot, passed: bool, reason: str
     ) -> Snapshot:
         audit = sorted(
-            f"{key.my_addr} -> {key.peer_addr}: {key.peer_session_state.name}"
-            for key in data.configured
+            f"{key.my_addr} -> {key.peer_addr}: {state.name}"
+            for key, state in data.configured.items()
         )
         message = (
             f"{reason}; {len(data.established)}/{len(data.configured)} Established. "
@@ -321,17 +329,33 @@ class BgpSessionHealthCheck(
         for result in (pre_result, post_result):
             if result.status != hc_types.HealthCheckStatus.PASS:
                 return result
-        pre = pre_snapshot.data
-        post = post_snapshot.data
-        if not pre.established or pre.configured != post.configured:
+        issue = self._runtime_recovery_issue(pre_snapshot.data, post_snapshot.data)
+        if issue is not None:
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.FAIL,
-                message=f"Runtime BGP identities/states changed: PRE={pre.configured}; POST={post.configured}",
+                message=issue,
             )
         return hc_types.HealthCheckResult(
             status=hc_types.HealthCheckStatus.PASS,
-            message=f"Exact quiet runtime BGP recovery. PRE: {pre_result.message} POST: {post_result.message}",
+            message=f"Quiet runtime BGP recovery. PRE: {pre_result.message} POST: {post_result.message}",
         )
+
+    def _runtime_recovery_issue(
+        self, pre: RuntimeBgpSnapshot, post: RuntimeBgpSnapshot
+    ) -> str | None:
+        baseline = pre.established
+        if not baseline:
+            return "Runtime PRE has no established BGP peers"
+        if pre.configured.keys() != post.configured.keys():
+            return (
+                f"Runtime BGP configured peer identities changed: "
+                f"PRE={sorted(pre.configured)}; POST={sorted(post.configured)}"
+            )
+        missing = baseline - post.established
+        if missing:
+            peers = ", ".join(self._format_session_id(peer) for peer in sorted(missing))
+            return f"Baseline BGP peers missing or not established: {peers}"
+        return None
 
     def _detect_flapped_sessions(
         self,

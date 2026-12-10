@@ -2307,10 +2307,11 @@ def create_bgp_session_snapshot_check(
     `True`/`False` sets it explicitly (some sites encode `False` to preserve
     historical byte-equivalence).
 
-    `runtime_baseline=True` requires a nonempty configured-peer set stable for
-    `stable_window_sec` (default 10s). Capture deadlines default to 60s PRE and
-    180s POST, polling every 2s. POST requires identical local/peer/state tuples,
-    including configured IDLE peers, and intentionally permits uptime resets.
+    `runtime_baseline=True` requires a stable PRE snapshot with at least one
+    established peer. Capture deadlines default to 60s PRE and 180s POST,
+    polling every 2s. For `stable_window_sec` (default 10s), POST requires the
+    same local/peer identities and all PRE-established peers to be established.
+    Other configured peers may change state, and uptime resets are allowed.
 
     Reconvergence-timing assertion (for process-disruption tests — bgp/fsdb/
     wedge_agent restart, kill, GR-within/beyond, warm/coldboot, reboot):

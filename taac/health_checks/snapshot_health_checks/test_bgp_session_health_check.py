@@ -226,12 +226,19 @@ class TestBgpReconvergenceAssertion(unittest.IsolatedAsyncioTestCase):
 
 
 class TestQuietRuntimeBgpBaseline(later.unittest.TestCase):
-    def _data(self, *, peer="10.0.0.2", local="10.0.0.1", idle=True):
-        key = BgpSessionId(local, peer, TBgpPeerState.ESTABLISHED)
-        keys = {key}
+    def _data(
+        self,
+        *,
+        peer="10.0.0.2",
+        local="10.0.0.1",
+        idle=True,
+        baseline_state=TBgpPeerState.ESTABLISHED,
+        other_state=TBgpPeerState.IDLE,
+    ):
+        states = {BgpSessionId(local, peer): baseline_state}
         if idle:
-            keys.add(BgpSessionId(local, "10.0.0.9", TBgpPeerState.IDLE))
-        return RuntimeBgpSnapshot({key: TBgpSession(uptime=10000)}, frozenset(keys))
+            states[BgpSessionId(local, "10.0.0.9")] = other_state
+        return RuntimeBgpSnapshot(states)
 
     async def _capture(self, samples, *, recovery=False, pre=None):
         check = _make_check()
@@ -284,9 +291,7 @@ class TestQuietRuntimeBgpBaseline(later.unittest.TestCase):
         self.assertIn("1/2", snapshot.capture_result.message)
 
     async def test_empty_pre_times_out_without_passing(self):
-        _, snapshot, elapsed = await self._capture(
-            [RuntimeBgpSnapshot({}, frozenset())]
-        )
+        _, snapshot, elapsed = await self._capture([RuntimeBgpSnapshot({})])
         self.assertEqual(elapsed, 6)
         self.assertEqual(
             snapshot.capture_result.status, hc_types.HealthCheckStatus.FAIL
@@ -321,7 +326,7 @@ class TestQuietRuntimeBgpBaseline(later.unittest.TestCase):
         self.assertEqual(result.message, "Runtime PRE missing")
 
     async def test_failed_pre_skips_recovery_and_preserves_original_failure(self):
-        for data in (RuntimeBgpSnapshot({}, frozenset()), self._data()):
+        for data in (RuntimeBgpSnapshot({}), self._data()):
             with self.subTest(data=data):
                 check = _make_check()
                 failure = hc_types.HealthCheckResult(
@@ -356,7 +361,7 @@ class TestQuietRuntimeBgpBaseline(later.unittest.TestCase):
         self.assertEqual(post.capture_result.status, hc_types.HealthCheckStatus.FAIL)
         self.assertIn("recovery skipped", post.capture_result.message)
 
-    async def test_recovery_waits_for_exact_pre_identities_and_states(self):
+    async def test_recovery_waits_for_exact_pre_identities(self):
         _, pre, _ = await self._capture([self._data()])
         for changed in [
             self._data(peer="10.0.0.3"),
@@ -381,6 +386,42 @@ class TestQuietRuntimeBgpBaseline(later.unittest.TestCase):
             hc_types.HealthCheckStatus.PASS,
         )
 
+    async def test_recovery_allows_an_initially_idle_peer_to_change_state(self):
+        _, pre, _ = await self._capture([self._data()])
+        check, post, elapsed = await self._capture(
+            [
+                self._data(),
+                self._data(other_state=TBgpPeerState.ESTABLISHED),
+                self._data(other_state=TBgpPeerState.ESTABLISHED),
+            ],
+            recovery=True,
+            pre=pre,
+        )
+        self.assertEqual(elapsed, 2)
+        self.assertEqual(len(post.data.established), 2)
+        self.assertEqual(
+            check._compare_runtime_snapshots(pre, post).status,
+            hc_types.HealthCheckStatus.PASS,
+        )
+
+    async def test_recovery_fails_when_a_newly_established_peer_replaces_baseline(self):
+        _, pre, _ = await self._capture([self._data()])
+        check, post, elapsed = await self._capture(
+            [
+                self._data(
+                    baseline_state=TBgpPeerState.IDLE,
+                    other_state=TBgpPeerState.ESTABLISHED,
+                )
+            ],
+            recovery=True,
+            pre=pre,
+        )
+        result = check._compare_runtime_snapshots(pre, post)
+        self.assertEqual(elapsed, 6)
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("Baseline BGP peers missing or not established", result.message)
+        self.assertIn("10.0.0.2", result.message)
+
     async def test_driver_capture_keeps_all_configured_states(self):
         check = _make_check()
         check.driver = SimpleNamespace(
@@ -392,16 +433,22 @@ class TestQuietRuntimeBgpBaseline(later.unittest.TestCase):
                         peer=TBgpPeer(peer_state=TBgpPeerState.ESTABLISHED),
                     ),
                     TBgpSession(
-                        my_addr="a",
-                        peer_addr="c",
+                        my_addr="c",
+                        peer_addr="b",
                         peer=TBgpPeer(peer_state=TBgpPeerState.IDLE),
                     ),
                 ]
             )
         )
         data = await check._read_runtime_sessions()
-        self.assertEqual(len(data.established), 1)
-        self.assertEqual(len(data.configured), 2)
+        self.assertEqual(data.established, {BgpSessionId("a", "b")})
+        self.assertEqual(
+            data.configured,
+            {
+                BgpSessionId("a", "b"): TBgpPeerState.ESTABLISHED,
+                BgpSessionId("c", "b"): TBgpPeerState.IDLE,
+            },
+        )
 
     async def test_capture_error_is_a_bounded_failed_snapshot(self):
         _, snapshot, elapsed = await self._capture(

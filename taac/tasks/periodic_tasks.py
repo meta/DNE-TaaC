@@ -8,6 +8,7 @@ import time
 import typing as t
 from datetime import datetime
 
+from neteng.fboss.fboss.types import FbossBaseError
 from taac.constants import PeriodicCheckResult
 from taac.tasks.base_task import PeriodicTask
 from taac.tasks.thrift_stress_payloads import (
@@ -2667,9 +2668,15 @@ class ThriftStressPeriodicTask(PeriodicTask):
                     while True:
                         try:
                             lldp_neighbors = await driver.async_get_lldp_neighbors()
-                        except TransportError as error:
+                        except (TransportError, FbossBaseError) as error:
+                            if isinstance(
+                                error, FbossBaseError
+                            ) and not error.message.endswith(
+                                "switch is still initializing or is exiting and is not fully configured yet"
+                            ):
+                                raise
                             self.logger.warning(
-                                f"thrift_stress: LLDP transport failure on {hostname}: "
+                                f"thrift_stress: LLDP unavailable on {hostname}: "
                                 f"{error}; retrying in 5s within {burst_timeout_s}s"
                             )
                             await asyncio.sleep(5)

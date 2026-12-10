@@ -5774,7 +5774,10 @@ class TaacRunner:
                     status = periodic_check_result.status
                     if status == hc_types.HealthCheckStatus.SKIP:
                         status = hc_types.HealthCheckStatus.ERROR
-                        message = f"Periodic task produced no usable data: {message}"
+                        message = (
+                            f"Periodic task produced no usable data: {message}\n"
+                            f"Worker: {periodic_task_worker.periodic_task.name}"
+                        )
                     if periodic_task_worker._log_everpaste_url:
                         message += f"\nLog: {periodic_task_worker._log_everpaste_url}"
 

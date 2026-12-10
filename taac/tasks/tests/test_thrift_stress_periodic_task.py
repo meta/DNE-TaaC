@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from later.unittest import TestCase
+from neteng.fboss.fboss.types import FbossBaseError
 from taac.tasks.periodic_tasks import ThriftStressPeriodicTask
 from taac.tasks.thrift_stress_payloads import (
     fboss_qsfp_flaps_only,
@@ -245,6 +246,40 @@ class ThriftStressPeriodicTaskTest(TestCase):
         self.assertEqual(burst["success"], 1)
         self.assertEqual(burst["flap_interfaces"], ["eth1/3/1"])
 
+    async def test_dynamic_flap_recovers_after_agent_initializing(self) -> None:
+        driver = _make_fboss_driver(
+            extra_apis=["async_get_lldp_neighbors", "async_do_rapid_interface_flaps"]
+        )
+        driver.async_get_lldp_neighbors.side_effect = [
+            FbossBaseError(
+                message="switch is still initializing or is exiting and is not fully configured yet"
+            ),
+            {"eth1/3/1": MagicMock(remote_device_name="fsw001.p001.m001.qzr1")},
+        ]
+
+        with (
+            patch(
+                f"{PERIODIC_TASKS_PATH}.async_get_device_driver",
+                AsyncMock(return_value=driver),
+            ),
+            patch(f"{PERIODIC_TASKS_PATH}.asyncio.sleep", AsyncMock()) as sleep,
+        ):
+            await self.task.run(
+                {
+                    "hostname": "gtsw001.l1001.c085.ash6",
+                    "calls": [
+                        c.to_dict() for c in fboss_qsfp_flaps_only([], total_flaps=1)
+                    ],
+                    "resolve_flap_interfaces_from_lldp": True,
+                }
+            )
+
+        sleep.assert_awaited_once_with(5)
+        driver.async_do_rapid_interface_flaps.assert_awaited_once_with(
+            ["eth1/3/1"], 6, 1
+        )
+        self.assertEqual(next(iter(self.task._data.values()))["success"], 1)
+
     async def test_dynamic_flap_lldp_transport_retry_has_deadline(self) -> None:
         driver = _make_fboss_driver(
             extra_apis=["async_get_lldp_neighbors", "async_do_rapid_interface_flaps"]
@@ -341,7 +376,11 @@ class ThriftStressPeriodicTaskTest(TestCase):
         driver = _make_fboss_driver(
             extra_apis=["async_get_lldp_neighbors", "async_do_rapid_interface_flaps"]
         )
-        for error in (ValueError("Invalid LLDP"), asyncio.CancelledError()):
+        for error in (
+            FbossBaseError(message="Invalid LLDP response"),
+            ValueError("Invalid LLDP"),
+            asyncio.CancelledError(),
+        ):
             with self.subTest(error=type(error).__name__):
                 driver.async_get_lldp_neighbors.side_effect = error
                 with patch(

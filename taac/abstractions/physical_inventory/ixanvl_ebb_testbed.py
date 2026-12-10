@@ -10,20 +10,7 @@ conformance runner needs, so the runner can be invoked as
 
     bgpconf run 1.1 --ixia ixia11.netcastle.ash6 --dut eb03.lab.ash6
 
-and take the cabling, the chassis addressing and the lab credentials from
-here instead of from hardcoded tables in the conformance CLI.
-This module is the source of truth for the PHYSICAL layout.
-
-It deliberately holds NO L3 addressing. The DUT and tester IP addresses are
-already stated per test, in the configs the runner consumes:
-
-    fbcode/neteng/test_infra/routing_qualification/bgp_conformance/configs/ixanvl/<suite>/<test>/dut.json    local_addr / peer_addr
-    fbcode/neteng/test_infra/routing_qualification/bgp_conformance/configs/ixanvl/<suite>/<test>/anvl.json   interfaces{dut,anvl,mask}
-
-Restating them here would create a second copy of a value that is already
-per-test, and per-test is the level at which it actually varies. What is
-NOT stated anywhere else, and is therefore what this module adds, is which
-DUT interface each chassis port is cabled to, and how to reach the box.
+The physical inventory supplies the cabling and lab credentials. Each rig selects a chassis and the DUT interfaces in DIface order. Per-test DUT and tester IP addresses remain in `dut.json` and `anvl.json`.
 
 ──────────────────────────────────────────────────────────────────────────
  §2  IXIA chassis inventory
@@ -44,9 +31,8 @@ Each chassis has TWO addresses and they are not interchangeable:
                                                     which is what --ixia
                                                     names
 
-The same physical chassis. A port string built with the management address
-is rejected by KNC, so ``knc_chassis`` is the one that goes into the port
-key and ``primary_ixia_chassis_ip`` is the one DICE binds.
+The same physical chassis. Use ``knc_chassis`` in KNC port keys and the
+management address to select the inventory's primary or secondary profile.
 
 ──────────────────────────────────────────────────────────────────────────
  §3  Figure A — IxANVL conformance rig (ASH6)
@@ -73,10 +59,9 @@ part of the conformance rig; see ``routing_ebb_testbed.py``.
 ──────────────────────────────────────────────────────────────────────────
  §6  See also
 ──────────────────────────────────────────────────────────────────────────
-- ``routing_ebb_testbed.py`` — the ``PhysicalInventory`` artifacts this
-  module resolves against. ``EB03_LAB_ASH6`` and ``NRQEB010_ASH6`` already
-  declare the cabling there (and, for ``EB03_LAB_ASH6``, the lab
-  credentials); nothing here redefines them.
+- ``routing_ebb_testbed.py`` declares the cabling for ``EB03_LAB_ASH6`` and
+  ``NRQEB010_ASH6``. This rig selects three interfaces from the NRQEB010
+  secondary profile in DIface order.
 - ``README.md`` — the ``<domain>_<testbed>_testbed.py`` file shape, and the
   rule that a DICE consumer adds its own module rather than pushing domain
   policy into the ``PhysicalInventory`` schema. This module follows that:
@@ -125,24 +110,36 @@ class IxanvlRig:
 
     chassis: IxanvlChassis
     inventory: PhysicalInventory
+    dut_interfaces: tuple[str, ...] = ()
+    bgp_as_override: int | None = None
 
     def __post_init__(self) -> None:
-        # The two records must agree about which chassis this DUT is on. They
-        # are maintained in different places by different teams, so a silent
-        # disagreement would point the runner at one chassis while DICE
-        # reserved another — and every test would fail looking like a DUT
-        # fault. Fail at import instead.
-        if self.inventory.primary_ixia_chassis_ip != self.chassis.management_address:
+        ports = self._chassis_ports()
+        if not ports:
             raise ValueError(
-                f"IxanvlRig {self.inventory.device_name}: inventory chassis "
-                f"{self.inventory.primary_ixia_chassis_ip!r} does not match "
-                f"{self.chassis.knc_host} ({self.chassis.management_address!r})"
+                f"IxanvlRig {self.device_name}: no cabling on {self.chassis.knc_host}"
             )
-        if not self.inventory.ixia_ports:
+        available = {interface for interface, _ in ports}
+        missing = set(self.dut_interfaces) - available
+        if missing:
             raise ValueError(
-                f"IxanvlRig {self.inventory.device_name}: inventory declares no "
-                "ixia_ports, so there is no cabling to resolve"
+                f"IxanvlRig {self.device_name}: uncabled interfaces {sorted(missing)}"
             )
+        if len(set(self.dut_interfaces)) != len(self.dut_interfaces):
+            raise ValueError(
+                f"IxanvlRig {self.device_name}: duplicate DIface interfaces"
+            )
+
+    def _chassis_ports(self) -> list[tuple[str, str]]:
+        address = self.chassis.management_address
+        if address == self.inventory.primary_ixia_chassis_ip:
+            return self.inventory.ixia_ports
+        if address == self.inventory.secondary_ixia_chassis_ip:
+            return self.inventory.secondary_ixia_ports
+        raise ValueError(
+            f"IxanvlRig {self.device_name}: no inventory profile for "
+            f"{self.chassis.knc_host} ({address})"
+        )
 
     @property
     def device_name(self) -> str:
@@ -153,15 +150,18 @@ class IxanvlRig:
     def interconnects(self) -> list[tuple[str, str]]:
         """``(dut_interface, "chassis;card;port")`` per link, IN ORDER.
 
-        Order is the tester's ``Network Interface`` numbering, so it is a
-        contract and not a presentation choice. It is taken from
-        ``PhysicalInventory.ixia_ports``, whose own docstring states the
-        ordering is stable and interpreted by the consumer.
+        Order is the tester's ``Network Interface`` numbering. Use the
+        explicit DIface selection when one is supplied; otherwise preserve
+        the order of the inventory profile for this chassis.
         """
-        return [
-            (dut_interface, self.port_key(chassis_port))
-            for dut_interface, chassis_port in self.inventory.ixia_ports
-        ]
+        ports = self._chassis_ports()
+        if self.dut_interfaces:
+            by_interface = dict(ports)
+            ports = [
+                (interface, by_interface[interface])
+                for interface in self.dut_interfaces
+            ]
+        return [(interface, self.port_key(port)) for interface, port in ports]
 
     def port_key(self, chassis_port: str) -> str:
         """``"6/5"`` -> ``"192.168.124.1;6;5"``, the form KNC expects."""
@@ -187,11 +187,18 @@ class IxanvlRig:
 
     @property
     def dut_bgp_as(self) -> int | None:
+        if self.bgp_as_override is not None:
+            return self.bgp_as_override
         return self.inventory.dut_bgp_as
 
 
 IXANVL_EB03_ASH6 = IxanvlRig(chassis=IXIA11, inventory=EB03_LAB_ASH6)
-IXANVL_NRQEB010_ASH6 = IxanvlRig(chassis=IXIA11, inventory=NRQEB010_ASH6)
+IXANVL_NRQEB010_ASH6 = IxanvlRig(
+    chassis=IXIA11,
+    inventory=NRQEB010_ASH6,
+    dut_interfaces=("Ethernet3/36/2", "Ethernet3/36/3", "Ethernet3/36/4"),
+    bgp_as_override=64981,
+)
 
 # Keyed by the two names the CLI is given. A DUT can appear under more than
 # one chassis once a secondary is cabled, which is why the key is the pair

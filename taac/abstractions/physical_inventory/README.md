@@ -84,83 +84,15 @@ family module.
 
 ---
 
-## New OpenR-standalone BAG onboarding — recipe
+## Add an EBB Open/R pair
 
-Follow these steps to add a new BAG pair (or extend an existing one) that
-uses the Approach 3 OpenR-standalone mechanism. For the framework
-contract (approach, runtime behavior, component call-chain, invariants,
-enforcement), see `abstractions/README.md §4 OpenR standalone mode` —
-this recipe only covers the ASH6-specific onboarding steps.
+1. **Verify the pair and wiring.** Record both DUTs, both 400G fabric links, and the first IXIA03 port and IXIA11 card for the pair. Use consecutive DUT numbers with the lower number even. The DUT numbers form the host octets of the pair's `/31` prefixes.
+2. **Verify address and port-channel allocations.** Each DUT owns `Port-Channel(100300 + DUT number)`. For each owner, reserve one IPv4 `/31`, one global IPv6 `/127`, and two IPv6 link-local addresses in the same `/64`. Compare these allocations with `_nrqeb_openr_link` in `routing_ebb_testbed.py`. The first link uses `Ethernet3/1/1` at both ends. The second uses `Ethernet3/2/1` at both ends.
+3. **Declare the pair.** Call `_nrqeb_pair` in `routing_ebb_testbed.py` with the verified IXIA positions, usage, and two Configerator paths in DUT order. The factory constructs both inventories and reciprocal links. Keep the Configerator paths explicit so the config-drift manifest can cite them.
+4. **Update the topology table and exports.** Add the pair to Figure A and export both inventories from `abstractions/physical_inventory/__init__.py`.
+5. **Verify before use.** Run lint and the inventory tests. Verify the Configerator assets and both ends of each standing link before enabling standalone Open/R. Add a global isolation claim only after the standing link is provisioned. See `abstractions/README.md` for the standalone Open/R contract.
 
-1. **Pick the ownership pair.** Two DUTs cabled back-to-back with two
-   physical members between them. Each DUT will own one Port-Channel; the
-   other DUT terminates the far side as a helper only.
-
-2. **Choose `port_channel_id`.** Use `1003NN` where `NN` is a two-digit
-   token equal to the last two digits of the owner's `bag0NN` hostname:
-   `po100310 → bag010`, `po100311 → bag011`, `po100312 → bag012`,
-   `po100313 → bag013`. This preserves the grep-back-to-owner
-   traceability invariant. Do NOT reuse an ID across pairs.
-
-3. **Allocate subnets.** For each direction of the pair:
-   - IPv4 `/31` (owner + helper share the network),
-   - global IPv6 `/127` (same),
-   - IPv6 link-local host prefix `/64` within the `fe80::/10` link-local
-     range defined by RFC 4291 (owner + helper share the network).
-
-   `OpenRStandaloneLink.__post_init__` in
-   `abstractions/topology/model.py` will reject any pair whose endpoints
-   are on different networks on any family, so mis-allocation fails at
-   import time.
-
-4. **Define the link.** In `routing_ebb_testbed.py`, immediately before
-   the owner's `PhysicalInventory`:
-
-   ```python
-   _BAG0NN_OPENR_LINK = OpenRStandaloneLink(
-       port_channel_id=1003NN,
-       owner=OpenRStandaloneEndpoint(
-           hostname="bag0NN.ash6",
-           member_interface="Ethernet3/…/1",
-           ipv4_cidr="…/31",
-           ipv6_cidr="…/127",
-           link_local_cidr="fe80::…/64",
-       ),
-       helper=OpenRStandaloneEndpoint(
-           hostname="bag0MM.ash6",   # the peer DUT
-           member_interface="Ethernet3/…/1",
-           ipv4_cidr="…/31",
-           ipv6_cidr="…/127",
-           link_local_cidr="fe80::…/64",
-       ),
-   )
-   ```
-
-5. **Define the DUT inventory.** Set
-   `openr_standalone_link=_BAG0NN_OPENR_LINK` and
-   `openr_configerator_path="taac/ebb_ci_cd_configs/bag0NN_ash6_openr_config"`
-   on the owner's `PhysicalInventory`.
-
-6. **Repeat for the peer DUT.** Each side of the pair owns a distinct
-   Port-Channel (`1003NN` and `1003MM`). Even though both port-channels
-   run over the same two physical cables, each DUT declares only its own
-   in its inventory.
-
-7. **Update Figure A** in the module docstring so the topology diagram
-   includes the new pair.
-
-8. **Re-export the new constants.** Add them to
-   `abstractions/physical_inventory/__init__.py` and, if consumed by
-   legacy paths, to
-   `testconfigs/routing/physical_inventory.py` (the compatibility
-   facade).
-
-9. **Deploy the OpenR config to Configerator** at the declared
-   `openr_configerator_path`. Setup will `symlink /mnt/flash/openr_config →
-   /etc/openr_config` from this path at test time.
-
-10. **Verify.** `arc lint` + `buck2 build
-    fbcode//neteng/test_infra/dne/taac/abstractions/physical_inventory:routing_ebb_testbed-type-checking`.
+`NRQEB010_ASH6` contains both IXIA profiles. The IXIA11 secondary uses ports `7/1–4`. IxANVL takes `7/2–4` from that same profile in DIface order. IxANVL uses a separate lock from Basset. Use `--ixia-profile primary --no-force-ixia-port-ownership` by default. Select `--ixia-profile secondary` only when IxANVL is idle and the DUT and tester ports are available for the run.
 
 ---
 
@@ -170,10 +102,7 @@ this recipe only covers the ASH6-specific onboarding steps.
   Breaks the single-ownership invariant and future teardown scope. Each
   DUT must own its own PC.
 
-- **Do not reuse a `port_channel_id` across pairs.** Breaks the
-  `po1003NN → bag0NN` traceability convention (see the "Choose
-  `port_channel_id`" step above). Grepping a PC id must identify
-  exactly one owner.
+- **Do not reuse a `port_channel_id` across pairs.** To find the owner, subtract `100300` from the ID and find that DUT in the topology table.
 
 - **Do not run OpenR on the helper DUT.** The helper's role is strictly
   to bring up the far-side member so the Port-Channel is operational.

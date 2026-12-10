@@ -120,6 +120,4 @@ def create_ixanvl_setup_config(
     )
 
 
-NRQEB010_ASH6_IXANVL_SETUP = create_ixanvl_setup_config(
-    NRQEB010_ASH6, basset_pool="routing.qual"
-)
+NRQEB010_ASH6_IXANVL_SETUP = create_ixanvl_setup_config(NRQEB010_ASH6)

@@ -525,7 +525,7 @@ if t.TYPE_CHECKING:
     )
     from uhd_restpy.testplatform.sessions.ixnetwork.vport.vport import Vport as UhdVport
     Vport = t.Union[IxnVport, UhdVport]
-    from ixnetwork_restpy.testplatform.sessions.ixnetwork.topology.topology_9d0fe0bb2c064aa7010adbdb6cf68958 import (
+    from ixnetwork_restpy.testplatform.sessions.ixnetwork.topology.topology_77ec9aaf06a075bbf9c8d348d6369654 import (
         Topology as IxnTopology,
     )
     from uhd_restpy.testplatform.sessions.ixnetwork.topology.topology_9d0fe0bb2c064aa7010adbdb6cf68958 import (
@@ -560,14 +560,14 @@ if t.TYPE_CHECKING:
         Ipv6 as UhdIpv6,
     )
     Ipv6 = t.Union[IxnIpv6, UhdIpv6]
-    from ixnetwork_restpy.testplatform.sessions.ixnetwork.topology.bgpipv4peer_6f0423477064be24e0493341e399bee9 import (
+    from ixnetwork_restpy.testplatform.sessions.ixnetwork.topology.bgpipv4peer_e2fb4c8202e0fb0638da5d5e5e63ca6f import (
         BgpIpv4Peer as IxnBgpIpv4Peer,
     )
     from uhd_restpy.testplatform.sessions.ixnetwork.topology.bgpipv4peer_9dd9eddcf2bd784d82d8a016e392f035 import (
         BgpIpv4Peer as UhdBgpIpv4Peer,
     )
     BgpIpv4Peer = t.Union[IxnBgpIpv4Peer, UhdBgpIpv4Peer]
-    from ixnetwork_restpy.testplatform.sessions.ixnetwork.topology.bgpipv6peer_8b9aa9838ebd53702954aa471913ed1e import (
+    from ixnetwork_restpy.testplatform.sessions.ixnetwork.topology.bgpipv6peer_a694a7d5a34a173f8506f998534564ea import (
         BgpIpv6Peer as IxnBgpIpv6Peer,
     )
     from uhd_restpy.testplatform.sessions.ixnetwork.topology.bgpipv6peer_d4ac277d9da759fd5a152b8e6eb0ab20 import (

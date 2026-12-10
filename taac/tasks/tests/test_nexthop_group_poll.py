@@ -19,6 +19,7 @@ characteristic (SC9). Two properties matter and neither was covered:
 """
 
 import json
+import typing as t
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -34,15 +35,20 @@ from taac.tasks.periodic_tasks import (
     NexthopGroupPoll,
 )
 from taac.utils.arista_utils import (
+    NexthopGroupDataTooLargeError,
     NexthopGroupSummary,
     parse_bgp_nexthop_group_sizes,
 )
+from taac.utils.tests.local_nhg_shell import LocalNhgShellDriver
 from taac.health_check.health_check import types as hc_types
 
 # Defined in the task's own module, so patch it there.
 _PLOT = "neteng.test_infra.dne.taac.tasks.periodic_tasks._generate_multi_series_plot"
 _DRIVER = "neteng.test_infra.dne.taac.tasks.periodic_tasks.async_get_device_driver"
 _SUMMARY = "neteng.test_infra.dne.taac.tasks.periodic_tasks.get_nexthop_group_summary"
+_DETAILED_READ = (
+    "neteng.test_infra.dne.taac.tasks.periodic_tasks.get_compressed_nexthop_group_data"
+)
 
 
 def _summary(configured: int, unprogrammed: int = 0) -> NexthopGroupSummary:
@@ -1805,24 +1811,26 @@ class BgpNexthopGroupHighWatermarkTest(unittest.IsolatedAsyncioTestCase):
         self, mock_get_driver: AsyncMock, mock_get_summary: AsyncMock
     ) -> None:
         mock_get_summary.return_value = _summary(3)
-        mock_get_driver.return_value.get_nexthop_group_data = AsyncMock(
-            return_value={
-                "nexthopGroups": {
-                    "1": {
-                        "nexthopGroupName": "bgpgrp_1",
-                        "size": 4,
-                        "programmed": True,
-                        "numProgrammedTunnels": 4,
-                    },
-                    "2": {"nexthopGroupName": "lspgrp_1", "size": 128},
-                    "3": {
-                        "nexthopGroupName": "bgpgrp_2",
-                        "size": 7,
-                        "programmed": True,
-                        "numProgrammedTunnels": 7,
-                    },
+        mock_get_driver.return_value = LocalNhgShellDriver(
+            json.dumps(
+                {
+                    "nexthopGroups": {
+                        "1": {
+                            "nexthopGroupName": "bgpgrp_1",
+                            "size": 4,
+                            "programmed": True,
+                            "numProgrammedTunnels": 4,
+                        },
+                        "2": {"nexthopGroupName": "lspgrp_1", "size": 128},
+                        "3": {
+                            "nexthopGroupName": "bgpgrp_2",
+                            "size": 7,
+                            "programmed": True,
+                            "numProgrammedTunnels": 7,
+                        },
+                    }
                 }
-            }
+            )
         )
 
         await self.task._run(
@@ -1844,17 +1852,19 @@ class BgpNexthopGroupHighWatermarkTest(unittest.IsolatedAsyncioTestCase):
         self, mock_get_driver: AsyncMock, mock_get_summary: AsyncMock
     ) -> None:
         mock_get_summary.return_value = _summary(1)
-        mock_get_driver.return_value.get_nexthop_group_data = AsyncMock(
-            return_value={
-                "nexthopGroups": {
-                    "1": {
-                        "nexthopGroupName": "bgpgrp_single",
-                        "size": 1,
-                        "programmed": True,
-                        "numProgrammedTunnels": 1,
-                    },
+        mock_get_driver.return_value = LocalNhgShellDriver(
+            json.dumps(
+                {
+                    "nexthopGroups": {
+                        "1": {
+                            "nexthopGroupName": "bgpgrp_single",
+                            "size": 1,
+                            "programmed": True,
+                            "numProgrammedTunnels": 1,
+                        },
+                    }
                 }
-            }
+            )
         )
 
         await self.task._run(
@@ -1875,29 +1885,31 @@ class BgpNexthopGroupHighWatermarkTest(unittest.IsolatedAsyncioTestCase):
         self, mock_get_driver: AsyncMock, mock_get_summary: AsyncMock
     ) -> None:
         mock_get_summary.return_value = _summary(1)
-        mock_get_driver.return_value.get_nexthop_group_data = AsyncMock(
-            return_value={
-                "nexthopGroups": {
-                    "1": {
-                        "nexthopGroupName": "bgpgrp_programmed",
-                        "size": 80,
-                        "programmed": True,
-                        "numProgrammedTunnels": 80,
-                    },
-                    "2": {
-                        "nexthopGroupName": "bgpgrp_cached",
-                        "size": 80,
-                        "programmed": False,
-                        "numProgrammedTunnels": 0,
-                    },
-                    "3": {
-                        "nexthopGroupName": "igpgrp_live_fibagent_name",
-                        "size": 40,
-                        "programmed": True,
-                        "numProgrammedTunnels": 40,
-                    },
+        mock_get_driver.return_value = LocalNhgShellDriver(
+            json.dumps(
+                {
+                    "nexthopGroups": {
+                        "1": {
+                            "nexthopGroupName": "bgpgrp_programmed",
+                            "size": 80,
+                            "programmed": True,
+                            "numProgrammedTunnels": 80,
+                        },
+                        "2": {
+                            "nexthopGroupName": "bgpgrp_cached",
+                            "size": 80,
+                            "programmed": False,
+                            "numProgrammedTunnels": 0,
+                        },
+                        "3": {
+                            "nexthopGroupName": "igpgrp_live_fibagent_name",
+                            "size": 40,
+                            "programmed": True,
+                            "numProgrammedTunnels": 40,
+                        },
+                    }
                 }
-            }
+            )
         )
 
         await self.task._run(
@@ -1927,7 +1939,9 @@ class BgpNexthopGroupHighWatermarkTest(unittest.IsolatedAsyncioTestCase):
         summary = _sized({133: 1000, 134: 500})
         mock_get_summary.return_value = summary
         get_detailed = AsyncMock()
-        mock_get_driver.return_value.get_nexthop_group_data = get_detailed
+        mock_get_driver.return_value.async_execute_show_or_configure_cmd_on_shell = (
+            get_detailed
+        )
 
         await self.task._run(
             {
@@ -1943,6 +1957,37 @@ class BgpNexthopGroupHighWatermarkTest(unittest.IsolatedAsyncioTestCase):
         sample = next(iter(self.task._data.values()))
         self.assertIs(summary, sample)
         get_detailed.assert_not_awaited()
+
+    @patch(_DETAILED_READ, new_callable=AsyncMock)
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_oversized_detailed_read_drops_only_that_sample(
+        self,
+        mock_get_driver: AsyncMock,
+        mock_get_summary: AsyncMock,
+        mock_detailed_read: AsyncMock,
+    ) -> None:
+        mock_get_summary.return_value = _summary(1)
+        mock_detailed_read.side_effect = NexthopGroupDataTooLargeError(
+            "show nexthop-group | json: more than 67108864 bytes"
+        )
+        params = {
+            "hostname": "bag012.ash6",
+            "threshold": 10_000,
+            "max_programmed_groups": 1000,
+        }
+
+        await self.task._run(params)
+
+        self.assertEqual({}, self.task._data)
+        error_log = t.cast(MagicMock, self.task.logger.error)
+        self.assertIn("more than 67108864 bytes", str(error_log.call_args))
+
+        mock_detailed_read.side_effect = None
+        mock_detailed_read.return_value = {"nexthopGroups": {}}
+        await self.task._run(params)
+
+        self.assertEqual(1, len(self.task._data))
 
 
 class BgpNexthopGroupVerdictTest(unittest.TestCase):

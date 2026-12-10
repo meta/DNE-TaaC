@@ -1,11 +1,14 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 # pyre-strict
+import base64
+import json
 import logging
 import re
 import shlex
 import time
 import typing as t
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import List, Optional
@@ -804,6 +807,10 @@ class AgentLogTooLargeError(Exception):
     """An agent log still exceeds one FCR read after filtering on the device."""
 
 
+class NexthopGroupDataTooLargeError(Exception):
+    """The compressed nexthop-group table exceeds its read budget."""
+
+
 class RotatedAgentLogUnreadableError(Exception):
     """A rotation found on the device could not be read in full."""
 
@@ -1410,6 +1417,169 @@ def parse_programmed_nexthop_group_sizes(data: t.Any) -> dict[str, int]:
         ) in _parse_nexthop_group_rows(data).items()
         if programmed
     }
+
+
+NEXTHOP_GROUP_JSON_COMMAND = "show nexthop-group | json"
+# FCR returns at most 100 MiB per command. A synthetic 4,369 x 140-entry table
+# compresses to 21-54 MiB of base64, depending on how random its counters are.
+NEXTHOP_GROUP_READ_MAX_BYTES = 64 * 1024 * 1024
+_NHG_TRUNCATED_MARKER = "__TAAC_NHG_TRUNCATED__"
+# Followed by the exit statuses of the CLI, gzip, base64 and awk, then `time`
+# real/user/sys seconds for the CLI and for gzip.
+_NHG_STATS_MARKER = "__TAAC_NHG_STATS__"
+_NHG_READ_STAGES = ("CLI", "gzip", "base64", "awk")
+
+
+@dataclass(frozen=True)
+class _NexthopGroupReadStats:
+    """Where one compressed nexthop-group read spent its time and bytes."""
+
+    cli_wall_seconds: float
+    cli_cpu_seconds: float
+    gzip_wall_seconds: float
+    gzip_cpu_seconds: float
+    raw_bytes: int
+    gzip_bytes: int
+    encoded_bytes: int
+
+
+def _build_nexthop_group_read_cmd(max_bytes: int) -> str:
+    cli = f"/usr/bin/Cli -p 15 -c {shlex.quote(NEXTHOP_GROUP_JSON_COMMAND)}"
+    return _wrap_in_privileged_shell(
+        "if d=$(mktemp -d); then TIMEFORMAT='%R %U %S'; "
+        f'{{ time {cli} 2>&1; echo $? > "$d/rc"; }} 2> "$d/cli" '
+        '| { time gzip -1; } 2> "$d/gzip" | base64 '
+        f"| LC_ALL=C awk -v max={int(max_bytes)} -v marker={_NHG_TRUNCATED_MARKER} "
+        f"{shlex.quote(_LIVE_LOG_BUDGET_AWK)}; "
+        'p="${PIPESTATUS[1]} ${PIPESTATUS[2]} ${PIPESTATUS[3]}"; '
+        f'echo "{_NHG_STATS_MARKER} $(cat "$d/rc") $p $(tail -n 1 "$d/cli") '
+        '$(tail -n 1 "$d/gzip")"; rm -rf -- "$d"; fi'
+    )
+
+
+def _parse_nexthop_group_read_stats(line: str) -> tuple[list[int], list[float]]:
+    marker, *fields = line.split()
+    statuses = fields[: len(_NHG_READ_STAGES)]
+    if (
+        marker != _NHG_STATS_MARKER
+        or len(fields) != len(_NHG_READ_STAGES) + 6
+        or not all(status.isdigit() for status in statuses)
+    ):
+        raise ValueError(
+            f"{NEXTHOP_GROUP_JSON_COMMAND}: the device read did not finish or "
+            f"reported no exit statuses (last line {line!r})"
+        )
+    seconds = [
+        float(field.replace(",", ".")) for field in fields[len(_NHG_READ_STAGES) :]
+    ]
+    return [int(status) for status in statuses], seconds
+
+
+def _output_head(encoded: str) -> str:
+    try:
+        compressed = base64.b64decode(encoded)
+        return repr(zlib.decompressobj(wbits=31).decompress(compressed, 200))
+    except (ValueError, zlib.error):
+        return "undecodable"
+
+
+def _parse_nexthop_group_json(raw: bytes) -> dict[str, t.Any]:
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise ValueError(
+            f"{NEXTHOP_GROUP_JSON_COMMAND}: output is not JSON ({error}); it began "
+            f"{raw[:200]!r}"
+        ) from error
+    if not isinstance(data, dict):
+        raise ValueError(f"{NEXTHOP_GROUP_JSON_COMMAND} is not a JSON object")
+    if data.get("errors"):
+        raise ValueError(
+            f"{NEXTHOP_GROUP_JSON_COMMAND} returned error {data['errors']}"
+        )
+    return data
+
+
+def _decode_nexthop_group_read(
+    reply: str, max_bytes: int
+) -> tuple[dict[str, t.Any], _NexthopGroupReadStats]:
+    *payload, stats_line = reply.splitlines() or [""]
+    statuses, (cli_real, cli_user, cli_sys, gz_real, gz_user, gz_sys) = (
+        _parse_nexthop_group_read_stats(stats_line)
+    )
+    # Checked first: the cut at the budget stops every upstream stage.
+    if payload and payload[-1].strip() == _NHG_TRUNCATED_MARKER:
+        raise NexthopGroupDataTooLargeError(
+            f"{NEXTHOP_GROUP_JSON_COMMAND}: more than {max_bytes} bytes after "
+            f"gzip and base64 on the device (CLI ran {cli_real:.1f} s); not read "
+            "over FCR"
+        )
+    encoded = "".join("".join(payload).split())
+    failed = [
+        f"{stage} exit {status}"
+        for stage, status in zip(_NHG_READ_STAGES, statuses)
+        if status
+    ]
+    if failed:
+        raise ValueError(
+            f"{NEXTHOP_GROUP_JSON_COMMAND} failed on the device "
+            f"({', '.join(failed)}); output began {_output_head(encoded)}"
+        )
+    try:
+        compressed = base64.b64decode(encoded, validate=True)
+        raw = zlib.decompress(compressed, wbits=31)
+    except (ValueError, zlib.error) as error:
+        raise ValueError(
+            f"{NEXTHOP_GROUP_JSON_COMMAND}: could not decode the device reply "
+            f"({len(encoded)} base64 bytes): {error}"
+        ) from error
+    data = _parse_nexthop_group_json(raw)
+    stats = _NexthopGroupReadStats(
+        cli_wall_seconds=cli_real,
+        cli_cpu_seconds=cli_user + cli_sys,
+        gzip_wall_seconds=gz_real,
+        gzip_cpu_seconds=gz_user + gz_sys,
+        raw_bytes=len(raw),
+        gzip_bytes=len(compressed),
+        encoded_bytes=len(encoded),
+    )
+    return data, stats
+
+
+async def get_compressed_nexthop_group_data(
+    driver: t.Any,
+    *,
+    max_bytes: int = NEXTHOP_GROUP_READ_MAX_BYTES,
+) -> dict[str, t.Any]:
+    """Read ``show nexthop-group | json`` gzip-compressed on the device.
+
+    The CLI output streams through ``gzip -1`` and base64 on the device; the
+    host decodes and parses it, so callers get what the uncompressed read
+    returns. Per-stage times and sizes are logged at INFO.
+
+    Raises:
+        NexthopGroupDataTooLargeError: The base64 reply exceeds ``max_bytes``;
+            nothing is truncated.
+        ValueError: The reply could not be decoded, or the CLI output is not
+            a JSON object.
+    """
+    started = time.monotonic()
+    output = await driver.async_execute_show_or_configure_cmd_on_shell(
+        _build_nexthop_group_read_cmd(max_bytes)
+    )
+    round_trip = time.monotonic() - started
+    data, stats = _decode_nexthop_group_read(
+        _extract_marked_output(output, NEXTHOP_GROUP_JSON_COMMAND), max_bytes
+    )
+    logger.info(
+        f"[ARISTA_UTILS] {NEXTHOP_GROUP_JSON_COMMAND}: {round_trip:.1f} s round "
+        f"trip, {time.monotonic() - started - round_trip:.1f} s host decode; CLI "
+        f"{stats.cli_wall_seconds:.1f} s wall, "
+        f"{stats.cli_cpu_seconds:.1f} s CPU; gzip {stats.gzip_wall_seconds:.1f} s "
+        f"wall, {stats.gzip_cpu_seconds:.1f} s CPU; {stats.raw_bytes} raw bytes, "
+        f"{stats.gzip_bytes} gzip bytes, {stats.encoded_bytes} base64 bytes"
+    )
+    return data
 
 
 async def get_bgpcpp_version(driver: t.Any) -> str:

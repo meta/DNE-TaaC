@@ -16,6 +16,7 @@ from taac.tasks.thrift_stress_payloads import (
     ThriftStressCall,
 )
 from taac.utils.arista_utils import (
+    get_compressed_nexthop_group_data,
     get_nexthop_group_summary,
     NexthopGroupSummary,
     parse_bgp_nexthop_group_sizes,
@@ -1313,7 +1314,7 @@ class NexthopGroupPoll(PeriodicTask):
                 or params.get("max_programmed_groups") is not None
                 or params.get("min_bgp_multiway_groups") is not None
             ):
-                group_data = await driver.get_nexthop_group_data()
+                group_data = await get_compressed_nexthop_group_data(driver)
                 bgp_group_sizes = (
                     parse_bgp_nexthop_group_sizes(group_data)
                     if params.get("min_bgp_groups") is not None

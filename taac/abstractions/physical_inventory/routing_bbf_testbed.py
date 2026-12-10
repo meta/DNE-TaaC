@@ -23,6 +23,9 @@ from taac.abstractions.physical_interface_semantics import (
     PhysicalInterfaceProfile,
     PhysicalLinkRate,
 )
+from taac.abstractions.physical_inventory.ixia_chassis import (
+    IXIA34,
+)
 from taac.abstractions.physical_inventory.physical_inventory import (
     PhysicalInventory,
 )
@@ -32,7 +35,7 @@ from taac.abstractions.topology.model import (
 )
 
 
-IXIA34_ASH6 = "2401:db00:2066:317c:21a:c5ff:fe01:a904"
+IXIA34_ASH6 = IXIA34.management_address
 
 
 def _standalone_link(

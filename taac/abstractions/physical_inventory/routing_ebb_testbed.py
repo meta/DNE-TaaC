@@ -52,6 +52,10 @@ from taac.abstractions.physical_interface_semantics import (
     PhysicalInterfaceProfile,
     PhysicalLinkRate,
 )
+from taac.abstractions.physical_inventory.ixia_chassis import (
+    IXIA03,
+    IXIA11,
+)
 from taac.abstractions.physical_inventory.physical_inventory import (
     PhysicalInventory,
 )
@@ -81,8 +85,8 @@ _EBB_BGPCPP_PATH = "taac/ebb_ci_cd_configs/ebb_full_scale_bgpcpp_config"
 _EBB_PHYSICAL_INTERFACE_PROFILE = PhysicalInterfaceProfile(
     rate=PhysicalLinkRate(aggregate_gbps=100, lane_count=2)
 )
-IXIA03_ASH6 = "2401:db00:2066:3036::3003"
-IXIA11_ASH6 = "2401:db00:2066:303b::3001"
+IXIA03_ASH6 = IXIA03.management_address
+IXIA11_ASH6 = IXIA11.management_address
 
 
 # ─── Lab-wiring helpers (used by the ebXX.lab.ash6 + bgp.eb.test.ash6 boxes) ───

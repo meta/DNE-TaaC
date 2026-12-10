@@ -15,24 +15,13 @@ The physical inventory supplies the cabling and lab credentials. Each rig select
 ──────────────────────────────────────────────────────────────────────────
  §2  IXIA chassis inventory
 ──────────────────────────────────────────────────────────────────────────
-Each chassis has TWO addresses and they are not interchangeable:
+    Chassis  Hostname                Management address                        Routing use                        KNC handle
+    ───────  ──────────────────────  ────────────────────────────────────────  ─────────────────────────────────  ─────────────
+    IXIA03   ixia03.netcastle.ash6    2401:db00:2066:3036::3003                   EBB primary                        —
+    IXIA11   ixia11.netcastle.ash6    2401:db00:2066:303b::3001                   EBB secondary, EB lab, DCN, IxANVL 192.168.124.1
+    IXIA34   ixia34.netcastle.ash6    2401:db00:2066:317c:21a:c5ff:fe01:a904     BBF primary                        —
 
-    Handle             Address                      Who uses it
-    ─────────────────  ───────────────────────────  ──────────────────────
-    IXIA11_ASH6        2401:db00:2066:303b::3001    Netcastle / DICE, as
-                                                    the routable management
-                                                    address of the chassis
-    knc_chassis        192.168.124.1                The KNC application, as
-                                                    the chassis handle
-                                                    inside a
-                                                    "chassis;card;port"
-                                                    port string
-    knc_host           ixia11.netcastle.ash6        The KNC web app host,
-                                                    which is what --ixia
-                                                    names
-
-The same physical chassis. Use ``knc_chassis`` in KNC port keys and the
-management address to select the inventory's primary or secondary profile.
+`ixia_chassis.py` defines one record per chassis. TAAC/DICE uses the management address for port binding. IxANVL uses the IXIA11 hostname for `--ixia` and the KNC handle for `chassis;card;port` keys. A dash means this inventory defines no KNC capability for that chassis.
 
 ──────────────────────────────────────────────────────────────────────────
  §3  Figure A — IxANVL conformance rig (ASH6)
@@ -74,33 +63,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from taac.abstractions.physical_inventory.ixia_chassis import (
+    IXIA11,
+    IxiaChassis,
+)
 from taac.abstractions.physical_inventory.physical_inventory import (
     PhysicalInventory,
 )
 from taac.abstractions.physical_inventory.routing_ebb_testbed import (
     EB03_LAB_ASH6,
-    IXIA11_ASH6,
     NRQEB010_ASH6,
-)
-
-
-@dataclass(frozen=True)
-class IxanvlChassis:
-    """One IXIA chassis, under all three of the names it answers to."""
-
-    # What ``--ixia`` names: the KNC web application host.
-    knc_host: str
-    # The chassis handle the KNC app expects inside a port string.
-    knc_chassis: str
-    # The routable management address DICE binds as
-    # ``PhysicalInventory.primary_ixia_chassis_ip``.
-    management_address: str
-
-
-IXIA11 = IxanvlChassis(
-    knc_host="ixia11.netcastle.ash6",
-    knc_chassis="192.168.124.1",
-    management_address=IXIA11_ASH6,
 )
 
 
@@ -108,16 +80,20 @@ IXIA11 = IxanvlChassis(
 class IxanvlRig:
     """An ``(IXIA chassis, DUT)`` pair the conformance runner can be pointed at."""
 
-    chassis: IxanvlChassis
+    chassis: IxiaChassis
     inventory: PhysicalInventory
     dut_interfaces: tuple[str, ...] = ()
     bgp_as_override: int | None = None
 
     def __post_init__(self) -> None:
+        if not self.chassis.supports_knc:
+            raise ValueError(
+                f"IxanvlRig: no KNC configuration for {self.chassis.hostname}"
+            )
         ports = self._chassis_ports()
         if not ports:
             raise ValueError(
-                f"IxanvlRig {self.device_name}: no cabling on {self.chassis.knc_host}"
+                f"IxanvlRig {self.device_name}: no cabling on {self.chassis.hostname}"
             )
         available = {interface for interface, _ in ports}
         missing = set(self.dut_interfaces) - available
@@ -138,7 +114,7 @@ class IxanvlRig:
             return self.inventory.secondary_ixia_ports
         raise ValueError(
             f"IxanvlRig {self.device_name}: no inventory profile for "
-            f"{self.chassis.knc_host} ({address})"
+            f"{self.chassis.hostname} ({address})"
         )
 
     @property
@@ -204,11 +180,11 @@ IXANVL_NRQEB010_ASH6 = IxanvlRig(
 # one chassis once a secondary is cabled, which is why the key is the pair
 # and not the DUT alone.
 IXANVL_RIGS: dict[tuple[str, str], IxanvlRig] = {
-    (IXANVL_EB03_ASH6.chassis.knc_host, IXANVL_EB03_ASH6.device_name): (
+    (IXANVL_EB03_ASH6.chassis.hostname, IXANVL_EB03_ASH6.device_name): (
         IXANVL_EB03_ASH6
     ),
     (
-        IXANVL_NRQEB010_ASH6.chassis.knc_host,
+        IXANVL_NRQEB010_ASH6.chassis.hostname,
         IXANVL_NRQEB010_ASH6.device_name,
     ): IXANVL_NRQEB010_ASH6,
 }

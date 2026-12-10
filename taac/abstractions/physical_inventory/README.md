@@ -7,6 +7,7 @@ intent. The schema is not owned by routing testconfigs.
 ## Layout
 
 - `physical_inventory.py`: domain-neutral framework definition.
+- `ixia_chassis.py`: shared ASH6 chassis addresses and optional KNC capability.
 - `routing_ebb_testbed.py`: BAG and EB-family routing inventories.
 - `routing_bbf_testbed.py`: BBF data-leaf, spine, and control-leaf inventories.
 - `routing_dcn_testbed.py`: FBOSS and DCN routing inventories.

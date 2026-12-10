@@ -2,13 +2,16 @@
 # pyre-unsafe
 """Physical inventories for routing FBOSS and DCN testbeds."""
 
+from taac.abstractions.physical_inventory.ixia_chassis import (
+    IXIA11,
+)
 from taac.abstractions.physical_inventory.physical_inventory import (
     PhysicalInventory,
 )
 
 
 _EBB_BGPCPP_PATH = "taac/ebb_ci_cd_configs/ebb_full_scale_bgpcpp_config"
-IXIA11_ASH6 = "2401:db00:2066:303b::3001"
+IXIA11_ASH6 = IXIA11.management_address
 
 
 def _ebb_peer_groups() -> dict[str, str]:

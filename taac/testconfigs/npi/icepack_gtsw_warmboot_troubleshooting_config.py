@@ -126,7 +126,7 @@ _PROVISION_ETH1_1_3_IP_SETUP_TASKS = [
 
 NPI_ICEPACK_GTSW007_WARMBOOT_TROUBLESHOOTING_TEST_CONFIG = TestConfig(
     name="NPI_ICEPACK_GTSW007_WARMBOOT_TROUBLESHOOTING_TEST_CONFIG",
-    basset_pool="dne.test",
+    basset_pool="dne.regression",
     # Isolation would disable the fabric links checked by the BGP precheck.
     tags=[TESTBED_ISOLATION_BYPASS_TAG],
     endpoints=ICEPACK_GTSW007_WARMBOOT_ENDPOINTS,

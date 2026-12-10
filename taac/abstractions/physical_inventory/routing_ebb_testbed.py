@@ -4,7 +4,7 @@
 
 §1 Purpose
 ==========
-Framework-owned inventories for the ASH6 NRQ EBB Conveyor fleet, including
+Framework-owned inventories for the ASH6 NRQ EBB Conveyor and ad-hoc fleets,
 the single-DUT IxANVL conformance rig (``nrqeb010``), ancillary EB0x lab
 devices, the historical SNC1 BAG, the per-developer EBB box, and the SNC1
 Arista device.
@@ -26,14 +26,22 @@ secondary wiring profile and remains primary for the EB0x lab devices.
     1/{89..92} -- Eth3/35/{1..4} nrqeb008  10/{1..4} -- Eth3/36/{1..4}
     1/{93..96} -- Eth3/35/{1..4} nrqeb009  10/{5..8} -- Eth3/36/{1..4}
 
-    Conformance-only single DUT (no OpenR pair, no secondary chassis):
-    7/{2..4} -- Eth3/36/{2..4} nrqeb010  (IXIA11; DIface-0/1/2 in that order;
-    lane 1 carries no light, per LLDP)
+    EBB3 ad-hoc wiring (separate from the IxANVL port selection):
+    IXIA03 1/{49..52} -- Eth3/35/{1..4} nrqeb010 Eth3/36/{1..4} -- IXIA11 7/{1..4}
+    IXIA03 1/{53..56} -- Eth3/35/{1..4} nrqeb011 Eth3/36/{1..4} -- IXIA11 7/{5..8}
+    IXIA03 1/{57..60} -- Eth3/35/{1..4} nrqeb012 Eth3/36/{1..4} -- IXIA11 8/{1..4}
+    IXIA03 1/{61..64} -- Eth3/35/{1..4} nrqeb013 Eth3/36/{1..4} -- IXIA11 8/{5..8}
+
+    IxANVL uses nrqeb010 on IXIA11 7/{2..4} as DIface-0/1/2.
 
     nrqeb006 Eth3/1/1 -- Eth3/1/1 nrqeb007   po100306 owner link
     nrqeb006 Eth3/2/1 -- Eth3/2/1 nrqeb007   po100307 owner link
     nrqeb008 Eth3/1/1 -- Eth3/1/1 nrqeb009   po100308 owner link
     nrqeb008 Eth3/2/1 -- Eth3/2/1 nrqeb009   po100309 owner link
+    nrqeb010 Eth3/1/1 -- Eth3/1/1 nrqeb011   po100310 owner link
+    nrqeb010 Eth3/2/1 -- Eth3/2/1 nrqeb011   po100311 owner link
+    nrqeb012 Eth3/1/1 -- Eth3/1/1 nrqeb013   po100312 owner link
+    nrqeb012 Eth3/2/1 -- Eth3/2/1 nrqeb013   po100313 owner link
 
 §4 Figure B — ownership-pair zoom
 =================================
@@ -44,8 +52,7 @@ injects only its own synthetic KvStore adjacency state.
 
 §5 Naming convention
 ====================
-``port_channel_id = 1003NN`` maps to the owner whose hostname ends in ``NN``:
-``po100306`` through ``po100309`` map to ``nrqeb006`` through ``nrqeb009``.
+``port_channel_id = 1003NN`` maps to the owner whose hostname ends in ``NN``.
 
 §6 See also
 ==========
@@ -337,13 +344,101 @@ NRQEB009_ASH6 = PhysicalInventory(
 )
 
 
-# ─── NRQEB010 — IxANVL conformance single DUT ────────────────────────────
-# Conformance-only: three IXIA11 links in DIface order, no OpenR pair and
-# no secondary chassis. The DUT and IxANVL configs both resolve from this
-# record, as they do from EB03_LAB_ASH6. The BGP AS is the one the
-# conformance configs apply; NRQ devices are reached through FCR, so no
-# lab login fields are set. Lane 1 (7/1) carries no light, so the rig
-# uses lanes 2-4; lane order, not the lane numbers, decides DIface-N.
+def _ebb3_link(owner: int, helper: int, member: str) -> OpenRStandaloneLink:
+    def endpoint(number: int) -> OpenRStandaloneEndpoint:
+        channel_suffix = 300 + owner
+        side = number % 2
+        return OpenRStandaloneEndpoint(
+            hostname=f"nrqeb{number:03d}.ash6",
+            member_interface=member,
+            ipv4_cidr=f"10.217.{owner}.{number}/31",
+            ipv6_cidr=f"2620:0:1cff:dead:bef1:100:13:{channel_suffix}{side}/127",
+            link_local_cidr=f"fe80::100:{channel_suffix}:{side}/64",
+        )
+
+    return OpenRStandaloneLink(
+        port_channel_id=100300 + owner,
+        owner=endpoint(owner),
+        helper=endpoint(helper),
+        speed="400g",
+    )
+
+
+def _ebb3_inventory(
+    number: int,
+    *,
+    ixia03_first_port: int,
+    ixia11_card: int,
+    ixia11_first_port: int,
+    owned_link: OpenRStandaloneLink,
+    reciprocal_link: OpenRStandaloneLink,
+) -> PhysicalInventory:
+    return PhysicalInventory(
+        device_name=owned_link.owner.hostname,
+        basset_pool="routing.qual",
+        network_role=NetworkRole.EB,
+        default_physical_interface_profile=_EBB_PHYSICAL_INTERFACE_PROFILE,
+        usage=frozenset({"adhoc", "qual"}),
+        primary_ixia_chassis_ip=IXIA03_ASH6,
+        secondary_ixia_chassis_ip=IXIA11_ASH6,
+        ixia_ports=[
+            (f"Ethernet3/35/{lane + 1}", f"1/{ixia03_first_port + lane}")
+            for lane in range(4)
+        ],
+        secondary_ixia_ports=[
+            (f"Ethernet3/36/{lane + 1}", f"{ixia11_card}/{ixia11_first_port + lane}")
+            for lane in range(4)
+        ],
+        dut_bgp_as=65000 + number,
+        bgpcpp_configerator_path=_EBB_BGPCPP_PATH,
+        openr_configerator_path=f"taac/nrq_standalone_openr/nrqeb{number:03d}_ash6_openr_config",
+        openr_standalone_link=owned_link,
+        reciprocal_openr_link=reciprocal_link,
+        peer_groups=_ebb_peer_groups(),
+    )
+
+
+_NRQEB010_OPENR_LINK = _ebb3_link(10, 11, "Ethernet3/1/1")
+_NRQEB011_OPENR_LINK = _ebb3_link(11, 10, "Ethernet3/2/1")
+_NRQEB012_OPENR_LINK = _ebb3_link(12, 13, "Ethernet3/1/1")
+_NRQEB013_OPENR_LINK = _ebb3_link(13, 12, "Ethernet3/2/1")
+
+NRQEB010_EBB3_ASH6 = _ebb3_inventory(
+    10,
+    ixia03_first_port=49,
+    ixia11_card=7,
+    ixia11_first_port=1,
+    owned_link=_NRQEB010_OPENR_LINK,
+    reciprocal_link=_NRQEB011_OPENR_LINK,
+)
+NRQEB011_ASH6 = _ebb3_inventory(
+    11,
+    ixia03_first_port=53,
+    ixia11_card=7,
+    ixia11_first_port=5,
+    owned_link=_NRQEB011_OPENR_LINK,
+    reciprocal_link=_NRQEB010_OPENR_LINK,
+)
+NRQEB012_ASH6 = _ebb3_inventory(
+    12,
+    ixia03_first_port=57,
+    ixia11_card=8,
+    ixia11_first_port=1,
+    owned_link=_NRQEB012_OPENR_LINK,
+    reciprocal_link=_NRQEB013_OPENR_LINK,
+)
+NRQEB013_ASH6 = _ebb3_inventory(
+    13,
+    ixia03_first_port=61,
+    ixia11_card=8,
+    ixia11_first_port=5,
+    owned_link=_NRQEB013_OPENR_LINK,
+    reciprocal_link=_NRQEB012_OPENR_LINK,
+)
+
+
+# Keep the three existing IxANVL lanes in DIface order. Lane 7/1 is only in
+# NRQEB010_EBB3_ASH6. NRQ devices use FCR; no lab login fields are set.
 NRQEB010_ASH6 = PhysicalInventory(
     device_name="nrqeb010.ash6",
     network_role=NetworkRole.EB,

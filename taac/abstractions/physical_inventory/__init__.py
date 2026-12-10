@@ -12,6 +12,20 @@ from taac.abstractions.physical_inventory.physical_inventory import (
     PhysicalInventory,
     VALID_USAGES,
 )
+from taac.abstractions.physical_inventory.routing_bbf_testbed import (
+    NRQEB021_ASH6,
+    NRQEB022_ASH6,
+    NRQEB023_ASH6,
+    NRQEB024_ASH6,
+    NRQEB025_ASH6,
+    NRQEB026_ASH6,
+    NRQEB027_ASH6,
+    NRQEB028_ASH6,
+    NRQEB029_ASH6,
+    NRQEB030_ASH6,
+    NRQEB031_ASH6,
+    NRQEB032_ASH6,
+)
 from taac.abstractions.physical_inventory.routing_cte_testbed import (
     CTE_UCMP_QZD_PHYSICAL_INVENTORY,
     CTE_UCMP_STAND_ALONE_PHYSICAL_INVENTORY,
@@ -40,6 +54,10 @@ from taac.abstractions.physical_inventory.routing_ebb_testbed import (
     NRQEB008_ASH6,
     NRQEB009_ASH6,
     NRQEB010_ASH6,
+    NRQEB010_EBB3_ASH6,
+    NRQEB011_ASH6,
+    NRQEB012_ASH6,
+    NRQEB013_ASH6,
 )
 from taac.abstractions.topology.model import OpenRStandaloneLink
 
@@ -64,6 +82,22 @@ __all__ = (
     "NRQEB008_ASH6",
     "NRQEB009_ASH6",
     "NRQEB010_ASH6",
+    "NRQEB010_EBB3_ASH6",
+    "NRQEB011_ASH6",
+    "NRQEB012_ASH6",
+    "NRQEB013_ASH6",
+    "NRQEB021_ASH6",
+    "NRQEB022_ASH6",
+    "NRQEB023_ASH6",
+    "NRQEB024_ASH6",
+    "NRQEB025_ASH6",
+    "NRQEB026_ASH6",
+    "NRQEB027_ASH6",
+    "NRQEB028_ASH6",
+    "NRQEB029_ASH6",
+    "NRQEB030_ASH6",
+    "NRQEB031_ASH6",
+    "NRQEB032_ASH6",
     "PhysicalInventory",
     "PhysicalInterfaceProfile",
     "PhysicalLinkRate",
@@ -107,12 +141,10 @@ def build_openr_standalone_interface_claims(
 def get_openr_standalone_interface_claims(
     bound_inventory: PhysicalInventory | None = None,
 ) -> dict[str, frozenset[str]]:
-    """Project registered owner links plus the explicitly bound inventory."""
-    inventories = [
-        globals()[name]
-        for name in __all__
-        if isinstance(globals()[name], PhysicalInventory)
-    ]
+    """Project live standing links plus the explicitly bound inventory."""
+    # Register only provisioned baselines. An inventory export can describe
+    # a candidate link without exempting it from testbed isolation.
+    inventories = [NRQEB006_ASH6, NRQEB007_ASH6, NRQEB008_ASH6, NRQEB009_ASH6]
     if bound_inventory is not None:
         inventories.append(bound_inventory)
     return build_openr_standalone_interface_claims(

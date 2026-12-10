@@ -8,6 +8,7 @@ intent. The schema is not owned by routing testconfigs.
 
 - `physical_inventory.py`: domain-neutral framework definition.
 - `routing_ebb_testbed.py`: BAG and EB-family routing inventories.
+- `routing_bbf_testbed.py`: BBF data-leaf, spine, and control-leaf inventories.
 - `routing_dcn_testbed.py`: FBOSS and DCN routing inventories.
 - `routing_cte_testbed.py`: CTE routing inventories.
 - `__init__.py`: public inventory import surface.

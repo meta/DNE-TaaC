@@ -5,7 +5,7 @@ through standard Python packages. It coexists with the Docker build.
 
 ## Installation
 
-Use a Python 3.12 virtual environment on Linux x86_64 with glibc 2.34 or newer. The current artifacts
+Use a Python 3.14 virtual environment on Linux x86_64 with glibc 2.34 or newer. The current artifacts
 contain native extensions built for that interpreter and platform.
 
 From a wheelhouse containing `dne-taac` and `dne-taac-runtime`:
@@ -78,7 +78,7 @@ The internal packaging target builds the native runtime with shared Buck
 Python build frontend in a Meta-managed environment:
 
 ```bash
-buck2 build fbcode//neteng/test_infra/dne/taac/internal/oss_packaging:wheels_py312 \
+buck2 build fbcode//neteng/test_infra/dne/taac/internal/oss_packaging:wheels_py314 \
   --show-full-json-output
 ```
 

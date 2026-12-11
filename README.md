@@ -65,7 +65,7 @@ First build takes ~22 min cold (mostly the deps compile). Docker's layer cache m
 TAAC also has a Python package build that uses standard `pyproject.toml`
 metadata. The existing Docker build is another supported workflow.
 
-The initial package artifacts target Linux x86_64 and CPython 3.12. Until the
+The initial package artifacts target Linux x86_64 and CPython 3.14. Until the
 native runtime wheel is published, install from a release wheelhouse:
 
 ```bash

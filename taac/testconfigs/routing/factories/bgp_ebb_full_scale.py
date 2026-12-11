@@ -1970,6 +1970,7 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
     enable_daemon_restart_matrix: bool = False,
     precheck_convergence: PrecheckConvergenceBudget | None = None,
     ixia_bgp_high_scale_route_mode: bool = False,
+    guard_openr_persistent_store: bool = False,
 ) -> TestConfig:
     """Build one selectable test suite on the canonical EBB full-scale topology.
 
@@ -2022,6 +2023,8 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
             route-range storage) before protocols start. For a binding whose
             whole peer population shares one IXIA port CPU that otherwise runs
             out of memory.
+        guard_openr_persistent_store: Opt in to exact Open/R store restoration
+            for an ad hoc standalone run with a stopped Open/R baseline.
     """
     if setup_only and playbooks_selected is not None:
         raise ValueError("setup_only requires playbooks_selected=None")
@@ -2118,6 +2121,7 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
             bgpcpp_logging_config_override=bgpcpp_logging_config_override,
             fibagent_bgp_nhg_watermark_high=fibagent_bgp_nhg_watermark_high,
             fibagent_bgp_nhg_watermark_low=fibagent_bgp_nhg_watermark_low,
+            guard_openr_persistent_store=guard_openr_persistent_store,
         ),
     )
     if selected_tc7_playbooks:

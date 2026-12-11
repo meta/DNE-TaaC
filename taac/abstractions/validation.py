@@ -2645,6 +2645,7 @@ def _validate_routing_device_config(
         "update_group_enable",
         "enable_next_hop_tracking",
         "enable_dynamic_policy_evaluation",
+        "guard_openr_persistent_store",
     ):
         if not isinstance(getattr(config, attr), bool):
             issues.append(

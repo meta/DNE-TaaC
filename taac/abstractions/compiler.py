@@ -195,6 +195,15 @@ _EBB_FULL_SCALE_SETUP_ARTIFACTS = frozenset(
         "/etc/openr_config",
     }
 )
+# Snapshot and exactly restore the Open/R binary persistent store.
+_EBB_FULL_SCALE_OPENR_STATE_GUARD_FILES: tuple[tuple[str, str], ...] = (
+    *_EBB_FULL_SCALE_STATE_GUARD_FILES,
+    ("openr_persistent_config_store", "/mnt/flash/openr_persistent_config_store.bin"),
+)
+# Destination -> writer daemon that must read back stopped before snapshot or restore.
+_EBB_FULL_SCALE_OPENR_STOPPED_FILE_WRITERS: dict[str, str] = {
+    "/mnt/flash/openr_persistent_config_store.bin": "Openr",
+}
 _EBB_STATE_GUARD_FIREWALL_CHAINS = (
     {"family": "ipv4", "chain": "EOS_BGP"},
     {"family": "ipv6", "chain": "EOS_BGP"},
@@ -5281,6 +5290,9 @@ def _eos_bgpcpp_teardown_plan(
             if _ebb_full_scale_state_guard_namespace(bound) is not None
             else {}
         ),
+        guard_openr_persistent_store=_ebb_full_scale_should_guard_openr_persistent_store(
+            bound, openr_inputs.mode
+        ),
     )
     tasks.extend(state_guard_restores)
     return TeardownPlan(
@@ -5658,6 +5670,9 @@ class EosBgpCppCompiler(TopologyCompiler):
             device_name=args.interfaces.device_name,
             operation_namespace=args.device_state_guard_namespace,
             scoped_config=_ebb_full_scale_scoped_config(bound, args),
+            guard_openr_persistent_store=_ebb_full_scale_should_guard_openr_persistent_store(
+                bound, openr_inputs.mode
+            ),
         )
         link = openr_inputs.standalone_link
         native_pre_ixia_tasks = [
@@ -6591,8 +6606,15 @@ def _ebb_device_state_guard_tasks(
     symlink_aware_files: t.Sequence[tuple[str, str]] = (),
     scoped_config: EbbScopedRoutingConfigParams | None = None,
     setup_artifacts: t.AbstractSet[str] = frozenset(),
+    stopped_file_writers: t.Mapping[str, str] | None = None,
 ) -> tuple[list[t.Any], list[t.Any]]:
     component_operation_id = f"{operation_namespace}:routing_component"
+    writers = stopped_file_writers or {}
+    snapshot_options: dict[str, t.Any] = (
+        {"require_stopped_daemons": list(dict.fromkeys(writers.values()))}
+        if writers
+        else {}
+    )
     guarded_files = [
         (f"{operation_namespace}:{suffix}", destination, preserve_symlink)
         for files, preserve_symlink in (
@@ -6610,6 +6632,7 @@ def _ebb_device_state_guard_tasks(
             daemon_names=[*BGPCPP_DAEMONS, "BgpTcpdump"],
             directory_paths=list(_EBB_STATE_GUARD_DIRECTORIES),
             firewall_chains=list(_EBB_STATE_GUARD_FIREWALL_CHAINS),
+            **snapshot_options,
             **(
                 scoped_config
                 if scoped_config is not None
@@ -6623,6 +6646,11 @@ def _ebb_device_state_guard_tasks(
                 operation_id=operation_id,
                 destination=destination,
                 **({"preserve_symlink": True} if preserve_symlink else {}),
+                **(
+                    dict[str, t.Any](stopped_writer_daemon=writers[destination])
+                    if destination in writers
+                    else {}
+                ),
                 **({"require_absent": True} if destination in setup_artifacts else {}),
             )
             for operation_id, destination, preserve_symlink in guarded_files
@@ -6635,7 +6663,15 @@ def _ebb_device_state_guard_tasks(
             operation_id=component_operation_id,
             startup_path=_EBB_BGPCPP_STARTUP_PATH,
             file_restores=[
-                {"operation_id": operation_id, "destination": destination}
+                {
+                    "operation_id": operation_id,
+                    "destination": destination,
+                    **(
+                        {"stopped_writer_daemon": writers[destination]}
+                        if destination in writers
+                        else {}
+                    ),
+                }
                 for operation_id, destination, _ in guarded_files
             ],
             force_restart_daemons=["Bgpcpp"],
@@ -6698,20 +6734,56 @@ def _ebb_full_scale_state_guard_namespace(bound: BoundTopology) -> str | None:
     return bound.device_config.device_state_guard_namespace
 
 
+def _ebb_full_scale_should_guard_openr_persistent_store(
+    bound: BoundTopology, openr_mode: OpenRMode
+) -> bool:
+    config = bound.device_config
+    if config is None or not config.guard_openr_persistent_store:
+        return False
+    if (
+        openr_mode is not OpenRMode.STANDALONE
+        or _ebb_full_scale_state_guard_namespace(bound) is None
+    ):
+        raise TopologyValidationError(
+            bound.logical_topology.name,
+            [
+                ValidationIssue(
+                    path="device_config.guard_openr_persistent_store",
+                    code="invalid_persistent_store_guard_binding",
+                    message=(
+                        "Open/R persistent store guard requires a full-scale standalone "
+                        "binding with a device state guard namespace"
+                    ),
+                )
+            ],
+        )
+    return True
+
+
 def _ebb_full_scale_state_guard_tasks(
     *,
     device_name: str,
     operation_namespace: str | None,
     scoped_config: EbbScopedRoutingConfigParams | None = None,
+    guard_openr_persistent_store: bool = False,
 ) -> tuple[list[t.Any], list[t.Any]]:
     if operation_namespace is None:
         return [], []
     snapshots, restores = _ebb_device_state_guard_tasks(
         device_name=device_name,
         operation_namespace=operation_namespace,
-        symlink_aware_files=_EBB_FULL_SCALE_STATE_GUARD_FILES,
+        symlink_aware_files=(
+            _EBB_FULL_SCALE_OPENR_STATE_GUARD_FILES
+            if guard_openr_persistent_store
+            else _EBB_FULL_SCALE_STATE_GUARD_FILES
+        ),
         scoped_config=scoped_config,
         setup_artifacts=_EBB_FULL_SCALE_SETUP_ARTIFACTS,
+        stopped_file_writers=(
+            _EBB_FULL_SCALE_OPENR_STOPPED_FILE_WRITERS
+            if guard_openr_persistent_store
+            else None
+        ),
     )
     # Teardown may mutate the devices only once every snapshot exists.
     arm = _state_guard_arm_task(

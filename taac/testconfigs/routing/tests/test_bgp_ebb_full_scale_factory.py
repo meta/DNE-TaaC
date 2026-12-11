@@ -34,6 +34,7 @@ from taac.abstractions.topologies.ebb_full_scale import (
 )
 from taac.abstractions.topology.model import (
     BoundTopology,
+    LogicalTopology,
     NextHopMode,
     OpenRInjectionPlan,
     OpenRMode,
@@ -3338,6 +3339,124 @@ class SetupEosBgpFirewallOrderTest(unittest.TestCase):
                 self.assertGreater(
                     open_indices[-1], max(openr_indices, default=gate_index)
                 )
+
+
+class EbbPersistentStoreGuardFactoryTest(unittest.TestCase):
+    _STORE = "/mnt/flash/openr_persistent_config_store.bin"
+
+    def _build(
+        self,
+        scale: EbbScaleProfile,
+        *,
+        guard: bool,
+        profile: BgpPlusPlusProfile = BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+        topology_override: LogicalTopology | None = None,
+    ) -> taac_types.TestConfig:
+        return factory.create_bgp_ebb_full_scale_test_config(
+            NRQEB009_ASH6,
+            name="EBB_STORE_GUARD_TEST",
+            playbooks_selected=["bgp_ebb_ibgp_route_oscillation_playbook"],
+            profile=profile,
+            enable_update_group=False,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            next_hops=EBB_NEXT_HOPS_IXIA03,
+            scale=scale,
+            guard_openr_persistent_store=guard,
+            topology_override=topology_override,
+        )
+
+    def test_opt_in_binds_store_snapshot_arm_and_scoped_restore_to_dut(self) -> None:
+        plain = self._build(EBB_FY27_SCALE, guard=False)
+        guarded = self._build(EBB_FY27_SCALE, guard=True)
+        self.assertNotIn(self._STORE, str(thrift_to_json(plain)))
+        self.assertEqual(plain.playbooks, guarded.playbooks)
+        self.assertEqual(plain.endpoints, guarded.endpoints)
+        setup = [
+            (task.hostname, json.loads(task.params.json_params or "{}"))
+            for task in guarded.setup_tasks or []
+            if task.task_name == "eos_compiler_lifecycle" and task.params is not None
+        ]
+        ((component_index, component),) = [
+            (i, p)
+            for i, (_, p) in enumerate(setup)
+            if p.get("action") == "routing_component_snapshot"
+        ]
+        self.assertEqual(["Openr"], component["require_stopped_daemons"])
+        self.assertIn(
+            "Port-Channel100309",
+            component["routing_config_scope"]["protected_interfaces"],
+        )
+        ((store_index, store_host, store),) = [
+            (i, h, p)
+            for i, (h, p) in enumerate(setup)
+            if p.get("destination") == self._STORE
+        ]
+        self.assertEqual(NRQEB009_ASH6.device_name, store_host)
+        self.assertLess(component_index, store_index)
+        self.assertTrue(store["preserve_symlink"])
+        (arm_index,) = [
+            i
+            for i, (_, p) in enumerate(setup)
+            if p.get("action") == "state_guard_arm"
+            and any(
+                s.get("operation_id") == store["operation_id"] for s in p["snapshots"]
+            )
+        ]
+        self.assertLess(store_index, arm_index)
+        teardown = [
+            (task.hostname, json.loads(task.params.json_params or "{}"))
+            for task in guarded.teardown_tasks or []
+            if task.task_name == "eos_compiler_lifecycle" and task.params is not None
+        ]
+        ((restore_host, restore),) = [
+            (host, params)
+            for host, params in teardown
+            if params.get("action") == "routing_component_restore"
+        ]
+        self.assertEqual(NRQEB009_ASH6.device_name, restore_host)
+        self.assertIn(
+            {
+                "destination": self._STORE,
+                "operation_id": store["operation_id"],
+                "stopped_writer_daemon": "Openr",
+            },
+            restore["file_restores"],
+        )
+        self.assertFalse(
+            any(
+                task.hostname == NRQEB008_ASH6.device_name
+                for task in guarded.teardown_tasks or []
+            )
+        )
+
+    def test_opt_in_without_device_guard_is_rejected(self) -> None:
+        with self.assertRaisesRegex(
+            TopologyValidationError, "with a device state guard namespace"
+        ) as raised:
+            self._build(EBB_FY26_SCALE, guard=True)
+        (issue,) = raised.exception.issues
+        self.assertEqual("device_config.guard_openr_persistent_store", issue.path)
+        self.assertEqual("invalid_persistent_store_guard_binding", issue.code)
+
+    def test_opt_in_without_standalone_openr_is_rejected(self) -> None:
+        with self.assertRaisesRegex(
+            TopologyValidationError, "full-scale standalone"
+        ) as raised:
+            self._build(
+                EBB_FY26_SCALE,
+                guard=True,
+                profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITHOUT_OPEN_R,
+                topology_override=ebb_topology(
+                    scale=replace(
+                        EBB_FY26_SCALE, device_state_guard_namespace="ebb_guard_test"
+                    ),
+                    openr_mode=OpenRMode.NONE,
+                    next_hops=EBB_NEXT_HOPS_IXIA03,
+                ),
+            )
+        (issue,) = raised.exception.issues
+        self.assertEqual("device_config.guard_openr_persistent_store", issue.path)
+        self.assertEqual("invalid_persistent_store_guard_binding", issue.code)
 
 
 class BindingPrecheckConvergenceBudgetTest(unittest.TestCase):

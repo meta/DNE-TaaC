@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import typing as t
 from collections.abc import Iterator
+from itertools import product
 from unittest.mock import AsyncMock, call, MagicMock, patch
 
 from later.unittest import TestCase
@@ -29,7 +30,9 @@ from taac.internal.tasks.eos_compiler_lifecycle_task import (
     _parse_file_kind,
     _parse_firewall_rules,
     _read_firewall_chain_state,
+    _RestorableComponent,
     _RestorableDirectory,
+    _RestorableFile,
     _RestorableFirewallChain,
     _RestorableSymlink,
     _running_config_verify_script,
@@ -624,6 +627,919 @@ def _helper_snapshot_record() -> dict[str, object]:
             },
         ]
     }
+
+
+def _public_store_restore_inputs(
+    snapshot: dict[str, object],
+    destination: str,
+    *,
+    scoped: bool = False,
+    captured_running: bool = False,
+    writer: object = "Openr",
+) -> tuple[dict[str, object], dict[object, object]]:
+    params = _routing_component_params("routing_component_restore")
+    params["startup_path"] = os.path.join(os.path.dirname(destination), "run_bgpcpp.sh")
+    params["file_restores"] = [
+        {
+            "operation_id": "persistent_store:dut0",
+            "destination": destination,
+            "stopped_writer_daemon": writer,
+        }
+    ]
+    component: dict[str, object] = {
+        "backup_file": None if scoped else "flash:original",
+        "startup_exists": False,
+        "startup_content": "",
+        "daemon_states": [{"name": "Openr", "running": captured_running}],
+    }
+    if scoped:
+        component["scoped_config"] = lifecycle_module._ScopedRoutingConfig(
+            {
+                "daemon Openr": (
+                    "   exec /usr/sbin/run_openr.sh --baseline",
+                    "   shutdown",
+                )
+            }
+        )
+    return params, {
+        "__eos_compiler_lifecycle__:routing_component_snapshot:"
+        "component:dut0/routing_control_plane": component,
+        "__eos_compiler_lifecycle__:routing_config_snapshot:persistent_store:dut0": snapshot,
+    }
+
+
+class _PersistentStoreDevice:
+    """An isolated filesystem and EOS adapter with writes during daemon shutdown."""
+
+    def __init__(self, root: str, *, writer_readback: str | None = None) -> None:
+        self.root = root
+        self.store = os.path.join(root, "openr_persistent_config_store.bin")
+        self.config = (
+            "daemon Openr\n   exec /usr/sbin/run_openr.sh --workload\n"
+            "   no shutdown\n!\nend\n"
+        )
+        self.running = True
+        self.shutdowns = 0
+        self.final_reads = 0
+        self.writer_readback = writer_readback
+        self.events: list[str] = []
+        self._write_store(b"workload store")
+        os.chmod(self.store, 0o600)
+
+    def _path(self, path: str) -> str:
+        if not path.startswith(self.root + os.sep):
+            raise AssertionError(f"non-fixture filesystem path: {path}")
+        return path
+
+    def _write_store(self, content: bytes) -> None:
+        with open(self.store, "wb") as store:
+            store.write(content)
+
+    def _daemon_read(self) -> str:
+        if self.shutdowns == 2:
+            self.final_reads += 1
+            if self.final_reads >= 3:
+                if self.writer_readback is not None:
+                    return self.writer_readback
+                if self.final_reads == 3:
+                    self.events.append("writer-pid")
+                    return "Process: Openr (shutdown with PID 123)"
+                self.events.append("writer-stopped")
+        state = "running with PID 123" if self.running else "not running"
+        return f"Process: Openr ({state})"
+
+    def _restore_config(self) -> str:
+        self.events.append("configuration-write")
+        self.config = self.config.replace("--workload", "--baseline")
+        self.running = True
+        self._write_store(b"configuration-write")
+        return ""
+
+    def _stage(self, inner_command: str) -> None:
+        parts = shlex.split(inner_command)
+        destination = self._path(parts[-1])
+        if parts[0] == ":":
+            content = b""
+        elif parts[:2] == ["printf", "%s"]:
+            content = parts[2].encode("ascii")
+        elif parts[:2] == ["base64", "-d"]:
+            with open(self._path(parts[2]), "rb") as staging:
+                content = base64.b64decode(staging.read(), validate=True)
+        else:
+            raise AssertionError(inner_command)
+        with open(destination, "ab" if parts[-2] == ">>" else "wb") as output:
+            output.write(content)
+
+    def _file_command(self, command: str) -> str:
+        parts = shlex.split(command)
+        if parts[:2] != ["bash", "sudo"]:
+            raise AssertionError(command)
+        operation = parts[2]
+        if operation == "sh":
+            self._stage(parts[4])
+        elif operation == "rm":
+            paths = {part for part in parts[4:] if part.startswith(self.root + os.sep)}
+            for path in paths:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(self._path(path))
+            if self.store in paths:
+                self.events.append("restore-absence")
+        elif operation == "sha256sum":
+            with open(self._path(parts[3]), "rb") as source:
+                return hashlib.sha256(source.read()).hexdigest()
+        elif operation == "stat":
+            metadata = os.stat(self._path(parts[-1]))
+            return (
+                f"taac-file-metadata:{metadata.st_mode & 0o7777:o}:"
+                f"{metadata.st_uid}:{metadata.st_gid}"
+            )
+        elif operation == "chown":
+            uid, gid = (int(value) for value in parts[3].split(":"))
+            metadata = os.stat(self._path(parts[4]))
+            assert (uid, gid) == (metadata.st_uid, metadata.st_gid)
+        elif operation == "chmod":
+            os.chmod(self._path(parts[4]), int(parts[3], 8))
+        elif operation == "mv":
+            os.replace(self._path(parts[-2]), self._path(parts[-1]))
+            self.events.append("restore-file")
+        else:
+            raise AssertionError(command)
+        return ""
+
+    async def execute(self, command: str, *, configure: bool = False) -> str:
+        if command.startswith("show daemon"):
+            return self._daemon_read()
+        if configure and command.startswith("daemon"):
+            if "no shutdown" in command:
+                raise AssertionError("the captured writer must remain stopped")
+            self.shutdowns += 1
+            self.running = False
+            self.config = self.config.replace("   no shutdown", "   shutdown")
+            self.events.append("shutdown-write")
+            self._write_store(b"shutdown-write")
+            return ""
+        if command.startswith("enable\nconfigure"):
+            return self._restore_config()
+        script = _on_device_script(command)
+        if script is not None:
+            if "taac-running-config-verified" in script:
+                return "taac-running-config-verified"
+            if "taac-symlink-restored" in script:
+                self.events.append("restore-symlink")
+                return _run_script(script)
+            return _scoped_readback(command, self.config)
+        if command.startswith("delete flash:"):
+            return ""
+        return self._file_command(command)
+
+    def driver(self) -> MagicMock:
+        driver = MagicMock()
+        driver.async_execute_show_or_configure_cmd_on_shell = AsyncMock(
+            side_effect=self.execute
+        )
+        driver.async_run_cmd_on_shell = AsyncMock(side_effect=self.execute)
+        driver.async_read_file = AsyncMock(side_effect=AssertionError("no file read"))
+        return driver
+
+
+class EosPersistentStorePublicRestoreTest(TestCase):
+    @staticmethod
+    async def _snapshot_before_writer_restart(
+        task: EosCompilerLifecycleTask,
+        params: dict[str, object],
+        restart: AsyncMock,
+    ) -> None:
+        await task.run(params)
+        await restart()
+
+    async def _restore(
+        self,
+        device: _PersistentStoreDevice,
+        snapshot: dict[str, object],
+        *,
+        scoped: bool,
+    ) -> AsyncMock:
+        params, shared_data = _public_store_restore_inputs(
+            snapshot, device.store, scoped=scoped
+        )
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com", logger=MagicMock(), shared_data=shared_data
+        )
+        sleep = AsyncMock()
+        with (
+            patch(
+                f"{_MODULE}.async_get_device_driver",
+                AsyncMock(return_value=device.driver()),
+            ),
+            patch(f"{_MODULE}.asyncio.sleep", sleep),
+        ):
+            await task.run(params)
+        return sleep
+
+    def _assert_file_or_absence(
+        self, device: _PersistentStoreDevice, original: bytes | None
+    ) -> None:
+        if original is None:
+            self.assertFalse(os.path.lexists(device.store))
+            self.assertEqual([], os.listdir(device.root))
+            return
+        with open(device.store, "rb") as store:
+            self.assertEqual(original, store.read())
+        metadata = os.stat(device.store)
+        self.assertEqual(
+            (0o640, os.getuid(), os.getgid()),
+            (metadata.st_mode & 0o7777, metadata.st_uid, metadata.st_gid),
+        )
+        self.assertEqual([os.path.basename(device.store)], os.listdir(device.root))
+
+    async def test_public_restore_keeps_exact_file_or_absence_after_last_writer(
+        self,
+    ) -> None:
+        cases = product((b"\x00persistent\xffstate\xfe", b"", None), (False, True))
+        for original, scoped in cases:
+            with (
+                self.subTest(original=original, scoped=scoped),
+                tempfile.TemporaryDirectory() as root,
+            ):
+                device = _PersistentStoreDevice(root)
+                snapshot: dict[str, object] = {
+                    "exists": original is not None,
+                    "content_base64": base64.b64encode(original or b"").decode("ascii"),
+                }
+                if original is not None:
+                    snapshot.update(
+                        mode="640", owner_uid=os.getuid(), owner_gid=os.getgid()
+                    )
+                sleep = await self._restore(device, snapshot, scoped=scoped)
+                self.assertFalse(device.running)
+                self.assertEqual(
+                    [
+                        "shutdown-write",
+                        "configuration-write",
+                        "shutdown-write",
+                        "writer-pid",
+                        "writer-stopped",
+                        "restore-file" if original is not None else "restore-absence",
+                    ],
+                    device.events,
+                )
+                sleep.assert_awaited_once_with(2)
+                self._assert_file_or_absence(device, original)
+
+    async def test_writer_guarded_symlink_snapshot_refuses_before_writer_restart(
+        self,
+    ) -> None:
+        for preserve_symlink in (False, True):
+            with (
+                self.subTest(preserve_symlink=preserve_symlink),
+                tempfile.TemporaryDirectory() as root,
+            ):
+                device = _PersistentStoreDevice(root)
+                target = os.path.join(root, "original-store-target")
+                original = b"\x00original persistent target\xff"
+                with open(target, "wb") as output:
+                    output.write(original)
+                os.unlink(device.store)
+                os.symlink(target, device.store)
+                params = _file_snapshot_params("persistent_store:dut0", device.store)
+                params.update(
+                    stopped_writer_daemon="Openr", preserve_symlink=preserve_symlink
+                )
+                shared_data: dict[object, object] = {}
+                task = EosCompilerLifecycleTask(
+                    hostname="dut.example.com",
+                    logger=MagicMock(),
+                    shared_data=shared_data,
+                )
+                driver = device.driver()
+
+                async def restart_writer(destination: str = device.store) -> None:
+                    with open(destination, "ab") as store:
+                        store.write(b"writer resumed")
+
+                restart = AsyncMock(side_effect=restart_writer)
+                with patch(
+                    f"{_MODULE}.async_get_device_driver", AsyncMock(return_value=driver)
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "writer-guarded.*symlink"
+                    ):
+                        await self._snapshot_before_writer_restart(
+                            task, params, restart
+                        )
+                restart.assert_not_awaited()
+                driver.async_read_file.assert_not_awaited()
+                self.assertEqual({}, shared_data)
+                self.assertTrue(os.path.islink(device.store))
+                self.assertEqual(target, os.readlink(device.store))
+                with open(target, "rb") as stored:
+                    self.assertEqual(original, stored.read())
+
+    async def test_writer_guarded_snapshot_rejects_cached_symlink_before_io(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            device = _PersistentStoreDevice(root)
+            target = os.path.join(root, "original-store-target")
+            with open(target, "wb") as output:
+                output.write(b"original target")
+            os.unlink(device.store)
+            os.symlink(target, device.store)
+            params = _file_snapshot_params("persistent_store:dut0", device.store)
+            params["preserve_symlink"] = True
+            shared_data: dict[object, object] = {}
+            task = EosCompilerLifecycleTask(
+                hostname="dut.example.com", logger=MagicMock(), shared_data=shared_data
+            )
+            get_driver = AsyncMock(return_value=device.driver())
+            with patch(f"{_MODULE}.async_get_device_driver", get_driver):
+                await task.run(params)
+                before = dict(shared_data)
+                get_driver.reset_mock()
+                params["stopped_writer_daemon"] = "Openr"
+                with self.assertRaisesRegex(RuntimeError, "writer-guarded.*symlink"):
+                    await task.run(params)
+            get_driver.assert_not_awaited()
+            self.assertEqual(before, shared_data)
+            self.assertEqual(target, os.readlink(device.store))
+            with open(target, "rb") as stored:
+                self.assertEqual(b"original target", stored.read())
+
+    async def test_non_guarded_symlink_keeps_public_snapshot_restore_support(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            device = _PersistentStoreDevice(root)
+            target = os.path.join(root, "original-store-target")
+            with open(target, "wb") as output:
+                output.write(b"original target")
+            os.unlink(device.store)
+            os.symlink(target, device.store)
+            params = _file_snapshot_params("persistent_store:dut0", device.store)
+            params["preserve_symlink"] = True
+            shared_data: dict[object, object] = {}
+            task = EosCompilerLifecycleTask(
+                hostname="dut.example.com", logger=MagicMock(), shared_data=shared_data
+            )
+            driver = device.driver()
+            with patch(
+                f"{_MODULE}.async_get_device_driver", AsyncMock(return_value=driver)
+            ):
+                await task.run(params)
+                os.unlink(device.store)
+                with open(device.store, "wb") as replacement:
+                    replacement.write(b"replacement file")
+                params["action"] = "routing_config_restore"
+                await task.run(params)
+            driver.async_read_file.assert_not_awaited()
+            self.assertTrue(os.path.islink(device.store))
+            self.assertEqual(target, os.readlink(device.store))
+            with open(target, "rb") as stored:
+                self.assertEqual(b"original target", stored.read())
+            self.assertEqual(
+                sorted([os.path.basename(device.store), os.path.basename(target)]),
+                sorted(os.listdir(root)),
+            )
+
+    async def test_writer_guarded_regular_and_absent_snapshots_keep_original_state(
+        self,
+    ) -> None:
+        for original in (b"\x00persistent\xff", None):
+            with self.subTest(original=original), tempfile.TemporaryDirectory() as root:
+                device = _PersistentStoreDevice(root)
+                if original is None:
+                    os.unlink(device.store)
+                else:
+                    with open(device.store, "wb") as store:
+                        store.write(original)
+                params = _file_snapshot_params("persistent_store:dut0", device.store)
+                params["stopped_writer_daemon"] = "Openr"
+                shared_data: dict[object, object] = {}
+                task = EosCompilerLifecycleTask(
+                    hostname="dut.example.com",
+                    logger=MagicMock(),
+                    shared_data=shared_data,
+                )
+                driver = device.driver()
+
+                async def read_file(path: str) -> str:
+                    with open(path, "rb") as store:
+                        return store.read().decode("utf-8", errors="surrogateescape")
+
+                driver.async_read_file = AsyncMock(side_effect=read_file)
+                with patch(
+                    f"{_MODULE}.async_get_device_driver", AsyncMock(return_value=driver)
+                ):
+                    await task.run(params)
+                snapshot = shared_data[
+                    "__eos_compiler_lifecycle__:routing_config_snapshot:persistent_store:dut0"
+                ]
+                assert isinstance(snapshot, dict)
+                self.assertEqual(original is not None, snapshot["exists"])
+                self.assertEqual(
+                    base64.b64encode(original or b"").decode("ascii"),
+                    snapshot["content_base64"],
+                )
+                if original is None:
+                    driver.async_read_file.assert_not_awaited()
+                    self.assertFalse(os.path.lexists(device.store))
+                else:
+                    self.assertEqual("600", snapshot["mode"])
+                    with open(device.store, "rb") as store:
+                        self.assertEqual(original, store.read())
+
+    async def test_public_restore_rejects_invalid_writer_names_before_io(self) -> None:
+        for writer in ("", "Openr;shutdown", "Openr\nshutdown", "Openr name", 1, True):
+            with self.subTest(writer=writer):
+                params, shared_data = _public_store_restore_inputs(
+                    {"exists": False, "content_base64": ""},
+                    "/mnt/flash/openr_persistent_config_store.bin",
+                    writer=writer,
+                )
+                task = EosCompilerLifecycleTask(
+                    hostname="dut.example.com",
+                    logger=MagicMock(),
+                    shared_data=shared_data,
+                )
+                get_driver = AsyncMock()
+                with patch(f"{_MODULE}.async_get_device_driver", get_driver):
+                    with self.assertRaisesRegex(
+                        ValueError, "daemon name contains unsupported"
+                    ):
+                        await task.run(params)
+                get_driver.assert_not_awaited()
+
+    async def test_public_restore_rejects_a_captured_running_writer_before_io(
+        self,
+    ) -> None:
+        params, shared_data = _public_store_restore_inputs(
+            {"exists": False, "content_base64": ""},
+            "/mnt/flash/openr_persistent_config_store.bin",
+            captured_running=True,
+        )
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com", logger=MagicMock(), shared_data=shared_data
+        )
+        get_driver = AsyncMock()
+        with patch(f"{_MODULE}.async_get_device_driver", get_driver):
+            with self.assertRaisesRegex(RuntimeError, "requires stopped daemons"):
+                await task.run(params)
+        get_driver.assert_not_awaited()
+
+    async def test_public_restore_refuses_unknown_or_denied_writer_reads(self) -> None:
+        outputs = (
+            "",
+            "% Permission denied",
+            "Process: Bgpcpp (not running)",
+            "Process: Openr (not running)\nError: status query failed",
+        )
+        for output, scoped in product(outputs, (False, True)):
+            with (
+                self.subTest(output=output, scoped=scoped),
+                tempfile.TemporaryDirectory() as root,
+            ):
+                device = _PersistentStoreDevice(root, writer_readback=output)
+                with self.assertRaisesRegex(RuntimeError, "unambiguous stopped status"):
+                    await self._restore(
+                        device,
+                        {"exists": False, "content_base64": ""},
+                        scoped=scoped,
+                    )
+                self.assertEqual(3, device.final_reads)
+                self.assertNotIn("restore-absence", device.events)
+                self.assertNotIn("restore-file", device.events)
+                with open(device.store, "rb") as store:
+                    self.assertEqual(b"shutdown-write", store.read())
+
+
+class EosPersistentStoreRestorationTest(TestCase):
+    @staticmethod
+    def _component(
+        running: bool = False, *, scoped: bool = False
+    ) -> _RestorableComponent:
+        return _RestorableComponent(
+            backup_file=None if scoped else "flash:original",
+            startup_exists=False,
+            startup_content="",
+            startup_metadata=None,
+            daemon_states=(("Openr", running),),
+            directories=(),
+            firewall_chains=(),
+            scoped_config=(
+                lifecycle_module._ScopedRoutingConfig(
+                    {"daemon Openr": ("   shutdown",)}
+                )
+                if scoped
+                else None
+            ),
+        )
+
+    async def test_snapshot_refuses_running_writer_before_backup(self) -> None:
+        shared_data = {}
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com", logger=MagicMock(), shared_data=shared_data
+        )
+        params = _routing_component_params("routing_component_snapshot")
+        params["daemon_names"] = ["Openr"]
+        params["require_stopped_daemons"] = ["Openr"]
+        save = AsyncMock()
+        with (
+            patch(
+                f"{_MODULE}.async_get_device_driver",
+                AsyncMock(return_value=MagicMock()),
+            ),
+            patch(
+                f"{_MODULE}._run_shell",
+                AsyncMock(return_value="Process: Openr (running)"),
+            ),
+            patch(f"{_MODULE}.arista_utils.save_running_config", save),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "requires stopped daemons"):
+                await task.run(params)
+        save.assert_not_awaited()
+        self.assertEqual({}, shared_data)
+
+    async def test_cached_running_snapshot_cannot_bypass_precondition(self) -> None:
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com", logger=MagicMock(), shared_data={}
+        )
+        params = _routing_component_params("routing_component_snapshot")
+        params["daemon_names"] = ["Openr"]
+        driver = MagicMock()
+        driver.async_read_file = AsyncMock(side_effect=FileNotFoundError)
+        get_driver = AsyncMock(return_value=driver)
+        with (
+            patch(f"{_MODULE}.async_get_device_driver", get_driver),
+            patch(
+                f"{_MODULE}._read_daemon_states",
+                AsyncMock(return_value=(("Openr", True),)),
+            ),
+            patch(
+                f"{_MODULE}.arista_utils.save_running_config",
+                AsyncMock(return_value="flash:original"),
+            ),
+        ):
+            await task.run(params)
+            get_driver.reset_mock()
+            params["require_stopped_daemons"] = ["Openr"]
+            with self.assertRaisesRegex(RuntimeError, "requires stopped daemons"):
+                await task.run(params)
+        get_driver.assert_not_awaited()
+
+    async def test_stopped_writer_must_be_in_captured_daemon_names(self) -> None:
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com", logger=MagicMock(), shared_data={}
+        )
+        params = _routing_component_params("routing_component_snapshot")
+        params["daemon_names"] = ["Bgpcpp"]
+        params["require_stopped_daemons"] = ["Openr"]
+        get_driver = AsyncMock()
+        with patch(f"{_MODULE}.async_get_device_driver", get_driver):
+            with self.assertRaisesRegex(ValueError, "included in daemon_names"):
+                await task.run(params)
+        get_driver.assert_not_awaited()
+
+    async def test_restore_refuses_a_captured_running_writer_before_io(self) -> None:
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com", logger=MagicMock(), shared_data={}
+        )
+        restorable = _RestorableFile(
+            operation_id="persistent_store:dut0",
+            destination="/mnt/flash/openr_persistent_config_store.bin",
+            exists=False,
+            content=b"",
+            metadata=None,
+            stopped_writer_daemon="Openr",
+        )
+        get_driver = AsyncMock()
+        with (
+            patch(
+                f"{_MODULE}._restorable_component_from_data",
+                return_value=self._component(True),
+            ),
+            patch(f"{_MODULE}._validated_file_restores", return_value=(restorable,)),
+            patch(f"{_MODULE}.async_get_device_driver", get_driver),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "requires stopped daemons"):
+                await task.run(_routing_component_params("routing_component_restore"))
+        get_driver.assert_not_awaited()
+
+    async def _restore_store(
+        self,
+        original: bytes | None,
+        *,
+        writer_running: bool = False,
+        scoped: bool = False,
+    ) -> tuple[bytes | None, list[str]]:
+        files = {"content": original}
+        events = []
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com", logger=MagicMock(), shared_data={}
+        )
+        restorable = _RestorableFile(
+            operation_id="persistent_store:dut0",
+            destination="/mnt/flash/openr_persistent_config_store.bin",
+            exists=original is not None,
+            content=original or b"",
+            metadata=("664", 0, 88) if original is not None else None,
+            stopped_writer_daemon="Openr",
+        )
+
+        async def quiesce(*_args: object) -> None:
+            events.append("quiesce-shutdown-write")
+            files["content"] = b"quiesce-shutdown-write"
+
+        async def configure_replace(*_args: object, **_kwargs: object) -> None:
+            events.append("configure-replace-write")
+            files["content"] = b"configure-replace-write"
+
+        async def restore_scoped_config(*_args: object) -> None:
+            events.append("scoped-config-write")
+            files["content"] = b"scoped-config-write"
+
+        async def reconcile(*_args: object) -> None:
+            events.append("final-shutdown-write")
+            files["content"] = b"final-shutdown-write"
+
+        async def write(
+            _driver: object, _path: str, content: bytes, *_args: object
+        ) -> None:
+            events.append("restore")
+            files["content"] = content
+
+        async def remove(_driver: object, _path: str) -> None:
+            events.append("restore-absence")
+            files["content"] = None
+
+        async def digest(_driver: object, _command: object) -> str:
+            if str(_command).startswith("show daemon"):
+                state = "running" if writer_running else "not running"
+                return f"Process: Openr ({state})"
+            content = files["content"]
+            assert content is not None
+            return hashlib.sha256(content).hexdigest()
+
+        with (
+            patch(
+                f"{_MODULE}._quiesce_daemons_for_restore",
+                AsyncMock(side_effect=quiesce),
+            ),
+            patch(f"{_MODULE}._restore_component_startup", AsyncMock()),
+            patch(
+                f"{_MODULE}._configure_replace",
+                AsyncMock(side_effect=configure_replace),
+            ),
+            patch(
+                f"{_MODULE}._restore_scoped_routing_config",
+                AsyncMock(side_effect=restore_scoped_config),
+            ),
+            patch(f"{_MODULE}.asyncio.sleep", AsyncMock()),
+            patch(
+                f"{_MODULE}._reconcile_daemon_states", AsyncMock(side_effect=reconcile)
+            ),
+            patch(
+                f"{_MODULE}._read_daemon_states",
+                AsyncMock(return_value=(("Openr", writer_running),)),
+            ),
+            patch(f"{_MODULE}._write_file", AsyncMock(side_effect=write)),
+            patch(f"{_MODULE}._remove_file", AsyncMock(side_effect=remove)),
+            patch(f"{_MODULE}._run_shell", AsyncMock(side_effect=digest)),
+            patch(
+                f"{_MODULE}._read_file_metadata", AsyncMock(return_value=("664", 0, 88))
+            ),
+        ):
+            await task._apply_routing_component_restore(
+                MagicMock(),
+                "/usr/sbin/run_bgpcpp.sh",
+                self._component(scoped=scoped),
+                (restorable,),
+                frozenset(),
+            )
+        return files["content"], events
+
+    async def test_binary_store_and_absence_restore_after_last_writer(self) -> None:
+        for original in (b"\x00persistent\xffstate\xfe", b"", None):
+            for scoped in (False, True):
+                with self.subTest(original=original, scoped=scoped):
+                    content, events = await self._restore_store(original, scoped=scoped)
+                    self.assertEqual(original, content)
+                    self.assertEqual(
+                        [
+                            "quiesce-shutdown-write",
+                            "scoped-config-write"
+                            if scoped
+                            else "configure-replace-write",
+                            "final-shutdown-write",
+                            "restore" if original is not None else "restore-absence",
+                        ],
+                        events,
+                    )
+
+    async def test_stopped_writer_readback_requires_positive_evidence(self) -> None:
+        for output in (
+            "Process: Openr (not running)",
+            "Process: Openr (shutdown)\nNo status data stored.",
+            "Agent: Openr (not running)\nLast exit status: 0",
+        ):
+            with self.subTest(output=output):
+                read = AsyncMock(return_value=output)
+                with patch(f"{_MODULE}._run_shell", read):
+                    await lifecycle_module._require_stopped_file_writers(
+                        MagicMock(), ("Openr",)
+                    )
+                read.assert_awaited_once()
+
+    async def test_stopped_writer_readback_rejects_unknown_or_live_state(self) -> None:
+        for output in (
+            "",
+            "CLI command failed",
+            "Process: Bgpcpp (not running)",
+            "Process: Openr (running)",
+            "Agent: Openr (running with PID 123)",
+            "Process: Openr (shutting down)",
+            "Process: Openr (shutdown with PID 123)",
+            "Process: Openr (not running with PID 123)",
+            "Process: Openr (not running)\nPID: 123",
+            "Process: Openr (not running)\n% CLI command failed",
+            "Process: Openr (not running)\nError: status query failed",
+            "Process: Openr (not running)\nProcess: Openr (running)",
+            "Process: Openr (not running)\nAgent: Bgpcpp (not running)",
+        ):
+            with self.subTest(output=output):
+                with patch(f"{_MODULE}._run_shell", AsyncMock(return_value=output)):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "unambiguous stopped status"
+                    ):
+                        await lifecycle_module._require_stopped_file_writers(
+                            MagicMock(), ("Openr",)
+                        )
+
+    async def test_late_refusal_never_writes_or_removes_file(self) -> None:
+        for exists in (False, True):
+            with self.subTest(exists=exists):
+                file = _RestorableFile(
+                    operation_id="store",
+                    destination="/mnt/flash/openr_persistent_config_store.bin",
+                    exists=exists,
+                    content=b"original" if exists else b"",
+                    metadata=("664", 0, 88) if exists else None,
+                    stopped_writer_daemon="Openr",
+                )
+                write, remove = AsyncMock(), AsyncMock()
+                with (
+                    patch(
+                        f"{_MODULE}._run_shell",
+                        AsyncMock(return_value="Process: Openr (running)"),
+                    ),
+                    patch(f"{_MODULE}._write_file", write),
+                    patch(f"{_MODULE}._remove_file", remove),
+                    patch(f"{_MODULE}.asyncio.sleep", AsyncMock()) as sleep,
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "requires stopped daemons"
+                    ):
+                        await lifecycle_module._restore_stopped_writer_files(
+                            MagicMock(), (file,), MagicMock()
+                        )
+                write.assert_not_awaited()
+                remove.assert_not_awaited()
+                self.assertEqual(
+                    lifecycle_module._DAEMON_RECONCILE_ATTEMPTS - 1, sleep.await_count
+                )
+
+    @staticmethod
+    def _guarded_store() -> _RestorableFile:
+        return _RestorableFile(
+            operation_id="store",
+            destination="/mnt/flash/openr_persistent_config_store.bin",
+            exists=False,
+            content=b"",
+            metadata=None,
+            stopped_writer_daemon="Openr",
+        )
+
+    async def test_restore_waits_for_shutdown_pid_to_disappear(self) -> None:
+        read = AsyncMock(
+            side_effect=[
+                "Process: Openr (shutdown with PID 123)",
+                "Process: Openr (shutting down)",
+                "Process: Openr (not running)",
+            ]
+        )
+        restore = AsyncMock()
+        logger = MagicMock()
+        with (
+            patch(f"{_MODULE}._run_shell", read),
+            patch(f"{_MODULE}._restore_file", restore),
+            patch(f"{_MODULE}.asyncio.sleep", AsyncMock()) as sleep,
+        ):
+            await lifecycle_module._restore_stopped_writer_files(
+                MagicMock(), (self._guarded_store(),), logger
+            )
+        self.assertEqual(3, read.await_count)
+        self.assertEqual(2, sleep.await_count)
+        self.assertEqual(2, logger.warning.call_count)
+        restore.assert_awaited_once()
+
+    async def test_unknown_or_refused_writer_read_is_not_retried(self) -> None:
+        for output in (
+            "",
+            "% Permission denied",
+            "Process: Openr (not running)\nError: status query failed",
+            "Process: Bgpcpp (not running)",
+        ):
+            with self.subTest(output=output):
+                read = AsyncMock(side_effect=[output, "Process: Openr (not running)"])
+                restore = AsyncMock()
+                with (
+                    patch(f"{_MODULE}._run_shell", read),
+                    patch(f"{_MODULE}._restore_file", restore),
+                    patch(f"{_MODULE}.asyncio.sleep", AsyncMock()) as sleep,
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "unambiguous stopped status"
+                    ):
+                        await lifecycle_module._restore_stopped_writer_files(
+                            MagicMock(), (self._guarded_store(),), MagicMock()
+                        )
+                read.assert_awaited_once()
+                sleep.assert_not_awaited()
+                restore.assert_not_awaited()
+
+    async def test_wait_deadline_retains_last_writer_residue(self) -> None:
+        calls = 0
+        blocked = asyncio.Event()
+
+        async def read(*_args: object) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return "Process: Openr (shutdown with PID 123)"
+            await blocked.wait()
+            return "Process: Openr (not running)"
+
+        restore = AsyncMock()
+        with (
+            patch(f"{_MODULE}._run_shell", AsyncMock(side_effect=read)),
+            patch(f"{_MODULE}._restore_file", restore),
+            patch(f"{_MODULE}._DAEMON_RECONCILE_DELAY_SECONDS", 0.002),
+            patch(f"{_MODULE}.asyncio.sleep", AsyncMock()),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "did not prove stopped within"
+            ) as raised:
+                await lifecycle_module._restore_stopped_writer_files(
+                    MagicMock(), (self._guarded_store(),), MagicMock()
+                )
+        self.assertEqual(2, calls)
+        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+        self.assertIn("shutdown with PID 123", str(raised.exception.__cause__))
+        restore.assert_not_awaited()
+
+    async def test_writer_wait_preserves_cancellation_and_read_errors(self) -> None:
+        for error in (
+            asyncio.CancelledError(),
+            CommandExecutionError("read failed"),
+            TimeoutError("transport read timed out"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                read = AsyncMock(side_effect=error)
+                restore = AsyncMock()
+                with (
+                    patch(f"{_MODULE}._run_shell", read),
+                    patch(f"{_MODULE}._restore_file", restore),
+                    patch(f"{_MODULE}.asyncio.sleep", AsyncMock()) as sleep,
+                ):
+                    with self.assertRaises(type(error)) as raised:
+                        await lifecycle_module._restore_stopped_writer_files(
+                            MagicMock(), (self._guarded_store(),), MagicMock()
+                        )
+                self.assertIs(error, raised.exception)
+                read.assert_awaited_once()
+                sleep.assert_not_awaited()
+                restore.assert_not_awaited()
+
+    async def test_transport_timeout_after_live_writer_keeps_its_identity(self) -> None:
+        error = TimeoutError("transport read timed out")
+        read = AsyncMock(side_effect=["Process: Openr (shutdown with PID 123)", error])
+        restore = AsyncMock()
+        with (
+            patch(f"{_MODULE}._run_shell", read),
+            patch(f"{_MODULE}._restore_file", restore),
+            patch(f"{_MODULE}.asyncio.sleep", AsyncMock()) as sleep,
+        ):
+            with self.assertRaises(TimeoutError) as raised:
+                await lifecycle_module._restore_stopped_writer_files(
+                    MagicMock(), (self._guarded_store(),), MagicMock()
+                )
+        self.assertIs(error, raised.exception)
+        self.assertEqual(2, read.await_count)
+        sleep.assert_awaited_once()
+        restore.assert_not_awaited()
+
+    async def test_late_restore_refuses_a_writer_still_running(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "requires stopped daemons"):
+            await self._restore_store(b"original", writer_running=True)
 
 
 class EosInterfaceScopedStateTest(TestCase):

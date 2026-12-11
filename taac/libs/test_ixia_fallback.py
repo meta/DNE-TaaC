@@ -2940,6 +2940,7 @@ class CoopTmpHealOrderTest(unittest.IsolatedAsyncioTestCase):
             patch(
                 f"{_INTERNAL_UTILS_MODULE}.async_cold_boot_unconfigured_agents",
                 new=cold_boot,
+                create=True,
             ),
         ):
             await orchestrator.async_cold_boot_unconfigured_agents()
@@ -2954,6 +2955,7 @@ class CoopTmpHealOrderTest(unittest.IsolatedAsyncioTestCase):
             patch(
                 f"{_INTERNAL_UTILS_MODULE}.async_cold_boot_unconfigured_agents",
                 new=cold_boot,
+                create=True,
             ),
         ):
             await orchestrator.async_cold_boot_unconfigured_agents()

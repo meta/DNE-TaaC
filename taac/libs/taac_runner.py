@@ -1581,6 +1581,8 @@ class TaacRunner:
         log_section("PRE-IXIA SETUP TASKS", logger=self.logger)
         async with self._monitored_section("Pre-IXIA setup tasks"):
             with suppress_console_logs(self.logger):
+                if not skip_setup_tasks:
+                    await self.test_setup_orchestrator.async_cold_boot_unconfigured_agents()
                 await self._async_prepare_ixia_candidate(first_candidate)
 
         log_section("IXIA & TOPOLOGY SETUP", logger=self.logger)

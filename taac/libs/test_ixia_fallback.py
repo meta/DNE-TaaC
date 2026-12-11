@@ -2077,6 +2077,7 @@ class SelectedCandidateTaskTest(unittest.IsolatedAsyncioTestCase):
         runner._add_host_driver_args_data = MagicMock()
         runner.filter_custom_test_handlers_by_tags = MagicMock(return_value=[])
         runner.test_setup_orchestrator.async_restart_coop_if_tmp_unusable = AsyncMock()
+        runner.test_setup_orchestrator.async_cold_boot_unconfigured_agents = AsyncMock()
 
         async def select_secondary() -> None:
             runner.test_setup_orchestrator.selected_ixia_candidate = (
@@ -2832,7 +2833,9 @@ class CoopTmpHealOrderTest(unittest.IsolatedAsyncioTestCase):
     """The Coop /tmp heal must run before the Pre-IXIA setup tasks, which can
     already register COOP patchers (qoe/npi_qual `minipack_cpu_queue` does)."""
 
-    async def _run_setup(self, taac_oss: bool) -> tuple[list[object], list[str]]:
+    async def _run_setup(
+        self, taac_oss: bool, skip_setup_tasks: bool = False
+    ) -> tuple[list[object], list[str]]:
         pre_task = taac_types.Task(
             task_name="coop-register-patcher", params=taac_types.Params()
         )
@@ -2841,6 +2844,7 @@ class CoopTmpHealOrderTest(unittest.IsolatedAsyncioTestCase):
             logger=logging.getLogger("taac-coop-tmp-heal-order-test"),
             skip_basset_reservation=True,
             skip_oss_setup_tasks=True,
+            skip_setup_tasks=skip_setup_tasks,
         )
         events: list[object] = []
         runner.run_tasks = AsyncMock(
@@ -2853,6 +2857,9 @@ class CoopTmpHealOrderTest(unittest.IsolatedAsyncioTestCase):
         orchestrator = runner.test_setup_orchestrator
         orchestrator.async_restart_coop_if_tmp_unusable = AsyncMock(
             side_effect=lambda: events.append("coop /tmp heal")
+        )
+        orchestrator.async_cold_boot_unconfigured_agents = AsyncMock(
+            side_effect=lambda: events.append("agent cold boot")
         )
 
         async def set_up() -> None:
@@ -2872,12 +2879,22 @@ class CoopTmpHealOrderTest(unittest.IsolatedAsyncioTestCase):
         events, sections = await self._run_setup(taac_oss=False)
 
         self.assertEqual(
-            events[:3],
-            ["coop /tmp heal", ["coop-register-patcher"], "orchestrator setUp"],
+            events[:4],
+            [
+                "coop /tmp heal",
+                "agent cold boot",
+                ["coop-register-patcher"],
+                "orchestrator setUp",
+            ],
         )
         self.assertLess(
             sections.index("Coop /tmp heal"), sections.index("Pre-IXIA setup tasks")
         )
+
+    async def test_skip_setup_tasks_skips_the_agent_cold_boot(self) -> None:
+        events, _ = await self._run_setup(taac_oss=False, skip_setup_tasks=True)
+
+        self.assertNotIn("agent cold boot", events)
 
     async def test_oss_runs_have_no_heal_section(self) -> None:
         events, sections = await self._run_setup(taac_oss=True)
@@ -2914,3 +2931,31 @@ class CoopTmpHealOrderTest(unittest.IsolatedAsyncioTestCase):
             await orchestrator.async_restart_coop_if_tmp_unusable()
 
         heal.assert_not_awaited()
+
+    async def test_orchestrator_cold_boots_the_primary_endpoints(self) -> None:
+        orchestrator = TestSetupOrchestrator(_config(), MagicMock())
+        cold_boot = AsyncMock()
+        with (
+            patch(f"{_MODULE}.TAAC_OSS", False),
+            patch(
+                f"{_INTERNAL_UTILS_MODULE}.async_cold_boot_unconfigured_agents",
+                new=cold_boot,
+            ),
+        ):
+            await orchestrator.async_cold_boot_unconfigured_agents()
+
+        cold_boot.assert_awaited_once_with(["dut1"], orchestrator.logger)
+
+    async def test_orchestrator_cold_boot_does_nothing_in_oss(self) -> None:
+        orchestrator = TestSetupOrchestrator(_config(), MagicMock())
+        cold_boot = AsyncMock()
+        with (
+            patch(f"{_MODULE}.TAAC_OSS", True),
+            patch(
+                f"{_INTERNAL_UTILS_MODULE}.async_cold_boot_unconfigured_agents",
+                new=cold_boot,
+            ),
+        ):
+            await orchestrator.async_cold_boot_unconfigured_agents()
+
+        cold_boot.assert_not_awaited()

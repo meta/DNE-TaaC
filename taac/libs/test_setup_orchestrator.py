@@ -963,6 +963,18 @@ class TestSetupOrchestrator:
             self.logger,
         )
 
+    async def async_cold_boot_unconfigured_agents(self) -> None:
+        if TAAC_OSS:
+            return
+        from taac.internal.internal_utils import (
+            async_cold_boot_unconfigured_agents,
+        )
+
+        await async_cold_boot_unconfigured_agents(
+            [endpoint.name for endpoint in self.ixia_candidates[0].endpoints],
+            self.logger,
+        )
+
     async def _async_setUp_oss(self, test_device_names: t.List[str]) -> None:
         """
         OSS test setup path:

@@ -1515,6 +1515,41 @@ ICEPACK_7808_EOS_DUT_TEST_CONFIG_400G = gen_eos_snake_test_config(
 )
 
 
+# The 800G counterpart of the bed above: bag003's 800G FR4 snake against
+# fboss336219714.ash6.
+ICEPACK_7808_EOS_DUT_TEST_CONFIG_800G = gen_eos_snake_test_config(
+    name="ICEPACK_7808_EOS_DUT_TEST_CONFIG_800G",
+    hostname="bag003.qzq1",
+    basset_pool="dne.standalone",
+    snake_configs=[
+        taac_types.SnakeConfig(
+            source="bag003.qzq1:Ethernet5/7/1",
+            destination="bag003.qzq1:Ethernet6/7/1",
+            source_ip="5000:1::1/64",
+            destination_ip="5000:1::2/64",
+        ),
+    ],
+    direct_ixia_connections=[
+        taac_types.DirectIxiaConnection(
+            interface="Ethernet5/7/1",
+            ixia_chassis_ip="2401:db00:2066:3223:21a:c5ff:fe01:72b6",
+            ixia_port="1/1",
+        ),
+        taac_types.DirectIxiaConnection(
+            interface="Ethernet6/7/1",
+            ixia_chassis_ip="2401:db00:2066:3223:21a:c5ff:fe01:72b6",
+            ixia_port="1/2",
+        ),
+    ],
+    linecards=[5, 6],
+    neighbor_hostnames=["fboss336219714.ash6"],
+    # 800G FR4 optics: EOS refuses `transceiver transmitter disabled`.
+    tx_disable_via_cmis=True,
+    agent_recovery_wait_s=300,
+    include_link_flap_longevity=True,
+    iteration=10,
+)
+
 SNAKE_TEST_CONFIGS = [
     MINIPACK3_STANDALONE_TEST_CONFIG_FBOSS159_800G_DR4_GEARBOX,
     MINIPACK3_STANDALONE_TEST_CONFIG,
@@ -1539,5 +1574,6 @@ SNAKE_TEST_CONFIGS = [
     ICEPACK_7808_CROSS_DEVICE_ICEPACK_TEST_CONFIG,
     ICEPACK_7808_CROSS_DEVICE_ICEPACK_TEST_CONFIG_400G,
     ICEPACK_7808_EOS_DUT_TEST_CONFIG_400G,
+    ICEPACK_7808_EOS_DUT_TEST_CONFIG_800G,
     WEDGE800BACT_STANDALONE_TEST_CONFIG_200G,
 ]

@@ -310,7 +310,7 @@ def format_timestamp(timestamp: t.Union[int, float, str]) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(timestamp)))
 
 
-async def async_query_journalctl_unclean_exits(
+async def async_query_journalctl_unclean_exits(  # noqa: C901
     driver: t.Any,
     services: t.Sequence[str],
     window_start: float,
@@ -334,16 +334,29 @@ async def async_query_journalctl_unclean_exits(
     """
     if not services:
         return {}
+    # Resolve each service on its own: on native NetOS, resolving one
+    # service (e.g. a wedge-agent unit with no matching instance) can raise
+    # while the others resolve fine. Resolving in one batch would discard
+    # every service's journal evidence for one unresolvable unit.
+    resolved_to_logical: t.Dict[str, t.List[str]] = {}
+    for service in services:
+        try:
+            resolved = await driver.async_get_systemctl_service_name(service)
+        except Exception:
+            LOGGER.warning(
+                "Skipping journalctl unclean-exit query for %s: "
+                "systemd service name could not be resolved",
+                service,
+            )
+            continue
+        if not resolved:
+            continue
+        resolved_to_logical.setdefault(resolved.removesuffix(".service"), []).append(
+            service
+        )
+    if not resolved_to_logical:
+        return {}
     try:
-        resolved_services = [
-            await driver.async_get_systemctl_service_name(service)
-            for service in services
-        ]
-        resolved_to_logical: t.Dict[str, t.List[str]] = {}
-        for logical, resolved in zip(services, resolved_services, strict=True):
-            resolved_to_logical.setdefault(
-                resolved.removesuffix(".service"), []
-            ).append(logical)
         unit_args = " ".join(f"-u {service}.service" for service in resolved_to_logical)
         # journalctl ``--since=@<epoch>`` / ``--until=@<epoch>`` are numeric
         # timestamps. ``--until`` is inclusive to the second; add 1 so a Failed

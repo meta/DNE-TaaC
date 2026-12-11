@@ -90,6 +90,14 @@ class UncleanExitHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckI
             # MemoryUtilizationHealthCheck (D107783972 family).
             err_msg = str(e)
             if "throttling your requests" in err_msg.lower():
+                journal_unclean = await self._query_journalctl_unclean_exits(
+                    services, start_time, end_time
+                )
+                if journal_unclean:
+                    return hc_types.HealthCheckResult(
+                        status=hc_types.HealthCheckStatus.FAIL,
+                        message=f"Unclean exits found: {journal_unclean}",
+                    )
                 return hc_types.HealthCheckResult(
                     status=hc_types.HealthCheckStatus.SKIP,
                     message=(
@@ -100,7 +108,15 @@ class UncleanExitHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckI
                 )
             raise
 
-        if not ods_data:
+        ods_unclean_exits = self._ods_unclean_exit_messages(ods_data, obj.name)
+        # journalctl fallback, as in the OSS path: the ODS counter can stay
+        # 0 across an abort that systemd auto-restarts (T295415596), while
+        # journalctl persists the ``Failed with result '<reason>'`` message
+        # regardless of whether the process restarted.
+        journal_unclean_exits = await self._query_journalctl_unclean_exits(
+            services, start_time, end_time
+        )
+        if not journal_unclean_exits and (not ods_data or not ods_data.get(obj.name)):
             ods_query_url = await async_generate_ods_url(
                 entity_desc=obj.name,
                 key_desc=key_desc,
@@ -113,15 +129,7 @@ class UncleanExitHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckI
                 status=hc_types.HealthCheckStatus.SKIP,
                 message=msg,
             )
-        unclean_exits_data = ods_data[obj.name]
-
-        unclean_exits = []
-        for key_desc, data in unclean_exits_data.items():
-            for timestamp, value in data.items():
-                if value != 0.0:
-                    msg = f"Unclean exit detected for {key_desc} at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(int(timestamp)))}"
-                    self.logger.debug(msg)
-                    unclean_exits.append(msg)
+        unclean_exits = ods_unclean_exits + journal_unclean_exits
         if unclean_exits:
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.FAIL,
@@ -130,6 +138,42 @@ class UncleanExitHealthCheck(AbstractDeviceHealthCheck[hc_types.BaseHealthCheckI
         return hc_types.HealthCheckResult(
             status=hc_types.HealthCheckStatus.PASS,
         )
+
+    def _ods_unclean_exit_messages(
+        self,
+        ods_data: t.Mapping[str, t.Mapping[str, t.Mapping[int, float]]],
+        entity_name: str,
+    ) -> t.List[str]:
+        unclean_exits = []
+        if not ods_data:
+            return unclean_exits
+        for key_desc, data in ods_data.get(entity_name, {}).items():
+            for timestamp, value in data.items():
+                if value != 0.0:
+                    msg = f"Unclean exit detected for {key_desc} at {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(int(timestamp)))}"
+                    self.logger.debug(msg)
+                    unclean_exits.append(msg)
+        return unclean_exits
+
+    async def _query_journalctl_unclean_exits(
+        self,
+        services: t.Sequence[str],
+        start_time: float,
+        end_time: float,
+    ) -> t.List[str]:
+        journal_unclean = await async_query_journalctl_unclean_exits(
+            self.driver, services, start_time, end_time
+        )
+        unclean_exits = []
+        for service, events in journal_unclean.items():
+            for timestamp, reason in events:
+                msg = (
+                    f"Unclean exit detected for {service} via journalctl "
+                    f"at {timestamp}: Failed with result '{reason}'"
+                )
+                self.logger.debug(msg)
+                unclean_exits.append(msg)
+        return unclean_exits
 
     async def _run_oss(
         self,

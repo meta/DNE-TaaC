@@ -341,6 +341,7 @@ def create_validate_access_policy_hardware_task(
     hostname: str,
     expectations: t.Mapping[str, str],
     mechanism: t.Optional[str] = None,
+    check_hardware: bool = True,
 ) -> Task:
     """Create a COOP/Agent/SAI access-policy drift validation task."""
     if mechanism not in (None, "port-bindpoint", "class-id", "hybrid"):
@@ -351,6 +352,8 @@ def create_validate_access_policy_hardware_task(
     }
     if mechanism is not None:
         params["mechanism"] = mechanism
+    if not check_hardware:
+        params["check_hardware"] = False
     return Task(
         task_name="validate_access_policy_hardware",
         params=Params(json_params=json.dumps(params)),

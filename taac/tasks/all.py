@@ -271,9 +271,10 @@ class ValidateAccessPolicyHardwareTask(BaseTask):
         await self._validate_coop_readback(
             coop_utils, AccessPolicyState, hostname, expectations
         )
-        await self._validate_hardware_state(
-            coop_utils, hostname, expectations, requested_mechanism
-        )
+        if params.get("check_hardware", True):
+            await self._validate_hardware_state(
+                coop_utils, hostname, expectations, requested_mechanism
+            )
 
 
 class WaitForBgpConvergenceTask(BaseTask):

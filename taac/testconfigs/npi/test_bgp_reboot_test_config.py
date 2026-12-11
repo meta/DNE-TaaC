@@ -154,6 +154,92 @@ class BgpRebootTestConfigTest(unittest.TestCase):
             ],
         )
 
+    def test_required_unconstrained_ixia_ports_are_checked_first(self) -> None:
+        kwargs = {
+            "test_config_name": "RSW_REBOOT_TEST",
+            "device_name": "rsw001.p001.f01.qzd1",
+            "device_role": "RSW",
+            "ixia_source_interface": "eth1/17/1",
+            "ixia_destination_interface": "eth1/18/1",
+            "source_dut_ip_v6": "2401:db00:501c::10",
+            "destination_dut_ip_v6": "2401:db00:e50d:11:18::10",
+            "source_ixia_ip_v6": "2401:db00:501c::11",
+            "destination_ixia_ip_v6": "2401:db00:e50d:11:18::11",
+            "peer_prefix_length": 127,
+            "source_advertised_prefix_v6": "5000:17::",
+            "destination_advertised_prefix_v6": "5000:18::",
+            "source_vlan_id": 2000,
+            "destination_vlan_id": 4016,
+        }
+        default_tasks = create_npi_bgp_reboot_test_config(**kwargs).setup_tasks or []
+        self.assertNotIn(
+            "validate_access_policy_hardware",
+            [task.task_name for task in default_tasks],
+        )
+
+        setup_tasks = (
+            create_npi_bgp_reboot_test_config(
+                **kwargs, require_unconstrained_ixia_ports=True
+            ).setup_tasks
+            or []
+        )
+        self.assertEqual(
+            [task.task_name for task in setup_tasks[1:]],
+            [task.task_name for task in default_tasks],
+        )
+        self.assertEqual(setup_tasks[0].task_name, "validate_access_policy_hardware")
+        check_params = setup_tasks[0].params
+        assert check_params is not None
+        assert check_params.json_params is not None
+        self.assertEqual(
+            json.loads(check_params.json_params),
+            {
+                "hostname": "rsw001.p001.f01.qzd1",
+                "expectations": {
+                    "eth1/17/1": "unconstrained",
+                    "eth1/18/1": "unconstrained",
+                },
+                "check_hardware": False,
+            },
+        )
+
+    def test_teardown_applies_the_removed_patchers_with_an_agent_cold_boot(
+        self,
+    ) -> None:
+        config = create_npi_bgp_reboot_test_config(
+            test_config_name="RSW_REBOOT_TEST",
+            device_name="rsw001.p001.f01.qzd1",
+            device_role="RSW",
+            ixia_source_interface="eth1/17/1",
+            ixia_destination_interface="eth1/18/1",
+            source_dut_ip_v6="2401:db00:501c::10",
+            destination_dut_ip_v6="2401:db00:e50d:11:18::10",
+            source_ixia_ip_v6="2401:db00:501c::11",
+            destination_ixia_ip_v6="2401:db00:e50d:11:18::11",
+            peer_prefix_length=127,
+            source_advertised_prefix_v6="5000:17::",
+            destination_advertised_prefix_v6="5000:18::",
+            source_vlan_id=2000,
+            destination_vlan_id=4016,
+        )
+
+        teardown_tasks = config.teardown_tasks or []
+        self.assertEqual(
+            [task.task_name for task in teardown_tasks],
+            ["coop_unregister_patchers", "coop_apply_patchers"],
+        )
+        apply_params = teardown_tasks[1].params
+        assert apply_params is not None
+        assert apply_params.json_params is not None
+        self.assertEqual(
+            json.loads(apply_params.json_params),
+            {
+                "hostnames": ["rsw001.p001.f01.qzd1"],
+                "config_name": "bgpcpp",
+                "do_coldboot": True,
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

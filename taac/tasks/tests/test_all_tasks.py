@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextlib
+import enum
 import json
 import math
 import typing as t
@@ -11,11 +12,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, MagicMock, patch
 
 import later.unittest
-from coop_thrift.coop.types import CoopConfigPatcher
+from coop_thrift.coop.types import AccessPolicyState, CoopConfigPatcher
 from taac.task_definitions import (
     create_coop_apply_patchers_task,
     create_coop_unregister_patchers_task,
     create_enable_ixia_ports_patcher_task,
+    create_validate_access_policy_hardware_task,
 )
 from neteng.test_infra.dne.taac.tasks import all as tasks_all
 from taac.tasks.all import (
@@ -31,6 +33,7 @@ from taac.tasks.all import (
     ProgramAgentRoutes,
     RunCommandsOnShell,
     ScpFile,
+    ValidateAccessPolicyHardwareTask,
     ValidateBgpcppUpdateGroupState,
 )
 from taac.utils import oss_taac_lib_utils
@@ -1623,3 +1626,47 @@ class VerifyBgpcppStackTaskTest(unittest.TestCase):
                 _ROUTER_BGP_SHUT,
             ),
         )
+
+
+class ValidateAccessPolicyHardwareTaskTest(later.unittest.TestCase):
+    async def _run(self, policy: AccessPolicyState, **task_kwargs: t.Any) -> AsyncMock:
+        task = create_validate_access_policy_hardware_task(
+            "rsw.example", {"eth1/17/1": "unconstrained"}, **task_kwargs
+        )
+        assert task.params is not None
+        access_mode = enum.Enum("AccessMode", "UNCONSTRAINED RESTRICTED")
+        coop_utils = SimpleNamespace(
+            AccessMode=access_mode,
+            parse_access_mode=lambda mode: access_mode[mode.upper()],
+            async_get_access_policy=AsyncMock(return_value={"eth1/17/1": policy}),
+        )
+        validate_hardware = AsyncMock()
+        with (
+            patch.object(tasks_all, "TAAC_OSS", False),
+            patch(f"{ALL_PATH}.importlib.import_module", return_value=coop_utils),
+            patch.object(
+                ValidateAccessPolicyHardwareTask,
+                "_validate_hardware_state",
+                validate_hardware,
+            ),
+        ):
+            await ValidateAccessPolicyHardwareTask(logger=MagicMock()).run(
+                json.loads(task.params.json_params or "{}")
+            )
+        return validate_hardware
+
+    async def test_hardware_is_checked_by_default(self) -> None:
+        validate_hardware = await self._run(AccessPolicyState.UNCONSTRAINED)
+        validate_hardware.assert_awaited_once()
+
+    async def test_readback_only_skips_the_hardware_reads(self) -> None:
+        validate_hardware = await self._run(
+            AccessPolicyState.UNCONSTRAINED, check_hardware=False
+        )
+        validate_hardware.assert_not_called()
+
+    async def test_restricted_port_fails_the_readback(self) -> None:
+        with self.assertRaisesRegex(
+            RuntimeError, "eth1/17/1: COOP state is AccessPolicyState.RESTRICTED"
+        ):
+            await self._run(AccessPolicyState.RESTRICTED, check_hardware=False)

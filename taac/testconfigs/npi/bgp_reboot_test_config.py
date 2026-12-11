@@ -26,6 +26,7 @@ from taac.task_definitions import (
     create_coop_apply_patchers_task,
     create_coop_register_patcher_task,
     create_coop_unregister_patchers_task,
+    create_validate_access_policy_hardware_task,
     create_wait_for_agent_convergence_task,
 )
 from taac.testconfigs.routing.util.bgp_dc_tc_checks import (
@@ -155,6 +156,7 @@ def create_npi_bgp_reboot_test_config(
     line_rate: int = 10,
     frame_size_settings: t.Optional[ixia_types.FrameSize] = None,
     direct_ixia_connections: t.Optional[t.List[taac_types.DirectIxiaConnection]] = None,
+    require_unconstrained_ixia_ports: bool = False,
 ) -> taac_types.TestConfig:
     """Create one full-reboot case over two IXIA eBGP peers.
 
@@ -179,6 +181,20 @@ def create_npi_bgp_reboot_test_config(
     unregister_config_names = ["agent", *config_names]
 
     setup_tasks = [
+        *(
+            [
+                create_validate_access_policy_hardware_task(
+                    device_name,
+                    {
+                        ixia_source_interface: "unconstrained",
+                        ixia_destination_interface: "unconstrained",
+                    },
+                    check_hardware=False,
+                )
+            ]
+            if require_unconstrained_ixia_ports
+            else []
+        ),
         create_coop_unregister_patchers_task(
             device_name,
             config_names=unregister_config_names,
@@ -371,7 +387,8 @@ def create_npi_bgp_reboot_test_config(
             create_coop_unregister_patchers_task(
                 device_name,
                 config_names=unregister_config_names,
-            )
+            ),
+            create_coop_apply_patchers_task(hostnames=[device_name], do_coldboot=True),
         ],
         basic_port_configs=[
             _build_bgp_port_config(

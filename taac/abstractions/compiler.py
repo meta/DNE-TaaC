@@ -5160,6 +5160,9 @@ def _openr_teardown_tasks(
     return get_openr_standalone_teardown_tasks(
         standalone_link,
         injection=openr_inputs.injection,
+        verify_withdrawal=_ebb_full_scale_should_guard_openr_persistent_store(
+            bound, openr_inputs.mode
+        ),
     )
 
 

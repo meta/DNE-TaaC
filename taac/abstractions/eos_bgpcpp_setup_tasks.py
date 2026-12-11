@@ -564,23 +564,24 @@ def get_openr_standalone_setup_tasks(
 def get_openr_standalone_teardown_tasks(
     link: OpenRStandaloneLink,
     injection: OpenRInjectionPlan | None = None,
+    *,
+    verify_withdrawal: bool = False,
 ) -> OpenRStandaloneTeardownTasks:
-    """Render the standalone link teardown and the legacy route withdrawal.
+    """Render the standalone link teardown and route withdrawal.
 
-    Teardown is rendered from the same resolved plan as setup -- the same
-    ranges, the same count, the same stride -- so the withdrawal cannot
-    address a different range, count, or stride than the injection did.
-
-    This renderer does not itself delete every injected KvStore key. The
-    withdrawal task carries no ``delete_count``, so the runtime applies its
-    own default. Open/R daemon stop remains the effective cleanup boundary;
-    the standing member and port-channel are not run-owned configuration.
+    The guarded lifecycle withdraws the same prefixes that setup injected and
+    checks their absence before daemon shutdown. With the default
+    ``verify_withdrawal=False``, the task omits ``delete_count`` and retains
+    the legacy zero-deletion behavior. The standing link is not run-owned
+    configuration.
 
     Args:
         link: Owner/helper standalone link to tear down.
         injection: The plan setup injected. Must be the same plan, or the
             withdrawal misses whatever the two disagree about. Defaults to the
             legacy ixia11 set at 63 nodes per range.
+        verify_withdrawal: Pass full-inventory deletion and bounded fresh
+            FibAgent absence verification through to the route action task.
     """
     plan = injection or DEFAULT_OPENR_STANDALONE_INJECTION
     route_withdrawal = create_openr_route_action_task(
@@ -594,6 +595,7 @@ def get_openr_standalone_teardown_tasks(
         step=plan.step,
         ixia_needed=True,
         set_outer_hostname=True,
+        verify_withdrawal=verify_withdrawal,
     )
     return OpenRStandaloneTeardownTasks(
         route_withdrawal=route_withdrawal, link_cleanup=()

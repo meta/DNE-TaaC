@@ -3371,6 +3371,26 @@ class EbbPersistentStoreGuardFactoryTest(unittest.TestCase):
         self.assertNotIn(self._STORE, str(thrift_to_json(plain)))
         self.assertEqual(plain.playbooks, guarded.playbooks)
         self.assertEqual(plain.endpoints, guarded.endpoints)
+        guarded_withdrawal = next(
+            task
+            for task in guarded.teardown_tasks or []
+            if task.task_name == "openr_route_action"
+        )
+        plain_withdrawal = next(
+            task
+            for task in plain.teardown_tasks or []
+            if task.task_name == "openr_route_action"
+        )
+        self.assertEqual((guarded.teardown_tasks or [])[0], guarded_withdrawal)
+        self.assertNotIn("delete_count", _json_params(plain_withdrawal.params))
+        self.assertEqual(
+            {
+                **_json_params(plain_withdrawal.params),
+                "delete_count": 100,
+                "verify_withdrawal": True,
+            },
+            _json_params(guarded_withdrawal.params),
+        )
         setup = [
             (task.hostname, json.loads(task.params.json_params or "{}"))
             for task in guarded.setup_tasks or []
@@ -3427,6 +3447,82 @@ class EbbPersistentStoreGuardFactoryTest(unittest.TestCase):
                 task.hostname == NRQEB008_ASH6.device_name
                 for task in guarded.teardown_tasks or []
             )
+        )
+
+    def test_fy27_008_ug_route_storm_preserves_full_workload_and_cleanup(self) -> None:
+        scheduled = cicd_ebb_int_tc.NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG
+        config = factory.create_bgp_ebb_full_scale_test_config(
+            NRQEB008_ASH6,
+            name=scheduled.name,
+            playbooks_selected=[p.name for p in scheduled.playbooks or ()],
+            profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            enable_update_group=True,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            next_hops=EBB_NEXT_HOPS_IXIA03,
+            scale=EBB_FY27_SCALE,
+            guard_openr_persistent_store=True,
+        )
+        self.assertEqual(4, len(config.playbooks or ()))
+        self.assertEqual(["nrqeb008.ash6"], [ep.name for ep in config.endpoints])
+        (storm,) = [
+            p
+            for p in config.playbooks or ()
+            if p.name == "bgp_ebb_route_storm_playbook"
+        ]
+        (payload,) = [
+            params
+            for stage in storm.stages or ()
+            for step in stage.steps
+            if (params := _json_params(step.step_params)).get("custom_step_name")
+            == "bgp_route_storm"
+        ]
+        self.assertEqual(1880, payload["expected_established_sessions"])
+        self.assertEqual(60, payload["cycles"])
+        self.assertEqual(
+            (30, 30), (payload["withdraw_seconds"], payload["advertise_seconds"])
+        )
+        self.assertEqual(1000, payload["routes_per_peer"])
+        self.assertEqual([0, 16, 33, 49, 66, 82, 99], payload["selected_peer_rows"])
+        self.assertEqual({"ipv4", "ipv6"}, set(payload["prefix_pool_names"]))
+        self.assertEqual(
+            NRQEB008_ASH6.ixia_ports[1][0], payload["ixia_interface_mimic_ibgp"]
+        )
+        self.assertIn(
+            NRQEB008_ASH6.ixia_ports[2][0], config.endpoints[0].ixia_ports or ()
+        )
+
+        standing = [
+            (task.hostname, p["interface"], p["port_channel_id"])
+            for task in config.setup_tasks or ()
+            if (p := _json_params(task.params)).get("action")
+            == "verify_openr_standalone_link"
+        ]
+        self.assertEqual(
+            [
+                ("nrqeb008.ash6", "Ethernet3/1/1", 100308),
+                ("nrqeb009.ash6", "Ethernet3/1/1", 100308),
+            ],
+            standing,
+        )
+        teardown = list(config.teardown_tasks or ())
+        self.assertNotIn("nrqeb009.ash6", [task.hostname for task in teardown])
+        self.assertEqual("openr_route_action", teardown[0].task_name)
+        withdrawal = _json_params(teardown[0].params)
+        self.assertEqual("nrqeb008.ash6", withdrawal["hostname"])
+        self.assertEqual(100, withdrawal["delete_count"])
+        self.assertIs(True, withdrawal["verify_withdrawal"])
+        (restore,) = [
+            p
+            for task in teardown
+            if (p := _json_params(task.params)).get("action")
+            == "routing_component_restore"
+        ]
+        self.assertIn(
+            (self._STORE, "Openr"),
+            [
+                (entry.get("destination"), entry.get("stopped_writer_daemon"))
+                for entry in restore["file_restores"]
+            ],
         )
 
     def test_opt_in_without_device_guard_is_rejected(self) -> None:

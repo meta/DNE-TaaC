@@ -3585,10 +3585,14 @@ def create_openr_route_action_task(
     description: t.Optional[str] = None,
     ixia_needed: bool = False,
     set_outer_hostname: bool = False,
+    *,
+    verify_withdrawal: bool = False,
 ) -> Task:
     """Configurable Open/R route action task (inject, delete, metric_oscillation).
 
     Args:
+        verify_withdrawal: Withdraw all configured prefixes and verify their
+            absence from FibAgent before stopping the routing daemons.
         ixia_needed: If True, sets outer ``Task.ixia_needed`` so the task runs
             after IXIA setup. Defaults to False to preserve byte-equivalence
             for existing callers.
@@ -3607,6 +3611,13 @@ def create_openr_route_action_task(
         "mask": mask,
         "action": action,
     }
+    if verify_withdrawal:
+        if action != OpenRRouteAction.DELETE.value or count < 1:
+            raise ValueError(
+                "Verified Open/R withdrawal requires a positive delete range"
+            )
+        params["delete_count"] = count
+        params["verify_withdrawal"] = True
     if action == OpenRRouteAction.METRIC_OSCILLATION.value:
         if duration is not None:
             params["duration"] = duration

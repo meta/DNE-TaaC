@@ -273,7 +273,7 @@ def _post_convergence_steps() -> list[taac_types.Step]:
 
 STSW003_QZA1_SINGLE_NODE_TEST_CONFIG = taac_types.TestConfig(
     name="STSW003_QZA1_SINGLE_NODE_TEST_CONFIG",
-    basset_pool="dne.regression",
+    basset_pool="networkai.test.regression",
     basset_reservation_time_hr=4,
     ixia_protocol_verification_timeout=90,
     endpoints=ENDPOINTS,

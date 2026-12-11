@@ -70,7 +70,7 @@ MP3BA_FA002_DU001_QZA1_CPU_QUEUE_TEST_CONFIG = create_npi_cpu_queue_test_config(
     ],
     uplink_peer_tag="FAUU",
     downlink_peer_tag="SSW",
-    basset_pool="dne.test",
+    basset_pool="dne.regression",
     low_queue=0,
     mid_queue=2,
     high_queue=9,

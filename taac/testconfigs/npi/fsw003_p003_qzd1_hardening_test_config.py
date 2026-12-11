@@ -151,7 +151,7 @@ _FSW003_COMMON_HARDENING_PARAMS = {
     "bgp_induced_ecmp_group_count": 50,
     "ixia_uplink_good_ndp_network": "2401:db00:e50d:1101:9",
     "ixia_downlink_good_ndp_network": "2401:db00:e50d:1101:8",
-    "basset_pool": "dne.test",
+    "basset_pool": "dne.regression",
     # skip_ixia_protocol_verification interprets this value as a settle sleep.
     # CI/CD uses immediate handoff; playbook prechecks remain authoritative.
     "ixia_protocol_verification_timeout": 0,

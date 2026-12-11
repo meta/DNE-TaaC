@@ -92,7 +92,7 @@ def create_chronos_node_fsw_p001_qzd1_test_config(
         good_mac_entry_count=100,
         rogue_mac_entry_count=200,
         bgp_induced_ecmp_group_count=50,
-        basset_pool="dne.test",
+        basset_pool="dne.regression",
         playbooks=playbooks,
     )
 

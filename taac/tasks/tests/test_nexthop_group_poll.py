@@ -18,6 +18,7 @@ characteristic (SC9). Two properties matter and neither was covered:
    quietly drop itself. Both halves of that are pinned below.
 """
 
+import dataclasses
 import json
 import typing as t
 import unittest
@@ -60,6 +61,40 @@ def _summary(configured: int, unprogrammed: int = 0) -> NexthopGroupSummary:
     )
 
 
+def _summary_with_drops(
+    configured: int, unprogrammed: int, drops: int | None
+) -> NexthopGroupSummary:
+    return dataclasses.replace(
+        _summary(configured, unprogrammed), num_drop_groups=drops
+    )
+
+
+_MIXED_TABLE_JSON = json.dumps(
+    {
+        "nexthopGroups": {
+            "1": {
+                "nexthopGroupName": "bgpgrp_programmed",
+                "size": 80,
+                "programmed": True,
+                "numProgrammedTunnels": 80,
+            },
+            "2": {
+                "nexthopGroupName": "bgpgrp_cached",
+                "size": 80,
+                "programmed": False,
+                "numProgrammedTunnels": 0,
+            },
+            "3": {
+                "nexthopGroupName": "igpgrp_live_fibagent_name",
+                "size": 40,
+                "programmed": True,
+                "numProgrammedTunnels": 40,
+            },
+        }
+    }
+)
+
+
 def _bgp_sample(
     groups: int,
     width: int = 8,
@@ -77,6 +112,7 @@ def _bgp_sample(
                 for name in list(group_sizes)[:programmed_groups]
             }
         ),
+        programmed_groups=programmed_groups,
     )
 
 
@@ -1881,36 +1917,11 @@ class BgpNexthopGroupHighWatermarkTest(unittest.IsolatedAsyncioTestCase):
 
     @patch(_SUMMARY, new_callable=AsyncMock)
     @patch(_DRIVER, new_callable=AsyncMock)
-    async def test_ceiling_requests_detailed_collection(
+    async def test_ceiling_without_a_drop_count_reads_the_full_table(
         self, mock_get_driver: AsyncMock, mock_get_summary: AsyncMock
     ) -> None:
         mock_get_summary.return_value = _summary(1)
-        mock_get_driver.return_value = LocalNhgShellDriver(
-            json.dumps(
-                {
-                    "nexthopGroups": {
-                        "1": {
-                            "nexthopGroupName": "bgpgrp_programmed",
-                            "size": 80,
-                            "programmed": True,
-                            "numProgrammedTunnels": 80,
-                        },
-                        "2": {
-                            "nexthopGroupName": "bgpgrp_cached",
-                            "size": 80,
-                            "programmed": False,
-                            "numProgrammedTunnels": 0,
-                        },
-                        "3": {
-                            "nexthopGroupName": "igpgrp_live_fibagent_name",
-                            "size": 40,
-                            "programmed": True,
-                            "numProgrammedTunnels": 40,
-                        },
-                    }
-                }
-            )
-        )
+        mock_get_driver.return_value = LocalNhgShellDriver(_MIXED_TABLE_JSON)
 
         await self.task._run(
             {
@@ -1930,6 +1941,144 @@ class BgpNexthopGroupHighWatermarkTest(unittest.IsolatedAsyncioTestCase):
             },
             sample.programmed_group_sizes,
         )
+        self.assertEqual(2, sample.programmed_groups)
+
+    @patch(_DETAILED_READ, new_callable=AsyncMock)
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_programmed_params_count_from_the_summary_without_a_full_read(
+        self,
+        mock_get_driver: AsyncMock,
+        mock_get_summary: AsyncMock,
+        mock_detailed_read: AsyncMock,
+    ) -> None:
+        mock_get_summary.return_value = _summary_with_drops(4744, 3842, drops=0)
+
+        await self.task._run(
+            {
+                "hostname": "bag012.ash6",
+                "threshold": 10_000,
+                "min_programmed_groups": 900,
+                "max_programmed_groups": 1000,
+            }
+        )
+
+        mock_detailed_read.assert_not_awaited()
+        sample = next(iter(self.task._data.values()))
+        self.assertIsInstance(sample, _NexthopGroupPollSample)
+        self.assertEqual(902, sample.programmed_groups)
+        self.assertIsNone(sample.programmed_group_sizes)
+
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_drop_groups_fall_back_to_the_full_table(
+        self, mock_get_driver: AsyncMock, mock_get_summary: AsyncMock
+    ) -> None:
+        mock_get_summary.return_value = _summary_with_drops(3, 0, drops=1)
+        mock_get_driver.return_value = LocalNhgShellDriver(_MIXED_TABLE_JSON)
+
+        await self.task._run(
+            {
+                "hostname": "bag012.ash6",
+                "threshold": 10_000,
+                "max_programmed_groups": 1000,
+            }
+        )
+
+        sample = next(iter(self.task._data.values()))
+        self.assertEqual(2, sample.programmed_groups)
+        self.assertEqual(
+            {"bgpgrp_programmed": 80, "igpgrp_live_fibagent_name": 40},
+            sample.programmed_group_sizes,
+        )
+
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_more_unprogrammed_than_configured_falls_back_to_the_full_table(
+        self, mock_get_driver: AsyncMock, mock_get_summary: AsyncMock
+    ) -> None:
+        mock_get_summary.return_value = _summary_with_drops(1, 2, drops=0)
+        mock_get_driver.return_value = LocalNhgShellDriver(_MIXED_TABLE_JSON)
+
+        await self.task._run(
+            {
+                "hostname": "bag012.ash6",
+                "threshold": 10_000,
+                "max_programmed_groups": 1000,
+            }
+        )
+
+        sample = next(iter(self.task._data.values()))
+        self.assertEqual(2, sample.programmed_groups)
+
+    @patch(_DETAILED_READ, new_callable=AsyncMock)
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_bgp_and_programmed_params_share_one_full_read(
+        self,
+        mock_get_driver: AsyncMock,
+        mock_get_summary: AsyncMock,
+        mock_detailed_read: AsyncMock,
+    ) -> None:
+        mock_get_summary.return_value = _summary_with_drops(10, 0, drops=0)
+        mock_detailed_read.return_value = json.loads(_MIXED_TABLE_JSON)
+
+        await self.task._run(
+            {
+                "hostname": "bag012.ash6",
+                "threshold": 10_000,
+                "min_bgp_groups": 1,
+                "max_programmed_groups": 1000,
+            }
+        )
+
+        mock_detailed_read.assert_awaited_once()
+        sample = next(iter(self.task._data.values()))
+        self.assertEqual(
+            {"bgpgrp_programmed": 80, "bgpgrp_cached": 80}, sample.bgp_group_sizes
+        )
+        self.assertEqual(2, sample.programmed_groups)
+
+    async def test_summary_counts_drive_the_programmed_verdicts(self) -> None:
+        self.task._params.update(
+            {
+                "hostname": "bag012.ash6",
+                "threshold": 10_000,
+                "min_programmed_groups": 1000,
+                "max_programmed_groups": 1000,
+            }
+        )
+        for timestamp, programmed in ((1000, 902), (1005, 1000), (1010, 2)):
+            self.task.add_data(
+                _NexthopGroupPollSample(
+                    _summary(4744), {}, programmed_groups=programmed
+                ),
+                timestamp=timestamp,
+            )
+
+        result = await self._final_check()
+
+        self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status, result.message)
+        self.assertIn(
+            "programmed EOS NHG ceiling OK: peak 1000 programmed EOS nexthop groups "
+            "across all widths at timestamp 1005; did not exceed inclusive ceiling 1000",
+            result.message,
+        )
+        self.assertIn("programmed EOS NHG floor ACKNOWLEDGED", result.message)
+        series = self.plot.call_args.kwargs["data_series"]
+        self.assertEqual(
+            {1000: 902, 1005: 1000, 1010: 2},
+            series["programmed_eos_nexthop_groups_all_widths"],
+        )
+
+        self.task.add_data(
+            _NexthopGroupPollSample(_summary(4744), {}, programmed_groups=1001),
+            timestamp=1015,
+        )
+        result = await self._final_check()
+
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn("programmed EOS NHG ceiling BREACH: peak 1001", result.message)
 
     @patch(_SUMMARY, new_callable=AsyncMock)
     @patch(_DRIVER, new_callable=AsyncMock)

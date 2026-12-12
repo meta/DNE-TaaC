@@ -604,6 +604,15 @@ class _NexthopGroupPollSample(t.NamedTuple):
     summary: NexthopGroupSummary
     bgp_group_sizes: t.Dict[str, int]
     programmed_group_sizes: t.Optional[t.Dict[str, int]] = None
+    programmed_groups: t.Optional[int] = None
+
+
+def _summary_programmed_groups(summary: NexthopGroupSummary) -> t.Optional[int]:
+    """Programmed groups per the summary; None when it reports drop groups."""
+    programmed = summary.num_groups_configured - summary.num_unprogrammed_groups
+    if summary.num_drop_groups != 0 or programmed < 0:
+        return None
+    return programmed
 
 
 def _width_histogram(group_sizes: t.Mapping[str, int]) -> t.Dict[int, int]:
@@ -680,12 +689,16 @@ def _programmed_group_ceiling_verdict(
 
     peak_timestamp = max(series, key=lambda timestamp: series[timestamp])
     peak = series[peak_timestamp]
-    peak_widths = _width_histogram(group_sizes[peak_timestamp])
     detail = (
         f"peak {peak} programmed EOS nexthop groups across all widths at timestamp "
-        f"{peak_timestamp}, peak width distribution "
-        f"{dict(sorted(peak_widths.items()))}"
+        f"{peak_timestamp}"
     )
+    peak_sizes = group_sizes.get(peak_timestamp)
+    if peak_sizes is not None:
+        detail += (
+            ", peak width distribution "
+            f"{dict(sorted(_width_histogram(peak_sizes).items()))}"
+        )
     if peak <= maximum_groups:
         return (
             False,
@@ -1308,29 +1321,51 @@ class NexthopGroupPoll(PeriodicTask):
                 self.logger.info("No nexthop group sizes data available")
 
             sample: NexthopGroupSummary | _NexthopGroupPollSample = output
-            if (
+            bgp_requested = (
                 params.get("min_bgp_groups") is not None
-                or params.get("min_programmed_groups") is not None
-                or params.get("max_programmed_groups") is not None
                 or params.get("min_bgp_multiway_groups") is not None
-            ):
+            )
+            programmed_requested = (
+                params.get("min_programmed_groups") is not None
+                or params.get("max_programmed_groups") is not None
+            )
+            summary_programmed = (
+                _summary_programmed_groups(output)
+                if programmed_requested and not bgp_requested
+                else None
+            )
+            if summary_programmed is not None:
+                sample = _NexthopGroupPollSample(
+                    output, {}, programmed_groups=summary_programmed
+                )
+                self.logger.info(
+                    "Programmed EOS nexthop groups from the summary: "
+                    f"{summary_programmed}"
+                )
+            elif bgp_requested or programmed_requested:
+                if not bgp_requested:
+                    self.logger.info(
+                        "Summary gives no programmed count (drop groups: "
+                        f"{output.num_drop_groups}); reading the full nexthop-group table"
+                    )
                 group_data = await get_compressed_nexthop_group_data(driver)
                 bgp_group_sizes = (
-                    parse_bgp_nexthop_group_sizes(group_data)
-                    if params.get("min_bgp_groups") is not None
-                    or params.get("min_bgp_multiway_groups") is not None
-                    else {}
+                    parse_bgp_nexthop_group_sizes(group_data) if bgp_requested else {}
                 )
                 programmed_group_sizes = (
                     parse_programmed_nexthop_group_sizes(group_data)
-                    if params.get("min_programmed_groups") is not None
-                    or params.get("max_programmed_groups") is not None
+                    if programmed_requested
                     else None
                 )
                 sample = _NexthopGroupPollSample(
                     output,
                     bgp_group_sizes,
                     programmed_group_sizes,
+                    (
+                        None
+                        if programmed_group_sizes is None
+                        else len(programmed_group_sizes)
+                    ),
                 )
                 if bgp_group_sizes:
                     self.logger.info(
@@ -1438,12 +1473,15 @@ class NexthopGroupPoll(PeriodicTask):
         sizes_data: t.Dict[float, t.Dict[int, int]] = {}
         bgp_group_sizes_data: t.Dict[float, t.Dict[str, int]] = {}
         programmed_group_sizes_data: t.Dict[float, t.Dict[str, int]] = {}
+        programmed_group_counts: t.Dict[float, int] = {}
 
         for timestamp, value in self._data.items():
             summary = value
             if isinstance(value, _NexthopGroupPollSample):
                 summary = value.summary
                 bgp_group_sizes_data[timestamp] = value.bgp_group_sizes
+                if value.programmed_groups is not None:
+                    programmed_group_counts[timestamp] = value.programmed_groups
                 if value.programmed_group_sizes is not None:
                     programmed_group_sizes_data[timestamp] = (
                         value.programmed_group_sizes
@@ -1664,18 +1702,15 @@ class NexthopGroupPoll(PeriodicTask):
                 ]
                 self.logger.info(f"BGP nexthop-group raw samples: {raw_evidence}")
             if min_programmed_groups is not None or max_programmed_groups is not None:
-                if len(programmed_group_sizes_data) != len(num_groups_configured_data):
+                if len(programmed_group_counts) != len(num_groups_configured_data):
                     failures.append(
-                        "programmed EOS NHG ceiling NOT EVALUATED: detailed "
-                        "group-level programmed data was recorded for "
-                        f"{len(programmed_group_sizes_data)} of "
+                        "programmed EOS NHG ceiling NOT EVALUATED: a programmed "
+                        "group count was recorded for "
+                        f"{len(programmed_group_counts)} of "
                         f"{len(num_groups_configured_data)} nexthop-group samples"
                     )
                 else:
-                    programmed_group_series = {
-                        ts: len(named_sizes)
-                        for ts, named_sizes in programmed_group_sizes_data.items()
-                    }
+                    programmed_group_series = programmed_group_counts
                     if min_programmed_groups is not None:
                         failed, text = _programmed_group_floor_verdict(
                             programmed_group_series,
@@ -1693,15 +1728,21 @@ class NexthopGroupPoll(PeriodicTask):
                         {
                             "timestamp": str(ts),
                             "programmed_groups": programmed_group_series[ts],
-                            "width_distribution": dict(
-                                sorted(
-                                    _width_histogram(
-                                        programmed_group_sizes_data[ts]
-                                    ).items()
-                                )
+                            **(
+                                {
+                                    "width_distribution": dict(
+                                        sorted(
+                                            _width_histogram(
+                                                programmed_group_sizes_data[ts]
+                                            ).items()
+                                        )
+                                    )
+                                }
+                                if ts in programmed_group_sizes_data
+                                else {}
                             ),
                         }
-                        for ts in sorted(programmed_group_sizes_data, key=float)
+                        for ts in sorted(programmed_group_series, key=float)
                     ]
                     self.logger.info(
                         "Programmed EOS nexthop-group raw samples: "

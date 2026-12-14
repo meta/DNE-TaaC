@@ -115,3 +115,48 @@ class VerifyPortOperationalStateStepTest(TestCase):
 
         self.ixia.start_traffic.assert_called_once_with()
         self.driver.async_get_interfaces_status.assert_awaited_once_with(PORTS)
+
+    def _use_params(self, **kwargs) -> None:
+        self.definition = create_verify_port_operational_state_step(
+            interfaces=PORTS, start_traffic=False, **kwargs
+        )
+        self.step.step = self.definition
+        assert self.definition.step_params is not None
+        self.params = json.loads(self.definition.step_params.json_params or "{}")
+        self.driver.async_get_all_interfaces_info = AsyncMock()
+
+    async def test_allow_removed_counts_missing_port_as_down(self) -> None:
+        self._use_params(operational_state=False, allow_removed=True)
+        self.driver.async_get_all_interfaces_info.return_value = {PORTS[0]: object()}
+        self.driver.async_get_interfaces_status.return_value = {PORTS[0]: False}
+
+        await self._run_step()
+
+        # Only the port the agent still has is queried; the driver raises on
+        # a port it does not have.
+        self.driver.async_get_interfaces_status.assert_awaited_once_with([PORTS[0]])
+
+    async def test_allow_removed_skips_query_when_all_ports_removed(self) -> None:
+        self._use_params(operational_state=False, allow_removed=True)
+        self.driver.async_get_all_interfaces_info.return_value = {}
+
+        await self._run_step()
+
+        self.driver.async_get_interfaces_status.assert_not_awaited()
+
+    async def test_allow_removed_still_fails_on_present_up_port(self) -> None:
+        self._use_params(operational_state=False, allow_removed=True)
+        self.driver.async_get_all_interfaces_info.return_value = {PORTS[0]: object()}
+        self.driver.async_get_interfaces_status.return_value = {PORTS[0]: True}
+
+        with self.assertRaisesRegex(TestCaseFailure, "mismatch.*eth1/14/1"):
+            await self._run_step()
+
+    async def test_without_allow_removed_param_is_not_set(self) -> None:
+        self._use_params(operational_state=False)
+
+        self.assertNotIn("allow_removed", self.params)
+
+    def test_allow_removed_rejected_when_expecting_up(self) -> None:
+        with self.assertRaises(ValueError):
+            create_verify_port_operational_state_step(PORTS, True, allow_removed=True)

@@ -63,6 +63,35 @@ def _bed(**overrides: t.Any) -> SpeedFlipBed:
     return SpeedFlipBed(**kwargs)
 
 
+# An 800G-capable bed: both links are the /1 and /5 of one cage, plus three
+# cages for SPDF_041 (links A-F).
+_CHURN_DUT = tuple(f"eth1/{c}/{s}" for c in (10, 11, 12) for s in (1, 5))
+_CHURN_PEER = tuple(f"eth1/{c}/{s}" for c in (3, 4, 5) for s in (1, 5))
+
+
+def _bed_800(**overrides: t.Any) -> SpeedFlipBed:
+    kwargs: dict[str, t.Any] = {
+        "dut_ports": ("eth1/10/1", "eth1/10/5"),
+        "peer_ports": ("eth1/3/1", "eth1/3/5"),
+        "baseline_speed_gbps": 400,
+        "supported_speeds_gbps": frozenset({100, 200, 400, 800}),
+        "churn_dut_ports": _CHURN_DUT,
+        "churn_peer_ports": _CHURN_PEER,
+    }
+    kwargs.update(overrides)
+    return _bed(**kwargs)
+
+
+def _default_speeds(bed: SpeedFlipBed) -> dict[str, int]:
+    """Every bed port at the bed's default speed."""
+    return {
+        f"{host}:{port}": bed.baseline_speed_gbps
+        for endpoints in (bed.endpoints, bed.churn_endpoints)
+        for host, ports in endpoints.items()
+        for port in ports
+    }
+
+
 def _json(params: t.Any) -> dict[str, t.Any]:
     if params is None or params.json_params is None:
         return {}
@@ -372,12 +401,14 @@ class GenericSpeedFlipTestConfigTest(unittest.TestCase):
         # patchers are applied in lexical name order (Coop
         # rollout_manager: "the rest apply lexically"), on top of the bed's
         # default speed, and the result must match every speed validation.
-        for baseline in (200, 400):
-            config = build_generic_speed_flip_test_config(
-                _bed(baseline_speed_gbps=baseline)
-            )
+        for bed in (
+            _bed(baseline_speed_gbps=200),
+            _bed(baseline_speed_gbps=400),
+            _bed_800(),
+        ):
+            config = build_generic_speed_flip_test_config(bed)
             for playbook in config.playbooks:
-                with self.subTest(baseline=baseline, playbook=playbook.name):
+                with self.subTest(bed=bed, playbook=playbook.name):
                     registered: dict[str, dict[str, t.Any]] = {}
                     validations = 0
                     for stage in playbook.stages:
@@ -389,7 +420,7 @@ class GenericSpeedFlipTestConfigTest(unittest.TestCase):
                                 registered.pop(params["patcher_name"], None)
                             if not is_port_speed_validation(step):
                                 continue
-                            actual = _uniform(baseline)
+                            actual = _default_speeds(bed)
                             for name in sorted(registered):
                                 patcher = registered[name]
                                 for host, ports in patcher["endpoints"].items():
@@ -584,3 +615,385 @@ class GenericSpeedFlipTestPlanTest(unittest.TestCase):
         self.assertTrue(all(ev == () for ev in others), settled)
         # The cycle ends back at the bed default speed.
         self.assertEqual(states[-1], (baseline, baseline), states)
+
+
+def _oper_checks(stage: taac_types.Stage) -> dict[tuple[str, bool], list[str]]:
+    """{(device regex, expected up): interfaces} of a stage's oper checks."""
+    checks: dict[tuple[str, bool], list[str]] = {}
+    for step in stage.steps:
+        if step.name == taac_types.StepName.VERIFY_PORT_OPERATIONAL_STATE:
+            params = _json(step.step_params)
+            key = (list(step.device_regexes or [])[0], params["operational_state"])
+            checks.setdefault(key, []).extend(params["interfaces"])
+    return checks
+
+
+def _removable_ports(stage: taac_types.Stage) -> dict[str, list[str]]:
+    """{device regex: interfaces} of a stage's oper checks that accept a port
+    removed from the agent config (a subsumed port)."""
+    ports: dict[str, list[str]] = {}
+    for step in stage.steps:
+        if step.name == taac_types.StepName.VERIFY_PORT_OPERATIONAL_STATE:
+            params = _json(step.step_params)
+            if params.get("allow_removed"):
+                device = list(step.device_regexes or [])[0]
+                ports.setdefault(device, []).extend(params["interfaces"])
+    return ports
+
+
+def _admin_changes(playbook: taac_types.Playbook) -> list[tuple[bool, str, list]]:
+    """(enable, device, interfaces) of every admin up/down step, in order."""
+    return [
+        (params["enable"], params["device_name"], params["interfaces"])
+        for stage in playbook.stages
+        for step in stage.steps
+        if step.name == taac_types.StepName.INTERFACE_FLAP_STEP
+        and (params := _json(step.step_params))
+    ]
+
+
+class GenericSpeedFlip800GTest(unittest.TestCase):
+    def test_800g_cases_only_on_800g_beds(self) -> None:
+        names = [
+            p.name.removeprefix("SPEED_FLIP_TEST_BED_")
+            for p in build_generic_speed_flip_test_config(_bed_800()).playbooks
+        ]
+        self.assertEqual(
+            names,
+            _CASE_SUFFIXES[:16]
+            + [
+                "SPD_017_2X400G_TO_800G_REDUCED",
+                "SPD_018_2X200G_TO_800G_REDUCED",
+                "SPD_019_2X100G_TO_800G_REDUCED",
+                "SPD_020_200G_400G_TO_800G_REDUCED",
+                "SPD_021_400G_200G_TO_800G_REDUCED",
+            ]
+            + _CASE_SUFFIXES[16:]
+            + ["SPD_041_400G_TO_800G_SUBSUME_CHURN"],
+        )
+        # No 800G support: the original 19 cases only.
+        config = build_generic_speed_flip_test_config(
+            _bed_800(
+                supported_speeds_gbps=frozenset({100, 200, 400}),
+                churn_dut_ports=(),
+                churn_peer_ports=(),
+            )
+        )
+        self.assertEqual(len(config.playbooks), 19)
+
+    def test_subsume_case_flips_link_0_with_link_1_up_then_down(self) -> None:
+        playbook = _playbook(
+            build_generic_speed_flip_test_config(_bed_800()),
+            "SPD_020_200G_400G_TO_800G_REDUCED",
+        )
+        link0 = {"dut.test": ["eth1/10/1"], "peer.test": ["eth1/3/1"]}
+        link1 = {"dut.test": ["eth1/10/5"], "peer.test": ["eth1/3/5"]}
+        # Per cycle and per link 1 state: start state (link 0 200G, link 1
+        # 400G), then link 0 alone to 800G. 2 link 1 states x 3 cycles.
+        self.assertEqual(
+            [(r["speed_in_gbps"], r["endpoints"]) for r in _registrations(playbook)],
+            [(200, link0), (400, link1), (800, link0)] * 6,
+        )
+        start = {
+            "dut.test:eth1/10/1": 200,
+            "dut.test:eth1/10/5": 400,
+            "peer.test:eth1/3/1": 200,
+            "peer.test:eth1/3/5": 400,
+        }
+        at_800g = {"dut.test:eth1/10/1": 800, "peer.test:eth1/3/1": 800}
+        default = dict.fromkeys(start, 400)
+        self.assertEqual(
+            _speed_validations(playbook),
+            (
+                [start, at_800g, start, default]  # link 1 admin-up
+                + [start, at_800g, start, default]  # link 1 admin-down
+            )
+            * 3,
+        )
+        # Link 1 is expected oper-down or removed at 800G (subsumed) in both
+        # variants. Admin-down link 1 at the start state must still exist.
+        at_800g_stages = 0
+        for stage in playbook.stages:
+            if any(
+                is_port_speed_validation(step) and "800" in (step.input_json or "")
+                for step in stage.steps
+            ):
+                at_800g_stages += 1
+                checks = _oper_checks(stage)
+                self.assertEqual(checks[("dut.test", False)], ["eth1/10/5"])
+                self.assertEqual(checks[("peer.test", False)], ["eth1/3/5"])
+                self.assertEqual(
+                    _removable_ports(stage),
+                    {"dut.test": ["eth1/10/5"], "peer.test": ["eth1/3/5"]},
+                )
+            else:
+                self.assertEqual(_removable_ports(stage), {})
+        self.assertEqual(at_800g_stages, 6)
+        # Each cycle: link 1 admin-up (variant 1), admin-down (variant 2),
+        # on both switches. The 800G cold boot drops the admin-down, so no
+        # step re-enables link 1; cleanup still does, in case a cycle stops.
+        self.assertEqual(
+            _admin_changes(playbook),
+            [
+                (True, "dut.test", ["eth1/10/5"]),
+                (True, "peer.test", ["eth1/3/5"]),
+                (False, "dut.test", ["eth1/10/5"]),
+                (False, "peer.test", ["eth1/3/5"]),
+            ]
+            * 3,
+        )
+        # Link 1 is expected down only at the admin-down start state and at
+        # 800G; back from 800G it is expected up in both variants.
+        link1_down_checks = [
+            ("800" in (stage.steps[-1].input_json or ""))
+            for stage in playbook.stages
+            if ("dut.test", False) in _oper_checks(stage)
+        ]
+        self.assertEqual(link1_down_checks, [True, False, True] * 3)
+        cleanup_flaps = [
+            _json(step.step_params)
+            for step in playbook.cleanup_steps or []
+            if step.name == taac_types.StepName.INTERFACE_FLAP_STEP
+        ]
+        self.assertEqual(
+            [(f["enable"], f["device_name"]) for f in cleanup_flaps],
+            [(True, "dut.test"), (True, "peer.test")],
+        )
+
+    def test_800g_needs_links_on_one_cage(self) -> None:
+        for overrides in [
+            {"dut_ports": ("eth1/10/5", "eth1/10/1")},
+            {"peer_ports": ("eth1/3/1", "eth1/4/5")},
+            {"churn_dut_ports": _CHURN_DUT[:4]},
+            {"churn_peer_ports": _CHURN_PEER[2:4] * 3},
+            {
+                "churn_dut_ports": ("eth1/10/1", "eth1/11/5", *_CHURN_DUT[2:]),
+            },
+            {"baseline_speed_gbps": 200},
+            {"supported_speeds_gbps": frozenset({200, 400})},
+        ]:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    _bed_800(**overrides)
+
+
+def _churn_states(playbook: taac_types.Playbook) -> list[tuple]:
+    """(cage speeds on the DUT, DUT ports expected down) per link check."""
+    states = []
+    for stage in playbook.stages:
+        checks = _oper_checks(stage)
+        if not checks:
+            continue
+        speeds = _speed_validations(taac_types.Playbook(name="s", stages=[stage]))[0]
+        states.append(
+            (
+                tuple(speeds[f"dut.test:{port}"] for port in _CHURN_DUT[::2]),
+                tuple(checks.get(("^dut\\.test$", False), [])),
+            )
+        )
+    return states
+
+
+class GenericSpeedFlipChurnTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.playbook = _playbook(
+            build_generic_speed_flip_test_config(_bed_800()),
+            "SPD_041_400G_TO_800G_SUBSUME_CHURN",
+        )
+
+    def test_patcher_sequence_follows_the_test_plan(self) -> None:
+        p1 = "change_speed_test_test_bed_spd_041_p1_cages_1_2_3_800g"
+        p2 = "change_speed_test_test_bed_spd_041_p2_cages_2_3_800g"
+        sequence = [
+            (_json(step.step_params)["register_patcher"], params["patcher_name"])
+            for stage in self.playbook.stages
+            for step in stage.steps
+            if (params := _json(step.step_params)).get("patcher_name")
+        ]
+        plan_round = [(False, p1), (False, p2), (True, p1), (True, p2), (False, p2)]
+        self.assertEqual(
+            sequence,
+            [(True, p1), (True, p2)]
+            + plan_round
+            + [(True, p2)]
+            + plan_round
+            + [(True, p2)]
+            + plan_round
+            + [(False, p1)],
+        )
+        registrations = {r["patcher_name"]: r for r in _registrations(self.playbook)}
+        self.assertEqual(
+            registrations[p1]["endpoints"],
+            {"dut.test": list(_CHURN_DUT), "peer.test": list(_CHURN_PEER)},
+        )
+        self.assertEqual(
+            registrations[p2]["endpoints"],
+            {"dut.test": list(_CHURN_DUT[2:]), "peer.test": list(_CHURN_PEER[2:])},
+        )
+        self.assertEqual(registrations[p1]["target_port_cage_count"], 3)
+        self.assertEqual(registrations[p2]["target_port_cage_count"], 2)
+        self.assertEqual({r["speed_in_gbps"] for r in registrations.values()}, {800})
+
+    def test_every_step_checks_all_six_links(self) -> None:
+        a, b, c, d, e, f = _CHURN_DUT
+        all_800g = ((800, 800, 800), (b, d, f))
+        cage_1_400g = ((400, 800, 800), (d, f))
+        all_400g_f_down = ((400, 400, 400), (f,))
+        plan_round = [
+            cage_1_400g,  # remove p1
+            all_400g_f_down,  # remove p2
+            all_800g,  # reapply p1
+            all_800g,  # reapply p2
+            all_800g,  # remove p2 (p1 still covers every cage)
+        ]
+        self.assertEqual(
+            _churn_states(self.playbook),
+            [
+                ((400, 400, 400), ()),  # start: all six links up at 400G
+                ((800, 800, 800), (b, d, f)),  # p1: B, D, F subsumed
+                all_800g,  # F admin-down
+                all_800g,  # p2
+                *plan_round,
+                all_800g,  # reapply p2 before round 2
+                *plan_round,
+                all_800g,  # reapply p2 before round 3
+                *plan_round,
+                all_400g_f_down,  # remove p1
+                ((400, 400, 400), ()),  # F admin-up: back to the start
+            ],
+        )
+
+    def test_only_subsumed_ports_may_be_removed(self) -> None:
+        # A /5 may be gone from the agent config only while its cage is at
+        # 800G; F admin-down at 400G must still exist.
+        for stage in self.playbook.stages:
+            if not _oper_checks(stage):
+                continue
+            speeds = _speed_validations(taac_types.Playbook(name="s", stages=[stage]))[
+                0
+            ]
+            subsumed = [
+                secondary
+                for primary, secondary in zip(_CHURN_DUT[::2], _CHURN_DUT[1::2])
+                if speeds[f"dut.test:{primary}"] == 800
+            ]
+            self.assertEqual(_removable_ports(stage).get("^dut\\.test$", []), subsumed)
+
+    def test_f_is_admin_down_on_both_ends_and_restored(self) -> None:
+        f_down = [
+            (False, "dut.test", ["eth1/12/5"]),
+            (False, "peer.test", ["eth1/5/5"]),
+        ]
+        f_up = [(True, "dut.test", ["eth1/12/5"]), (True, "peer.test", ["eth1/5/5"])]
+        self.assertEqual(_admin_changes(self.playbook), f_down + f_up)
+        cleanup = list(self.playbook.cleanup_steps or [])
+        self.assertEqual(
+            [_json(s.step_params).get("register_patcher") for s in cleanup[:2]],
+            [False, False],
+        )
+        self.assertEqual(
+            [
+                (p["enable"], p["device_name"], p["interfaces"])
+                for s in cleanup[2:]
+                if (p := _json(s.step_params))
+            ],
+            f_up,
+        )
+
+    def test_checks_cover_the_six_links(self) -> None:
+        ports = [
+            {"switch_name": host, "interface_name": port}
+            for host, host_ports in (
+                ("dut.test", _CHURN_DUT),
+                ("peer.test", _CHURN_PEER),
+            )
+            for port in host_ports
+        ]
+        for check in list(self.playbook.prechecks or []) + list(
+            self.playbook.postchecks or []
+        ):
+            if check.name == hc_types.CheckName.PORT_STATE_CHECK:
+                self.assertEqual(
+                    _json(check.check_params)["additional_interfaces"], ports
+                )
+        snapshot = [
+            _json(check.check_params)
+            for check in self.playbook.snapshot_checks or []
+            if check.name == hc_types.CheckName.PORT_SPEED_SNAPSHOT_CHECK
+        ]
+        self.assertEqual(
+            snapshot,
+            [
+                {
+                    "endpoints": {
+                        "dut.test": list(_CHURN_DUT),
+                        "peer.test": list(_CHURN_PEER),
+                    }
+                }
+            ],
+        )
+
+
+class GenericSpeedFlipCoreDumpTest(unittest.TestCase):
+    def _core_check_params(self, bed: SpeedFlipBed) -> list[dict[str, t.Any]]:
+        return [
+            _json(check.check_params)
+            for playbook in build_generic_speed_flip_test_config(bed).playbooks
+            for check in playbook.snapshot_checks or []
+            if check.name == hc_types.CheckName.CORE_DUMPS_CHECK
+        ]
+
+    def test_no_core_is_ignored_by_default(self) -> None:
+        params = self._core_check_params(_bed())
+        self.assertEqual(len(params), 19)
+        self.assertTrue(all(p == {} for p in params))
+
+    def test_ignored_processes_reach_every_core_check(self) -> None:
+        params = self._core_check_params(_bed(ignored_core_processes=("fw_util",)))
+        self.assertEqual(len(params), 19)
+        for p in params:
+            self.assertEqual(p["core_dumps_to_ignore"], ["fw_util"])
+            self.assertEqual(p["core_dump_processes_to_ignore"], ["fw_util"])
+
+
+def _patcher_steps(playbook: taac_types.Playbook) -> list[dict[str, t.Any]]:
+    """Params of every speed-patcher step, stages then cleanup."""
+    steps = [step for stage in playbook.stages for step in stage.steps]
+    steps += list(playbook.cleanup_steps or [])
+    return [
+        _json(step.step_params)
+        for step in steps
+        if step.name == taac_types.StepName.REGISTER_SPEED_FLIP_PATCHER
+    ]
+
+
+class GenericSpeedFlipColdbootTest(unittest.TestCase):
+    def test_only_800g_patcher_changes_cold_boot(self) -> None:
+        config = build_generic_speed_flip_test_config(_bed_800())
+        for playbook in config.playbooks:
+            with self.subTest(playbook=playbook.name):
+                steps = _patcher_steps(playbook)
+                self.assertTrue(steps)
+                for params in steps:
+                    # Every move to or from 800G (apply, remove, cleanup) cold
+                    # boots; every other speed change keeps the warmboot.
+                    self.assertEqual(
+                        params.get("coldboot", False),
+                        params["speed_in_gbps"] == 800,
+                        params,
+                    )
+
+    def test_subsume_and_churn_cases_cold_boot_both_ways(self) -> None:
+        config = build_generic_speed_flip_test_config(_bed_800())
+        for suffix in (
+            "SPD_017_2X400G_TO_800G_REDUCED",
+            "SPD_041_400G_TO_800G_SUBSUME_CHURN",
+        ):
+            with self.subTest(case=suffix):
+                cold = [
+                    params["register_patcher"]
+                    for params in _patcher_steps(_playbook(config, suffix))
+                    if params.get("coldboot")
+                ]
+                self.assertIn(True, cold)
+                self.assertIn(False, cold)

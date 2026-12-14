@@ -6125,6 +6125,7 @@ def create_verify_port_operational_state_step(
     description: t.Optional[str] = None,
     device_regexes: t.Optional[t.List[str]] = None,
     start_traffic: bool = True,
+    allow_removed: bool = False,
 ) -> Step:
     """
     Create a step to verify port operational state.
@@ -6135,14 +6136,21 @@ def create_verify_port_operational_state_step(
         description: Custom description for the step
         device_regexes: Optional device patterns that scope the verification
         start_traffic: Whether the generic step pre-hook should start IXIA traffic.
+        allow_removed: Count an interface missing from the agent as down, e.g.
+            a subport the agent config removes when a higher speed subsumes
+            its lanes. Only valid with ``operational_state=False``.
 
     Returns:
         Step object for port state verification
     """
-    params_dict = {
+    if allow_removed and operational_state:
+        raise ValueError("allow_removed is only valid when expecting ports down")
+    params_dict: t.Dict[str, t.Any] = {
         "interfaces": interfaces,
         "operational_state": operational_state,
     }
+    if allow_removed:
+        params_dict["allow_removed"] = True
     _add_skip_start_traffic_param(params_dict, start_traffic)
     return Step(
         name=StepName.VERIFY_PORT_OPERATIONAL_STATE,
@@ -6532,6 +6540,7 @@ def create_register_speed_flip_patcher_step(
     description: t.Optional[str] = None,
     target_port_cage_count: int = 4,
     apply_patcher_method: t.Optional[int] = None,
+    coldboot: bool = False,
 ) -> Step:
     """
     Create a step to register/unregister speed flip patcher (v3 shape used by speed_flip_test_configs).
@@ -6551,6 +6560,9 @@ def create_register_speed_flip_patcher_step(
         apply_patcher_method: ``ApplyPatcherMethod`` value used to activate the
             change; AGENT_WARMBOOT when unset. AGENT_RELOAD applies it with a
             config reload alone, without restarting the agent.
+        coldboot: Apply the change with an agent cold boot on every device
+            instead of ``apply_patcher_method``, for speed changes a platform
+            only takes on a cold boot (e.g. to and from 800G).
     """
     params: t.Dict[str, t.Any] = {
         "register_patcher": register_patcher,
@@ -6562,6 +6574,8 @@ def create_register_speed_flip_patcher_step(
     }
     if apply_patcher_method is not None:
         params["apply_patcher_method"] = apply_patcher_method
+    if coldboot:
+        params["coldboot"] = True
     return Step(
         name=StepName.REGISTER_SPEED_FLIP_PATCHER,
         step_params=Params(json_params=json.dumps(params)),
@@ -12492,8 +12506,11 @@ class VerifyPortOperationalStateStep(StepBase[taac_types.BaseInput]):
         operational_state_map: t.Dict[str, bool] = params.get(
             "operational_state_map", {}
         )
+        allow_removed: bool = params.get("allow_removed", False)
+        if allow_removed and (operational_state or any(operational_state_map.values())):
+            raise ValueError("allow_removed is only valid when expecting ports down")
         await self.async_check_interfaces_operational_state(
-            interfaces, operational_state, operational_state_map
+            interfaces, operational_state, operational_state_map, allow_removed
         )
         self.logger.info("All interfaces are in the desired operational state")
 
@@ -12503,8 +12520,22 @@ class VerifyPortOperationalStateStep(StepBase[taac_types.BaseInput]):
         interfaces: t.List[str],
         operational_state: t.Optional[bool],
         operational_state_map: t.Optional[t.Dict[str, bool]],
+        allow_removed: bool = False,
     ) -> None:
         operational_state_map = operational_state_map or {}
+        if allow_removed:
+            # The driver raises on an interface the agent does not have, so
+            # the removed ones (counted as down) are left out of the query.
+            # pyre-fixme[16]: FBOSS-only driver method.
+            existing = await self.driver.async_get_all_interfaces_info()
+            removed = [interface for interface in interfaces if interface not in existing]
+            if removed:
+                self.logger.info(
+                    f"Interfaces not in the agent config, counted as down: {removed}"
+                )
+            interfaces = [interface for interface in interfaces if interface in existing]
+            if not interfaces:
+                return
         actual_interface_state_map = await self.driver.async_get_interfaces_status(
             interfaces
         )
@@ -13442,7 +13473,10 @@ class RegisterSpeedFlipPatcherStep(StepBase[taac_types.BaseInput]):
                 device_infos=device_infos,
             )
 
-        await self._apply_patchers(device_infos, apply_patcher_method)
+        if params.get("coldboot", False):
+            await self._coldboot_agents(device_infos)
+        else:
+            await self._apply_patchers(device_infos, apply_patcher_method)
 
     def _assert_target_port_cage_count(
         self,
@@ -13520,6 +13554,22 @@ class RegisterSpeedFlipPatcherStep(StepBase[taac_types.BaseInput]):
                 for device_info in device_infos
             ]
         )
+
+    async def _coldboot_agents(
+        self, device_infos: t.List[_SpeedFlipDeviceInfo]
+    ) -> None:
+        await asyncio.gather(
+            *[self._coldboot_agent(device_info.driver) for device_info in device_infos]
+        )
+
+    @staticmethod
+    async def _coldboot_agent(driver: t.Any) -> None:
+        if oss_config_patcher_enabled():
+            await driver.async_apply_patchers(coldboot=True)
+            return
+        await driver.async_create_cold_boot_file()
+        await driver.async_restart_service(FbossSystemctlServiceName.AGENT)
+        await driver.async_wait_for_agent_configured()
 
     async def _register_speed_flip_patchers(
         self,

@@ -2,8 +2,10 @@
 
 """Platform-generic speed-flip TestConfig builder for two-switch beds.
 
-Builds the 19 automated speed-flip cases (SPDF_001-016, 037, 039, 040) for any
-bed made of a DUT and a peer joined by two links, on any platform pair. All
+Builds the automated speed-flip cases for any bed made of a DUT and a peer
+joined by two links, on any platform pair: SPDF_001-016, 037, 039 and 040 on
+every bed, SPDF_017-021 (to 800G) on beds that support 800G, and SPDF_041
+(800G patcher churn on three cages) on beds that list its six links. All
 bed-specific facts (switches, ports, default speed, supported speeds) live in a
 small ``SpeedFlipBed`` description; one bed file per testbed calls
 ``build_generic_speed_flip_test_config``.
@@ -25,6 +27,22 @@ text repeats SPDF_001 ("100G to 200G"); like its name and its siblings
 SPDF_005/008 it flips 200G <-> 400G. SPDF_013/014 reach the mixed state via
 2x200G, as on 51.2T. ``tests/test_generic_speed_flip_test_config.py``
 (GenericSpeedFlipTestPlanTest) checks every case against the plan.
+
+800G runs only on a cage's ``/1`` subport and subsumes its ``/5`` subport, which
+must then be oper-down or gone from the agent config (Coop removes it where the
+``support_add_remove_port`` feature is on, e.g. W800). Moving a port to or from 800G needs an agent cold boot (a
+warmboot into 800G aborts the W800 hw agent), so every 800G patcher apply and
+remove cold boots the agents on both switches; the plan says "followed by
+warmboot". SPDF_017-021 flip link 0 (``/1``) to 800G from five start
+states. Each cycle runs twice, once with link 1 (``/5``) admin-up and once with
+it admin-down ("first subsumable port up, second down"), on the same cage.
+The admin-down is set over thrift, so the 800G cold boot and the re-created
+``/5`` drop it: after going back, ``/5`` is expected up in both runs.
+SPDF_041 runs 400G -> 800G (plan text: 200G -> 400G, but no port is subsumed
+below 800G, so it would not test subsumption). Its sequence: patcher 1 (cages
+1-3 to 800G), admin-down F (cage 3 ``/5``), patcher 2 (cages 2-3 to 800G),
+then 3 rounds of remove 1, remove 2, reapply 1, reapply 2, remove 2 (rounds 2
+and 3 first reapply patcher 2 so each round starts with both applied).
 
 No IXIA is used, so there is no traffic, no IXIA loss / port-stats check and
 no BGP setup. Each case is judged on:
@@ -56,15 +74,19 @@ from taac.playbooks.playbook_definitions import (
     create_speed_flip_test_config_playbook,
     create_stateful_bidirectional_speed_flip_playbook,
     SpeedFlipPatcherSpec,
+    SpeedFlipPortStateVariant,
 )
 from taac.stages.stage_definitions import create_steps_stage
 from taac.steps.step_definitions import (
     create_drain_undrain_step,
+    create_interface_flap_step,
     create_longevity_step,
     create_port_speed_validation_step,
+    create_register_speed_flip_patcher_step,
     create_service_convergence_step,
     create_service_interruption_step,
     create_system_reboot_step,
+    create_verify_port_operational_state_step,
 )
 from taac.task_definitions import (
     create_coop_apply_patchers_task,
@@ -79,6 +101,12 @@ from taac.test_as_a_config.types import Endpoint, Playbook, Stage, TestConfig
 
 # Starting (and returning) speed of both links in every case, as on 51.2T.
 CASE_HOME_SPEED_GBPS = 200
+
+# 800G runs only on a cage's /1 subport and subsumes its /5 subport.
+SUBSUMING_SPEED_GBPS = 800
+
+# SPDF_041 starts from (and returns to) 400G on all six links.
+CHURN_HOME_SPEED_GBPS = 400
 
 # Flip cycles per test case, as on 51.2T: SPDF_001-016 and 037 run 3 cycles,
 # the reboot cases 039/040 run 1.
@@ -153,6 +181,16 @@ class SpeedFlipBed:
     # The check's default list includes "fboss_hw_agent@1", which errors on
     # single-ASIC switches, so the list is always passed explicitly.
     systemctl_services: tuple[str, ...] = SINGLE_ASIC_SYSTEMCTL_SERVICES
+    # SPDF_041 links A-F, as (cage 1 /1, cage 1 /5, cage 2 /1, cage 2 /5,
+    # cage 3 /1, cage 3 /5) on each switch; ``churn_dut_ports[i]`` is cabled
+    # to ``churn_peer_ports[i]``. Empty = no SPDF_041. Needs a 400G default
+    # speed and 800G support.
+    churn_dut_ports: tuple[str, ...] = ()
+    churn_peer_ports: tuple[str, ...] = ()
+    # Processes whose cores the core-dump snapshot check ignores, for known
+    # bed-specific crashes unrelated to speed flips (cite the bug task in the
+    # bed file). Cores from every other process still fail the case.
+    ignored_core_processes: tuple[str, ...] = ()
     basset_pool: str = "dne.test"
 
     def __post_init__(self) -> None:
@@ -174,6 +212,29 @@ class SpeedFlipBed:
                     f"{what} ({speed}G) is not in supported_speeds_gbps "
                     f"{sorted(self.supported_speeds_gbps)}"
                 )
+        if SUBSUMING_SPEED_GBPS in self.supported_speeds_gbps:
+            for role, ports in (("dut", self.dut_ports), ("peer", self.peer_ports)):
+                _check_dual_cage(role, ports)
+        if self.churn_dut_ports or self.churn_peer_ports:
+            self._check_churn_ports()
+
+    def _check_churn_ports(self) -> None:
+        for role, ports in (
+            ("churn_dut", self.churn_dut_ports),
+            ("churn_peer", self.churn_peer_ports),
+        ):
+            if len(ports) != 6:
+                raise ValueError(f"{role}_ports must be six ports: {ports}")
+            cages = [_check_dual_cage(role, ports[i : i + 2]) for i in (0, 2, 4)]
+            if len(set(cages)) != 3:
+                raise ValueError(f"{role}_ports must be three different cages")
+        if self.baseline_speed_gbps != CHURN_HOME_SPEED_GBPS:
+            raise ValueError(
+                f"SPDF_041 needs a {CHURN_HOME_SPEED_GBPS}G default speed, "
+                f"not {self.baseline_speed_gbps}G"
+            )
+        if SUBSUMING_SPEED_GBPS not in self.supported_speeds_gbps:
+            raise ValueError(f"SPDF_041 needs {SUBSUMING_SPEED_GBPS}G support")
 
     @property
     def patcher_prefix(self) -> str:
@@ -185,6 +246,13 @@ class SpeedFlipBed:
         return {self.dut: list(self.dut_ports), self.peer: list(self.peer_ports)}
 
     @property
+    def churn_endpoints(self) -> dict[str, list[str]]:
+        return {
+            self.dut: list(self.churn_dut_ports),
+            self.peer: list(self.churn_peer_ports),
+        }
+
+    @property
     def device_regexes(self) -> list[str]:
         """Exact-match device regexes for both switches."""
         return [f"^{re.escape(self.dut)}$", f"^{re.escape(self.peer)}$"]
@@ -192,11 +260,7 @@ class SpeedFlipBed:
     @property
     def interface_entries(self) -> list[dict[str, str]]:
         """Every bed port as ``{switch_name, interface_name}``."""
-        return [
-            {"switch_name": hostname, "interface_name": port}
-            for hostname, ports in self.endpoints.items()
-            for port in ports
-        ]
+        return _interface_entries(self.endpoints)
 
     def link_endpoints(self, links: t.Iterable[int]) -> dict[str, list[str]]:
         """Both ends of the given links, as ``{switch: [ports]}``."""
@@ -207,13 +271,33 @@ class SpeedFlipBed:
         }
 
 
+def _check_dual_cage(role: str, ports: t.Sequence[str]) -> str:
+    """Check ``ports`` are the /1 and /5 of one cage; return the cage."""
+    cage, first = ports[0].rsplit("/", 1)
+    if first != "1" or ports[1] != f"{cage}/5":
+        raise ValueError(
+            f"{role} ports {tuple(ports)} must be the /1 and /5 of one cage "
+            f"(800G runs on /1 and subsumes /5)"
+        )
+    return cage
+
+
+def _interface_entries(endpoints: dict[str, list[str]]) -> list[dict[str, str]]:
+    return [
+        {"switch_name": hostname, "interface_name": port}
+        for hostname, ports in endpoints.items()
+        for port in ports
+    ]
+
+
 class _StatefulCase(t.NamedTuple):
     """A flip from one explicit per-link state to another and back."""
 
     utp_id: str
     name_suffix: str
     initial_speeds: tuple[int, int]
-    target_speeds: tuple[int, int]
+    # None = link 1 is subsumed (link 0 at 800G): no patcher, expected down.
+    target_speeds: tuple[int, int | None]
     # Intermediate target states, applied in order, when one patcher per
     # state cannot reach the target directly (e.g. 2x100G -> 200G+400G goes
     # through 2x200G). Each entry is (link 0 speed, link 1 speed); None leaves
@@ -221,10 +305,14 @@ class _StatefulCase(t.NamedTuple):
     target_transition_speeds: tuple[tuple[int | None, int | None], ...] | None = None
 
     def speeds(self) -> set[int]:
-        used = set(self.initial_speeds) | set(self.target_speeds)
-        for state in self.target_transition_speeds or ():
+        used = set(self.initial_speeds)
+        for state in (self.target_speeds, *(self.target_transition_speeds or ())):
             used.update(speed for speed in state if speed is not None)
         return used
+
+    @property
+    def subsumes_link1(self) -> bool:
+        return self.target_speeds[1] is None
 
 
 # SPDF_010-016: both links start at an explicit speed state and flip to a
@@ -249,6 +337,18 @@ _REDUCED_CASES = [
     ),
     _StatefulCase("SPD_015", "2X200G_TO_200G_400G_REDUCED", (200, 200), (200, 400)),
     _StatefulCase("SPD_016", "2X200G_TO_400G_200G_REDUCED", (200, 200), (400, 200)),
+]
+
+# SPDF_017-021: link 0 to 800G (subsuming link 1) from five start states.
+_SUBSUME_CASES = [
+    _StatefulCase(utp_id, f"{start}_TO_800G_REDUCED", initial, (800, None))
+    for utp_id, start, initial in [
+        ("SPD_017", "2X400G", (400, 400)),
+        ("SPD_018", "2X200G", (200, 200)),
+        ("SPD_019", "2X100G", (100, 100)),
+        ("SPD_020", "200G_400G", (200, 400)),
+        ("SPD_021", "400G_200G", (400, 200)),
+    ]
 ]
 
 
@@ -362,13 +462,14 @@ def _playbook_name(bed: SpeedFlipBed, utp_id: str, suffix: str) -> str:
     return f"SPEED_FLIP_{bed.name}_{utp_id}_{suffix}"
 
 
-def _hc_params(bed: SpeedFlipBed, speeds: tuple[int, int]) -> dict[str, t.Any]:
-    """Expect link i at speeds[i], on both switches."""
+def _hc_params(bed: SpeedFlipBed, speeds: tuple[int, int | None]) -> dict[str, t.Any]:
+    """Expect link i at speeds[i] (None = not checked), on both switches."""
     return {
         hostname: {
             "interfaces": [
                 {"interface_name": port, "expected_speed": speed}
                 for port, speed in zip(ports, speeds)
+                if speed is not None
             ]
         }
         for hostname, ports in bed.endpoints.items()
@@ -414,11 +515,14 @@ def _state_patchers(
     ]
 
 
-def _health_checks(bed: SpeedFlipBed) -> list[taac_types.PointInTimeHealthCheck]:
+def _health_checks(
+    bed: SpeedFlipBed, endpoints: dict[str, list[str]] | None = None
+) -> list[taac_types.PointInTimeHealthCheck]:
     """Prechecks and postchecks (the same list, with retries).
 
     The prechecks retry too: each case's cleanup warmboots the agents, so the
-    next case starts while the peer is still restarting its services.
+    next case starts while the peer is still restarting its services. The port
+    state check covers ``endpoints`` (default: the bed's two links).
     """
     return [
         create_systemctl_active_state_check(
@@ -436,7 +540,7 @@ def _health_checks(bed: SpeedFlipBed) -> list[taac_types.PointInTimeHealthCheck]
         # The bed ports are passed explicitly: TAAC's topology only has links
         # it finds in Skynet circuits, which a new bed may not have yet.
         create_port_state_check(
-            additional_interfaces=bed.interface_entries,
+            additional_interfaces=_interface_entries(endpoints or bed.endpoints),
             retry_count=_CHECK_RETRY_COUNT,
             retry_delay_seconds=_CHECK_RETRY_DELAY_S,
             retry_delay_multiplier=1.0,
@@ -444,14 +548,19 @@ def _health_checks(bed: SpeedFlipBed) -> list[taac_types.PointInTimeHealthCheck]
     ]
 
 
-def _snapshot_checks(bed: SpeedFlipBed) -> list[taac_types.SnapshotHealthCheck]:
+def _snapshot_checks(
+    bed: SpeedFlipBed, endpoints: dict[str, list[str]] | None = None
+) -> list[taac_types.SnapshotHealthCheck]:
     return [
         create_port_speed_snapshot_check(
-            json_params={"endpoints": bed.endpoints},
+            json_params={"endpoints": endpoints or bed.endpoints},
             pre_snapshot_checkpoint_id="test_case_start",
             post_snapshot_checkpoint_id="test_case_end",
         ),
-        create_core_dumps_snapshot_check(),
+        create_core_dumps_snapshot_check(
+            core_dumps_to_ignore=list(bed.ignored_core_processes) or None,
+            core_dump_processes_to_ignore=list(bed.ignored_core_processes) or None,
+        ),
     ]
 
 
@@ -506,7 +615,13 @@ def _stateful_playbook(
     case: _StatefulCase,
     trigger_stages: TriggerStages | None = None,
 ) -> Playbook:
-    """Initial state -> target state -> initial state -> bed default speed."""
+    """Initial state -> target state -> initial state -> bed default speed.
+
+    When the target subsumes link 1, the cycle runs twice: with link 1
+    admin-up, then admin-down; link 1 is expected oper-down or removed at the
+    target, and back up after the reverse transition in both variants (the
+    800G apply/remove rebuilds it from config, which drops the admin-down).
+    """
     target_transitions = case.target_transition_speeds or (case.target_speeds,)
     target_patchers = [
         patcher
@@ -517,6 +632,15 @@ def _stateful_playbook(
     ]
     initial_params = _hc_params(bed, case.initial_speeds)
     target_params = _hc_params(bed, case.target_speeds)
+    link1 = bed.link_endpoints([1]) if case.subsumes_link1 else None
+    state_variants = (
+        [
+            SpeedFlipPortStateVariant("link1_up", initially_up_endpoints=link1),
+            SpeedFlipPortStateVariant("link1_down", initially_down_endpoints=link1),
+        ]
+        if link1
+        else None
+    )
     return create_speed_flip_test_config_playbook(
         built_playbook=create_stateful_bidirectional_speed_flip_playbook(
             name=_playbook_name(bed, case.utp_id, case.name_suffix),
@@ -530,6 +654,13 @@ def _stateful_playbook(
             restored_health_check_params=_uniform_hc_params(
                 bed, bed.baseline_speed_gbps
             ),
+            target_oper_down_endpoints=link1,
+            target_oper_down_may_be_removed=True,
+            # 800G apply/remove cold boots and re-creates link 1, so its
+            # admin-down is lost: it is expected back up after the reverse.
+            target_resets_admin_state=SUBSUMING_SPEED_GBPS in case.target_speeds,
+            state_variants=state_variants,
+            coldboot_target_patchers=SUBSUMING_SPEED_GBPS in case.target_speeds,
             target_trigger_stages=(
                 trigger_stages(target_params) if trigger_stages else None
             ),
@@ -593,6 +724,163 @@ def _home_flip_playbook(
     )
 
 
+def _churn_state_stage(
+    bed: SpeedFlipBed, cage_speeds: tuple[int, int, int], f_down: bool
+) -> Stage:
+    """Check the SPDF_041 links: each cage at its speed, on both switches.
+
+    A cage at 800G has its /1 up at 800G and its /5 subsumed: down or removed
+    from the agent config. Otherwise F (cage 3 /5) is down while admin-down.
+    Speeds are checked on the ports that are up.
+    """
+    up: dict[str, list[tuple[str, int]]] = {}
+    subsumed: dict[str, list[str]] = {}
+    admin_down: dict[str, list[str]] = {}
+    for hostname, ports in bed.churn_endpoints.items():
+        for cage, speed in enumerate(cage_speeds):
+            primary, secondary = ports[2 * cage], ports[2 * cage + 1]
+            up.setdefault(hostname, []).append((primary, speed))
+            if speed == SUBSUMING_SPEED_GBPS:
+                subsumed.setdefault(hostname, []).append(secondary)
+            elif f_down and cage == 2:
+                admin_down.setdefault(hostname, []).append(secondary)
+            else:
+                up[hostname].append((secondary, speed))
+    steps = [
+        create_verify_port_operational_state_step(
+            interfaces=interfaces,
+            operational_state=state,
+            device_regexes=[f"^{re.escape(hostname)}$"],
+            start_traffic=False,
+            allow_removed=allow_removed,
+        )
+        for state, allow_removed, by_host in (
+            (True, False, {h: [port for port, _ in e] for h, e in up.items()}),
+            (False, False, admin_down),
+            (False, True, subsumed),
+        )
+        for hostname, interfaces in by_host.items()
+    ]
+    steps.append(
+        create_port_speed_validation_step(
+            {
+                hostname: {
+                    "interfaces": [
+                        {"interface_name": port, "expected_speed": speed}
+                        for port, speed in entries
+                    ]
+                }
+                for hostname, entries in up.items()
+            }
+        )
+    )
+    return create_steps_stage(steps=steps)
+
+
+def _churn_playbook(bed: SpeedFlipBed) -> Playbook:
+    """SPDF_041: two overlapping 800G patchers, applied and removed in turn.
+
+    Patcher 1 covers cages 1-3 (A-F), patcher 2 cages 2-3 (C-F). Every
+    apply / remove cold boots the agents on both switches and is followed by a
+    check of all six links.
+    """
+    churn = bed.churn_endpoints
+
+    def cages(*indexes: int) -> dict[str, list[str]]:
+        return {
+            hostname: [ports[2 * i + s] for i in indexes for s in (0, 1)]
+            for hostname, ports in churn.items()
+        }
+
+    def patcher(name: str, *indexes: int) -> SpeedFlipPatcherSpec:
+        return SpeedFlipPatcherSpec(
+            name=f"{bed.patcher_prefix}spd_041_{name}_800g",
+            endpoints=cages(*indexes),
+            speed_in_gbps=SUBSUMING_SPEED_GBPS,
+        )
+
+    patcher_1 = patcher("p1_cages_1_2_3", 0, 1, 2)
+    patcher_2 = patcher("p2_cages_2_3", 1, 2)
+    f_ports = {hostname: [ports[5]] for hostname, ports in churn.items()}
+    applied: set[str] = set()
+
+    def patcher_step(spec: SpeedFlipPatcherSpec, register: bool) -> taac_types.Step:
+        return create_register_speed_flip_patcher_step(
+            register_patcher=register,
+            port_state_change=False,
+            patcher_name=spec.name,
+            endpoints=spec.endpoints,
+            speed_in_gbps=spec.speed_in_gbps,
+            target_port_cage_count=len(spec.endpoints[bed.dut]) // 2,
+            coldboot=True,
+        )
+
+    def state(f_down: bool) -> Stage:
+        home, target = CHURN_HOME_SPEED_GBPS, SUBSUMING_SPEED_GBPS
+        cage_1 = target if patcher_1.name in applied else home
+        cages_2_3 = target if applied else home
+        return _churn_state_stage(bed, (cage_1, cages_2_3, cages_2_3), f_down)
+
+    def flip(spec: SpeedFlipPatcherSpec, register: bool) -> list[Stage]:
+        if register:
+            applied.add(spec.name)
+        else:
+            applied.discard(spec.name)
+        return [
+            create_steps_stage(steps=[patcher_step(spec, register)]),
+            state(f_down=True),
+        ]
+
+    def set_f(enable: bool) -> list[taac_types.Step]:
+        return [
+            create_interface_flap_step(
+                enable=enable,
+                interfaces=ports,
+                interface_flap_method=(
+                    taac_types.InterfaceFlapMethod.THRIFT_PORT_STATE_CHANGE
+                ),
+                device_name=hostname,
+                start_traffic=False,
+            )
+            for hostname, ports in f_ports.items()
+        ]
+
+    stages = [state(f_down=False)]
+    stages += [create_steps_stage(steps=[patcher_step(patcher_1, True)])]
+    applied.add(patcher_1.name)
+    stages += [state(f_down=False), create_steps_stage(steps=set_f(False))]
+    stages += [state(f_down=True), *flip(patcher_2, True)]
+    for round_index in range(_UTP_CYCLES):
+        if round_index:
+            stages += flip(patcher_2, True)
+        for spec, register in (
+            (patcher_1, False),
+            (patcher_2, False),
+            (patcher_1, True),
+            (patcher_2, True),
+            (patcher_2, False),
+        ):
+            stages += flip(spec, register)
+    stages += flip(patcher_1, False)
+    stages += [create_steps_stage(steps=set_f(True)), state(f_down=False)]
+
+    return create_speed_flip_test_config_playbook(
+        built_playbook=Playbook(
+            name=_playbook_name(bed, "SPD_041", "400G_TO_800G_SUBSUME_CHURN"),
+            stages=_validate_speeds_on_both_switches(bed, stages),
+            iteration=1,
+            prechecks=_health_checks(bed, churn),
+            postchecks=_health_checks(bed, churn),
+            cleanup_steps=[
+                patcher_step(patcher_2, False),
+                patcher_step(patcher_1, False),
+                *set_f(True),
+            ],
+        ),
+        snapshot_checks=_snapshot_checks(bed, churn),
+    )
+
+
 class _CaseSpec(t.NamedTuple):
     """One test case: the speeds it needs and how to build it."""
 
@@ -601,7 +889,7 @@ class _CaseSpec(t.NamedTuple):
 
 
 def _case_specs(bed: SpeedFlipBed) -> list[_CaseSpec]:
-    """The 19 cases, in UTP order."""
+    """Every case, in UTP order (filtered by speed support afterwards)."""
     home = CASE_HOME_SPEED_GBPS
     microserver_reboot = reboot_stages(
         taac_types.SystemRebootTrigger.BMC_MICROSERVER_ONLY_RESET,
@@ -682,6 +970,8 @@ def _case_specs(bed: SpeedFlipBed) -> list[_CaseSpec]:
         ),
         # SPDF_010-016: explicit start state -> target state, agent warmboot.
         *(stateful(case) for case in _REDUCED_CASES),
+        # SPDF_017-021: link 0 to 800G and back, link 1 up then down.
+        *(stateful(case) for case in _SUBSUME_CASES),
         # SPDF_037/039/040: 200G -> 100G -> 200G with an agent cold boot,
         # microserver reboot or BMC power reset after each speed change.
         home_flip(
@@ -704,6 +994,17 @@ def _case_specs(bed: SpeedFlipBed) -> list[_CaseSpec]:
             100,
             _REBOOT_CYCLES,
             bmc_reboot,
+        ),
+        # SPDF_041: overlapping 800G patcher churn on three cages.
+        *(
+            [
+                _CaseSpec(
+                    frozenset({CHURN_HOME_SPEED_GBPS, SUBSUMING_SPEED_GBPS}),
+                    lambda: _churn_playbook(bed),
+                )
+            ]
+            if bed.churn_dut_ports
+            else []
         ),
     ]
 

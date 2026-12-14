@@ -4526,6 +4526,8 @@ def create_stateful_bidirectional_speed_flip_playbook(  # noqa: C901
     target_port_cage_count: int,
     restored_health_check_params: t.Optional[t.Dict[str, t.Any]] = None,
     target_oper_down_endpoints: t.Optional[t.Dict[str, t.List[str]]] = None,
+    target_oper_down_may_be_removed: bool = False,
+    target_resets_admin_state: bool = False,
     state_variants: t.Optional[t.List[SpeedFlipPortStateVariant]] = None,
     target_trigger_stages: t.Optional[t.List[taac_types.Stage]] = None,
     initial_trigger_stages: t.Optional[t.List[taac_types.Stage]] = None,
@@ -4534,6 +4536,7 @@ def create_stateful_bidirectional_speed_flip_playbook(  # noqa: C901
     snapshot_checks: t.Optional[t.List[taac_types.SnapshotHealthCheck]] = None,
     traffic_items_to_start: t.Optional[t.List[str]] = None,
     iteration: int = 1,
+    coldboot_target_patchers: bool = False,
 ) -> Playbook:
     """Build repeatable initial-state, target-state, and reverse transitions.
 
@@ -4547,6 +4550,23 @@ def create_stateful_bidirectional_speed_flip_playbook(  # noqa: C901
     initial port states. This is useful for reduced-topology subsumption tests,
     where one physical cage exercises an initially-up and initially-down
     subsumable port in separate cycles.
+
+    ``target_oper_down_endpoints`` must be oper-down at the target state.
+    With ``target_oper_down_may_be_removed`` they may instead be absent from
+    the agent config: Coop removes a subsumed port on platforms where the
+    ``support_add_remove_port`` feature is on.
+
+    ``target_resets_admin_state`` is for targets whose apply/remove rebuilds
+    the ports from config (an agent cold boot, or a subsumed port removed and
+    re-created). An admin-down set over thrift is not in the config, so it
+    does not survive: after the reverse transition, the initially-down ports
+    are expected back up (up implies admin-enabled), and no step re-enables
+    them. Cleanup still re-enables them in case the cycle stops early.
+
+    ``coldboot_target_patchers`` applies every target-patcher register and
+    unregister (including cleanup) with an agent cold boot instead of a
+    warmboot, for target speeds a platform only enters or leaves on a cold
+    boot (e.g. 800G). Initial-state patchers keep the warmboot.
     """
     if not initial_patchers:
         raise ValueError("At least one initial-state patcher is required")
@@ -4557,7 +4577,7 @@ def create_stateful_bidirectional_speed_flip_playbook(  # noqa: C901
     target_down = target_oper_down_endpoints or {}
 
     def patcher_step(
-        spec: SpeedFlipPatcherSpec, register_patcher: bool
+        spec: SpeedFlipPatcherSpec, register_patcher: bool, coldboot: bool = False
     ) -> taac_types.Step:
         return create_register_speed_flip_patcher_step(
             register_patcher=register_patcher,
@@ -4566,13 +4586,16 @@ def create_stateful_bidirectional_speed_flip_playbook(  # noqa: C901
             endpoints=spec.endpoints,
             speed_in_gbps=spec.speed_in_gbps,
             target_port_cage_count=target_port_cage_count,
+            coldboot=coldboot,
         )
 
     def patcher_stages(
-        specs: t.Iterable[SpeedFlipPatcherSpec], register_patcher: bool
+        specs: t.Iterable[SpeedFlipPatcherSpec],
+        register_patcher: bool,
+        coldboot: bool = False,
     ) -> t.List[taac_types.Stage]:
         return [
-            create_steps_stage(steps=[patcher_step(spec, register_patcher)])
+            create_steps_stage(steps=[patcher_step(spec, register_patcher, coldboot)])
             for spec in specs
         ]
 
@@ -4590,6 +4613,7 @@ def create_stateful_bidirectional_speed_flip_playbook(  # noqa: C901
     def validation_stage(
         health_check_params: t.Dict[str, t.Any],
         down_endpoints: t.Optional[t.Dict[str, t.List[str]]] = None,
+        allow_removed: bool = False,
     ) -> taac_types.Stage:
         down = down_endpoints or {}
         expected_endpoints = health_check_endpoints(health_check_params)
@@ -4615,6 +4639,7 @@ def create_stateful_bidirectional_speed_flip_playbook(  # noqa: C901
                         interfaces=interfaces,
                         operational_state=False,
                         device_regexes=[hostname],
+                        allow_removed=allow_removed,
                     )
                 )
         steps.append(create_port_speed_validation_step(health_check_params))
@@ -4658,17 +4683,41 @@ def create_stateful_bidirectional_speed_flip_playbook(  # noqa: C901
         stages.extend(admin_state_stages(variant.initially_up_endpoints, enable=True))
         stages.extend(admin_state_stages(initial_down, enable=False))
         stages.append(validation_stage(initial_health_check_params, initial_down))
-        stages.extend(patcher_stages(target_patchers, register_patcher=True))
-        stages.append(validation_stage(target_health_check_params, target_down))
+        stages.extend(
+            patcher_stages(
+                target_patchers,
+                register_patcher=True,
+                coldboot=coldboot_target_patchers,
+            )
+        )
+        stages.append(
+            validation_stage(
+                target_health_check_params,
+                target_down,
+                allow_removed=target_oper_down_may_be_removed,
+            )
+        )
         stages.extend(target_trigger_stages or [])
         stages.extend(
-            patcher_stages(reversed(target_patchers), register_patcher=False)
+            patcher_stages(
+                reversed(target_patchers),
+                register_patcher=False,
+                coldboot=coldboot_target_patchers,
+            )
         )
-        stages.append(validation_stage(initial_health_check_params, initial_down))
-        stages.extend(initial_trigger_stages or [])
-        stages.extend(admin_state_stages(initial_down, enable=True))
-        if initial_down:
+        if target_resets_admin_state:
+            # The reverse transition rebuilt the ports from config, so the
+            # initially-down ports are back up.
             stages.append(validation_stage(initial_health_check_params))
+            stages.extend(initial_trigger_stages or [])
+        else:
+            stages.append(
+                validation_stage(initial_health_check_params, initial_down)
+            )
+            stages.extend(initial_trigger_stages or [])
+            stages.extend(admin_state_stages(initial_down, enable=True))
+            if initial_down:
+                stages.append(validation_stage(initial_health_check_params))
         stages.extend(
             patcher_stages(reversed(initial_patchers), register_patcher=False)
         )
@@ -4676,7 +4725,7 @@ def create_stateful_bidirectional_speed_flip_playbook(  # noqa: C901
             stages.append(validation_stage(restored_health_check_params))
 
     cleanup_steps.extend(
-        patcher_step(spec, register_patcher=False)
+        patcher_step(spec, register_patcher=False, coldboot=coldboot_target_patchers)
         for spec in reversed(target_patchers)
     )
     cleanup_steps.extend(

@@ -132,7 +132,11 @@ class BgpRouteOscillationPlaybookTest(unittest.TestCase):
         legacy_payload = _step_payload(legacy.steps[0])
         self.assertNotIn("scenario_id", legacy_payload)
         self.assertEqual(
-            {**legacy_payload, "scenario_id": "bgp_ebb_ibgp_route_oscillation"},
+            {
+                **legacy_payload,
+                "scenario_id": "bgp_ebb_ibgp_route_oscillation",
+                "transition_sla_blocking": False,
+            },
             payload,
         )
         self.assertEqual(
@@ -161,3 +165,99 @@ class BgpRouteOscillationPlaybookTest(unittest.TestCase):
                 actual = churn.to_step_params()
                 self.assertNotIn("scenario_id", actual)
                 self.assertEqual(expected, json.dumps(actual, sort_keys=True))
+
+    def test_route_churn_parsing_requires_a_real_transition_sla_boolean(self) -> None:
+        payload = _step_payload(
+            get_bgp_ebb_ibgp_route_oscillation_playbook(
+                device_name="dut.example.com",
+                peergroup_ibgp_v6="IBGP_V6",
+                peergroup_ibgp_v4="IBGP_V4",
+                expected_established_sessions=1272,
+            )
+            .stages[0]
+            .steps[0]
+        )
+        for invalid in ("false", "true", 0, 1, None, []):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(
+                    ValueError, "transition_sla_blocking must be a bool"
+                ):
+                    RouteChurn.from_step_params(
+                        {**payload, "transition_sla_blocking": invalid}
+                    )
+        for valid in (False, True):
+            with self.subTest(value=valid):
+                churn = RouteChurn.from_step_params(
+                    {**payload, "transition_sla_blocking": valid}
+                )
+                self.assertIs(valid, churn.observation.transition_sla_blocking)
+                self.assertEqual(
+                    "bgp_ebb_ibgp_route_oscillation", churn.scenario.scenario_id
+                )
+        payload.pop("transition_sla_blocking")
+        default = RouteChurn.from_step_params(payload)
+        self.assertIs(True, default.observation.transition_sla_blocking)
+        self.assertEqual("bgp_ebb_ibgp_route_oscillation", default.scenario.scenario_id)
+
+    def test_ibgp_playbook_records_late_transitions_under_a_hard_bound(self) -> None:
+        def payload(
+            advertise_transition_soft_threshold_seconds: float | None = None,
+            transition_hard_timeout_seconds: float | None = None,
+        ) -> dict:
+            return _step_payload(
+                get_bgp_ebb_ibgp_route_oscillation_playbook(
+                    device_name="dut.example.com",
+                    peergroup_ibgp_v6="IBGP_V6",
+                    peergroup_ibgp_v4="IBGP_V4",
+                    expected_established_sessions=1880,
+                    profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+                    advertise_transition_soft_threshold_seconds=(
+                        advertise_transition_soft_threshold_seconds
+                    ),
+                    transition_hard_timeout_seconds=transition_hard_timeout_seconds,
+                )
+                .stages[0]
+                .steps[0]
+            )
+
+        default = payload()
+        self.assertIs(False, default["transition_sla_blocking"])
+        self.assertNotIn("transition_hard_timeout_seconds", default)
+        bounded = payload(
+            advertise_transition_soft_threshold_seconds=120,
+            transition_hard_timeout_seconds=360,
+        )
+        self.assertIs(False, bounded["transition_sla_blocking"])
+        self.assertEqual(120, bounded["advertise_transition_soft_threshold_seconds"])
+        self.assertEqual(360, bounded["transition_hard_timeout_seconds"])
+        for serialized, expected_hard in ((default, 300.0), (bounded, 360.0)):
+            with self.subTest(hard=expected_hard):
+                churn = RouteChurn.from_step_params(serialized)
+                self.assertEqual(
+                    "bgp_ebb_ibgp_route_oscillation", churn.scenario.scenario_id
+                )
+                self.assertIs(False, churn.observation.transition_sla_blocking)
+                self.assertEqual(
+                    expected_hard, churn.observation.transition_hard_timeout_seconds
+                )
+                self.assertEqual(
+                    (60.0, 60.0),
+                    (churn.cycle.withdraw_seconds, churn.cycle.readvertise_seconds),
+                )
+                self.assertEqual(30, churn.scenario.execution.max_iterations)
+        ebgp = _step_payload(
+            get_bgp_ebb_ebgp_route_oscillation_playbook(
+                device_name="dut.example.com",
+                peergroup_ibgp_v6="IBGP_V6",
+                peergroup_ibgp_v4="IBGP_V4",
+                expected_established_sessions=744,
+            )
+            .stages[0]
+            .steps[0]
+        )
+        self.assertNotIn("transition_sla_blocking", ebgp)
+        self.assertNotIn("scenario_id", ebgp)
+        self.assertEqual(
+            "bgp_route_oscillation",
+            RouteChurn.from_step_params(ebgp).scenario.scenario_id,
+        )

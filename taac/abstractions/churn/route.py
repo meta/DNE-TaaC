@@ -107,6 +107,13 @@ class RouteTargetSelector:
                 )
 
 
+def _strict_bool(params: t.Mapping[str, t.Any], key: str, default: bool) -> bool:
+    value = params.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a bool")
+    return value
+
+
 @dataclasses.dataclass(frozen=True)
 class RouteCyclePolicy:
     withdraw_seconds: float
@@ -144,6 +151,10 @@ class RouteObservationPolicy:
         DEFAULT_ROUTE_CHURN_MAX_CONSECUTIVE_OBSERVATION_FAILURES
     )
     fail_on_session_flap: bool = True
+    # False records a per-cycle transition that converges after its soft
+    # threshold (CONVERGED_LATE) without failing the cycle; the hard timeout
+    # and the final restoration verdict still block.
+    transition_sla_blocking: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -250,6 +261,11 @@ class RouteChurn:
                 DEFAULT_ROUTE_CHURN_MAX_CONSECUTIVE_OBSERVATION_FAILURES,
             ),
             ("fail_on_session_flap", self.observation.fail_on_session_flap, True),
+            (
+                "transition_sla_blocking",
+                self.observation.transition_sla_blocking,
+                True,
+            ),
         )
         for name, value, default in optional_defaults:
             if value != default:
@@ -414,6 +430,9 @@ class RouteChurn:
                     )
                 ),
                 fail_on_session_flap=bool(params.get("fail_on_session_flap", True)),
+                transition_sla_blocking=_strict_bool(
+                    params, "transition_sla_blocking", True
+                ),
             ),
         )
 

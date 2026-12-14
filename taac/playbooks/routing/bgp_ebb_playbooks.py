@@ -2542,6 +2542,7 @@ def get_bgp_ebb_ibgp_route_oscillation_playbook(
     prefix_start_index: int = 0,
     prefix_end_index: int = 750,
     advertise_transition_soft_threshold_seconds: float | None = None,
+    transition_hard_timeout_seconds: float | None = None,
     precheck_thresholds: t.Optional[HardwareCapacityThresholds] = None,
     postcheck_thresholds: t.Optional[HardwareCapacityThresholds] = None,
     expected_peer_identity: t.Optional[t.Dict[str, str]] = None,
@@ -2641,6 +2642,19 @@ def get_bgp_ebb_ibgp_route_oscillation_playbook(
                                 "prefix_end_index": prefix_end_index,
                                 "advertise_transition_soft_threshold_seconds": (
                                     advertise_transition_soft_threshold_seconds
+                                ),
+                                # Per-cycle transitions carry no SLA: late
+                                # convergence is recorded, the hard timeout
+                                # and the final restoration still block.
+                                "transition_sla_blocking": False,
+                                **(
+                                    {
+                                        "transition_hard_timeout_seconds": (
+                                            transition_hard_timeout_seconds
+                                        )
+                                    }
+                                    if transition_hard_timeout_seconds is not None
+                                    else {}
                                 ),
                                 "test_duration_seconds": 3600,
                                 "withdraw_time": 60,

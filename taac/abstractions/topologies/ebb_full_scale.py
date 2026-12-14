@@ -4,11 +4,16 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import re
 import typing as t
 from collections import Counter
 from dataclasses import dataclass, replace
 
+from taac.abstractions.churn.route import (
+    DEFAULT_ROUTE_CHURN_TRANSITION_HARD_TIMEOUT_SECONDS,
+    DEFAULT_ROUTE_CHURN_TRANSITION_SOFT_THRESHOLD_SECONDS,
+)
 from taac.abstractions.compatibility.eos_bgpcpp_compatibility import (
     EBB_BGPCPP_LOGGING_CONFIG,
     PEERGROUP_BGP_MON,
@@ -163,8 +168,10 @@ class EbbScaleProfile:
             each attribute-churn transition.
         attribute_churn_ixia_apply_timeout_seconds: Bound for applying and reading
             back one attribute mutation on IXIA.
-        route_oscillation_advertise_threshold_seconds: Soft SLA for restoring
-            advertised routes after each oscillation withdrawal.
+        route_oscillation_advertise_threshold_seconds: Readvertisement threshold
+            that blocks CICD-EBB-05 and is record-only for CICD-EBB-06.
+        route_oscillation_transition_hard_timeout_seconds: Hard bound for each
+            CICD-EBB-06 per-cycle transition, or None to keep the step default.
         nhg_storm_ixia_apply_timeout_seconds: Bound for one accepted IXIA
             ApplyOnTheFly in the CICD-EBB-16 NHG storm, or None to keep the
             step default.
@@ -229,6 +236,7 @@ class EbbScaleProfile:
     attribute_churn_transition_timeout_seconds: int = 60
     attribute_churn_ixia_apply_timeout_seconds: int = 60
     route_oscillation_advertise_threshold_seconds: int | None = None
+    route_oscillation_transition_hard_timeout_seconds: int | None = None
     nhg_storm_ixia_apply_timeout_seconds: int | None = None
     nhg_storm_ixia_operation_timeout_seconds: int | None = None
     nhg_storm_entry_stage_prefix_count: int | None = None
@@ -239,7 +247,7 @@ class EbbScaleProfile:
     bgp_total_path_limit: int | None = None
     device_state_guard_namespace: str | None = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self) -> None:  # noqa: C901
         if not self.name:
             raise ValueError("EBB scale profile requires a name")
         if self.device_state_guard_namespace is not None and (
@@ -272,6 +280,29 @@ class EbbScaleProfile:
                 "route_oscillation_advertise_threshold_seconds",
                 self.route_oscillation_advertise_threshold_seconds,
                 minimum=1,
+            )
+        if self.route_oscillation_transition_hard_timeout_seconds is not None:
+            _require_count(
+                "route_oscillation_transition_hard_timeout_seconds",
+                self.route_oscillation_transition_hard_timeout_seconds,
+                minimum=math.ceil(
+                    DEFAULT_ROUTE_CHURN_TRANSITION_SOFT_THRESHOLD_SECONDS
+                ),
+            )
+        hard_timeout = (
+            self.route_oscillation_transition_hard_timeout_seconds
+            if self.route_oscillation_transition_hard_timeout_seconds is not None
+            else DEFAULT_ROUTE_CHURN_TRANSITION_HARD_TIMEOUT_SECONDS
+        )
+        # EBB-05 shares this threshold but keeps the default hard bound.
+        if (
+            self.route_oscillation_advertise_threshold_seconds is not None
+            and self.route_oscillation_advertise_threshold_seconds
+            > min(hard_timeout, DEFAULT_ROUTE_CHURN_TRANSITION_HARD_TIMEOUT_SECONDS)
+        ):
+            raise ValueError(
+                "route_oscillation_advertise_threshold_seconds must not exceed "
+                "the tighter EBB-05 default or EBB-06 configured/default hard timeout"
             )
         self._validate_nhg_storm_ixia_budgets()
         if self.nhg_storm_entry_stage_prefix_count is not None:
@@ -407,6 +438,14 @@ EBB_FY27_SCALE = EbbScaleProfile(
     attribute_churn_transition_timeout_seconds=150,
     attribute_churn_ixia_apply_timeout_seconds=150,
     route_oscillation_advertise_threshold_seconds=120,
+    # The first FY27 CICD-EBB-06 readvertisement on NRQEB007 took 228.3s to
+    # confirm (Dec 8): BGP++ holds best path and FIB programming while the
+    # readvertisement churn stays above its low watermark, then converged
+    # within seconds of the last update. 360s is 1.5x that, rounded up to 30s.
+    # The shared cap also bounds IXIA Apply and initial pool resolution.
+    # It sets the baseline-capture policy value. Baseline capture uses the
+    # whole-work deadline.
+    route_oscillation_transition_hard_timeout_seconds=360,
     # The CICD-EBB-16 epoch-1 ApplyOnTheFly took 231.4s and 233.1s to complete
     # at FY27 full scale (R331, R332), against 126-129s at FY26. 360s is 1.5x
     # the slowest, rounded up to 30s. The epoch bound adds the route-action

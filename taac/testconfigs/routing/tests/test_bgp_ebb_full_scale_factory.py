@@ -519,6 +519,38 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
                 )
                 self.assertNotIn("transition_soft_threshold_seconds", params)
 
+    def test_ibgp_route_oscillation_records_late_transitions_under_a_hard_bound(
+        self,
+    ) -> None:
+        def ibgp_params(scale: EbbScaleProfile) -> dict[str, t.Any]:
+            config = factory.create_bgp_ebb_full_scale_test_config(
+                NRQEB009_ASH6,
+                name=f"EBB06_{scale.name}_TEST",
+                playbooks_selected=["bgp_ebb_ibgp_route_oscillation_playbook"],
+                profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+                parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+                next_hops=EBB_NEXT_HOPS_IXIA03,
+                scale=scale,
+            )
+            (playbook,) = config.playbooks or []
+            (params,) = [
+                params
+                for stage in playbook.stages or []
+                for step in stage.steps or []
+                if (params := _json_params(step.step_params)).get("custom_step_name")
+                == "bgp_route_oscillation"
+            ]
+            return params
+
+        fy27 = ibgp_params(EBB_FY27_SCALE)
+        self.assertIs(False, fy27["transition_sla_blocking"])
+        self.assertEqual(120, fy27["advertise_transition_soft_threshold_seconds"])
+        self.assertEqual(360, fy27["transition_hard_timeout_seconds"])
+        fy26 = ibgp_params(EBB_FY26_SCALE)
+        self.assertIs(False, fy26["transition_sla_blocking"])
+        self.assertNotIn("transition_hard_timeout_seconds", fy26)
+        self.assertNotIn("advertise_transition_soft_threshold_seconds", fy26)
+
     def test_non_fy26_forces_ebb_platform_before_bgpcpp_enable(self) -> None:
         topology = _compiled_topology()
         with mock.patch.object(factory, "ebb_topology", return_value=topology):

@@ -1748,6 +1748,9 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             advertise_transition_soft_threshold_seconds=(
                 scale.route_oscillation_advertise_threshold_seconds
             ),
+            transition_hard_timeout_seconds=(
+                scale.route_oscillation_transition_hard_timeout_seconds
+            ),
             precheck_thresholds=full_scale_precheck_thresholds,
             expected_peer_identity=expected_peer_identity,
             bgp_mon_parent_network=bound_bgp_mon_network,

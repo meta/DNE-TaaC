@@ -9,6 +9,7 @@ from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
+from taac.abstractions.churn.route import RouteChurn
 from taac.abstractions.compatibility.legacy_ebb_topology import (
     IBGP_PEER_SCALE_PER_PLANE,
 )
@@ -178,6 +179,56 @@ _FY26_INJECTION = OpenRInjectionPlan(
 
 
 class BgpEbbFullScaleFactoryTest(unittest.TestCase):
+    def test_ebb06_public_wire_preserves_bounded_identity_at_both_scales(self) -> None:
+        for scale in (EBB_FY26_SCALE, EBB_FY27_SCALE):
+            with self.subTest(scale=scale):
+                config = factory.create_bgp_ebb_full_scale_test_config(
+                    NRQEB008_ASH6,
+                    name="EBB06_PUBLIC_WIRE_TEST",
+                    playbooks_selected=["bgp_ebb_ibgp_route_oscillation_playbook"],
+                    profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+                    enable_update_group=True,
+                    scale=scale,
+                )
+                serialized = json.loads(thrift_to_json(config))
+                payloads = [
+                    json.loads(step["step_params"]["json_params"])
+                    for playbook in serialized["playbooks"]
+                    for stage in playbook["stages"]
+                    for step in stage["steps"]
+                    if step.get("step_params", {}).get("json_params")
+                    and json.loads(step["step_params"]["json_params"]).get(
+                        "custom_step_name"
+                    )
+                    == "bgp_route_oscillation"
+                ]
+                self.assertEqual(1, len(payloads))
+                payload = payloads[0]
+                churn = RouteChurn.from_step_params(payload)
+                self.assertEqual(
+                    "bgp_ebb_ibgp_route_oscillation", payload["scenario_id"]
+                )
+                self.assertEqual(
+                    "bgp_ebb_ibgp_route_oscillation", churn.scenario.scenario_id
+                )
+                self.assertEqual(
+                    float(payload.get("transition_hard_timeout_seconds", 300)),
+                    churn.observation.transition_hard_timeout_seconds,
+                )
+                self.assertEqual(
+                    (60.0, 60.0),
+                    (churn.cycle.withdraw_seconds, churn.cycle.readvertise_seconds),
+                )
+                self.assertEqual(30, churn.scenario.execution.max_iterations)
+                self.assertEqual(
+                    (0, scale.routes_per_he_peer),
+                    (
+                        churn.selector.prefix_start_index,
+                        churn.selector.prefix_end_index,
+                    ),
+                )
+                self.assertEqual(8, len(churn.selector.expected_prefix_pool_names))
+
     _AUTOMATION = factory._EbbAutomationContract(
         non_monitor_established_session_count=1272,
         has_bgp_monitor=True,

@@ -43,6 +43,7 @@ from taac.abstractions.churn.policies import (
 )
 from taac.abstractions.churn.route import (
     DEFAULT_ROUTE_STORM_MAX_ROUTE_ROWS,
+    EBB_IBGP_ROUTE_OSCILLATION_SCENARIO_ID,
     route_storm_selected_peer_rows,
     route_storm_shard_peer_counts,
     RouteChurn,
@@ -2628,7 +2629,7 @@ def get_bgp_ebb_ibgp_route_oscillation_playbook(
                         hostname=device_name,
                         route_churn=RouteChurn.from_step_params(
                             {
-                                "scenario_id": "bgp_ebb_ibgp_route_oscillation",
+                                "scenario_id": EBB_IBGP_ROUTE_OSCILLATION_SCENARIO_ID,
                                 "prefix_pool_regex": prefix_pool_regex,
                                 "expected_prefix_pool_names": (
                                     expected_prefix_pool_names

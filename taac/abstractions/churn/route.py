@@ -20,6 +20,8 @@ from taac.abstractions.churn.specs import (
 )
 
 
+EBB_IBGP_ROUTE_OSCILLATION_SCENARIO_ID = "bgp_ebb_ibgp_route_oscillation"
+
 DEFAULT_ROUTE_CHURN_POLL_INTERVAL_SECONDS = 5.0
 DEFAULT_ROUTE_CHURN_TRANSITION_SOFT_THRESHOLD_SECONDS = 60.0
 DEFAULT_ROUTE_CHURN_TRANSITION_HARD_TIMEOUT_SECONDS = 300.0
@@ -170,6 +172,8 @@ class RouteChurn:
             ),
             "parent_prefixes_to_ignore": list(self.selector.parent_prefixes_to_ignore),
         }
+        if self.scenario.scenario_id == EBB_IBGP_ROUTE_OSCILLATION_SCENARIO_ID:
+            params["scenario_id"] = self.scenario.scenario_id
         if self.selector.prefix_pool_names_by_afi is not None:
             params["prefix_pool_names_by_afi"] = dict(
                 self.selector.prefix_pool_names_by_afi

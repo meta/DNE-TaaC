@@ -1,7 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import logging
-import threading
 import typing as t
 import unittest
 from types import SimpleNamespace
@@ -91,15 +90,17 @@ class _Harness(TaacIxia):
         shells: dict[tuple[str, str, str], tuple[object, object, object, object]]
         | None = None,
     ) -> None:
+        with mock.patch("neteng.test_infra.dne.taac.ixia.ixia.ConfigeratorClient"):
+            super().__init__(
+                session_id=1,
+                chassis_ip="test-ixia.invalid",
+                logger=logging.getLogger("formulaic-bgp-routes-test"),
+            )
         self.shell = shell
         self.shells = shells or {}
         self.attribute_configs: list[ixia_types.BgpAttributeConfig] = []
         self.configure_attribute_calls = 0
         self.quarantine_reasons: list[str] = []
-        self.logger = logging.getLogger("formulaic-bgp-routes-test")
-        self._bounded_apply_lock = threading.RLock()
-        self._session_quarantine_reason: str | None = None
-        self._scenario_quarantine_record = None
 
     def _find_formulaic_bgp_route_shell(
         self,

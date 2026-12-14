@@ -45,17 +45,12 @@ class _CountingTransport:
 
 class ApplyChangesTimeoutTest(unittest.TestCase):
     def setUp(self) -> None:
-        with patch.object(Ixia, "__init__", lambda self: None):
-            self.ixia = Ixia()
-        self.ixia.logger = logging.getLogger(__name__)
-        self.ixia._request_deadline_state = threading.local()
-        self.ixia._request_deadline_wrapper_lock = threading.Lock()
-        self.ixia._bounded_apply_lock = threading.RLock()
-        self.ixia._session_quarantine_reason = None
-        self.ixia._quarantined_session_identity = None
-        self.ixia._scenario_quarantine_generation = 0
-        self.ixia._scenario_quarantine_record = None
-        self.ixia.primary_chassis_ip = "::1"
+        with patch("neteng.test_infra.dne.taac.ixia.ixia.ConfigeratorClient"):
+            self.ixia = Ixia(
+                session_id=17,
+                chassis_ip="::1",
+                logger=logging.getLogger(__name__),
+            )
         self.request = MagicMock(return_value=object())
         self.transport = SimpleNamespace(request=self.request)
         connection = SimpleNamespace(_session=self.transport)

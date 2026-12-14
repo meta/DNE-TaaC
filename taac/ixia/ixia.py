@@ -10,6 +10,7 @@ import ipaddress
 import itertools
 import json
 import logging
+import math
 import operator
 import os
 import random
@@ -783,6 +784,10 @@ class IxiaOperationTimeoutError(TimeoutError):
         self.deadline_expired = deadline_expired
 
 
+class IxiaMutationLockTimeoutError(IxiaOperationTimeoutError):
+    """No mutation transaction was admitted before its absolute deadline."""
+
+
 class IxiaOperationStateError(RuntimeError):
     pass
 
@@ -1424,9 +1429,9 @@ class Ixia:
         self._traffic_start_time: float = 0.0
         self._defer_traffic_preparation = False
         self._deferred_traffic_item_replacements: t.List[t.Tuple[str, str]] = []
-        self._deferred_traffic_item_replacement_swaps_started: set[
-            tuple[str, str]
-        ] = set()
+        self._deferred_traffic_item_replacement_swaps_started: set[tuple[str, str]] = (
+            set()
+        )
         self.cfgr_client = ConfigeratorClient()
         self.ptp_configured: bool = False
         self.tag_name_to_device_group_name_list = defaultdict(list)
@@ -1471,14 +1476,30 @@ class Ixia:
         self._scenario_quarantine_record: t.Optional[IxiaScenarioQuarantineRecord] = (
             None
         )
+        self._scenario_quarantine_state_lock = threading.RLock()
+        self._scenario_quarantine_sequence = 0
+        self._scenario_quarantine_materialized_sequence = 0
+        self._scenario_quarantine_latches: list[
+            tuple[str, object, object, float, float]
+        ] = []
+        self._scenario_quarantine_last_worker_identity: t.Optional[
+            t.Tuple[str, int]
+        ] = None
+        self._scenario_quarantine_pending = threading.Event()
+        self._mutation_transaction_active = threading.Event()
+        self._scenario_quarantine_pending_reason: t.Optional[str] = None
+        self._scenario_quarantine_pending_payloads: dict[
+            str, tuple[str, object, object, float, float]
+        ] = {}
         self._tracer: t.Optional[IxiaTracer] = (
             IxiaTracer(path=build_trace_path(), logger=self.logger)
             if trace_api_calls
             else None
         )
-        if self._tracer is not None:
+        tracer = self._tracer
+        if tracer is not None:
             self.logger.info(
-                f"{_CYAN}[IXIA]{_RESET} REST API tracing enabled -> {self._tracer.path}"
+                f"{_CYAN}[IXIA]{_RESET} REST API tracing enabled -> {tracer.path}"
             )
 
     @staticmethod
@@ -2001,15 +2022,214 @@ class Ixia:
             else:
                 state.phase = previous_phase
 
-    def mutation_transaction(self) -> AbstractContextManager[None]:
-        """Serialize a complete same-session IXIA mutation transaction."""
-        return self._mutation_transaction_scope()
+    def mutation_transaction(
+        self, *, expires_at_monotonic: float | None = None
+    ) -> AbstractContextManager[None]:
+        """Serialize a transaction; bounded callers also cap mutex admission."""
+        if expires_at_monotonic is None:
+            return self._mutation_transaction_scope()
+        return self._mutation_transaction_scope(
+            expires_at_monotonic=expires_at_monotonic
+        )
+
+    def _acquire_mutation_lock(self, expires_at_monotonic: float | None) -> None:
+        if expires_at_monotonic is None:
+            self._bounded_apply_lock.acquire()
+            return
+        if not math.isfinite(expires_at_monotonic):
+            raise ValueError("mutation transaction expiry must be finite")
+        remaining = expires_at_monotonic - time.monotonic()
+        if remaining <= 0 or not self._bounded_apply_lock.acquire(
+            timeout=min(remaining, threading.TIMEOUT_MAX)
+        ):
+            raise IxiaMutationLockTimeoutError(
+                "IXIA mutation lock deadline expired before dispatch",
+                deadline_expired=True,
+            )
+        if time.monotonic() >= expires_at_monotonic:
+            self._bounded_apply_lock.release()
+            raise IxiaMutationLockTimeoutError(
+                "IXIA mutation lock acquired after its deadline before dispatch",
+                deadline_expired=True,
+            )
 
     @contextmanager
-    def _mutation_transaction_scope(self) -> t.Iterator[None]:
-        with self._bounded_apply_lock:
-            self.assert_session_not_quarantined()
-            yield
+    def _mutation_transaction_scope(
+        self, *, expires_at_monotonic: float | None = None
+    ) -> t.Iterator[None]:
+        self._acquire_mutation_lock(expires_at_monotonic)
+        released = False
+        try:
+            with self._scenario_quarantine_guard():
+                pending = self._scenario_quarantine_pending
+                if pending.is_set():
+                    error = IxiaSessionQuarantinedError(
+                        "pending unverified-operation quarantine"
+                    )
+                    error.add_note(self.scenario_quarantine_diagnostics_nonblocking())
+                    raise error
+                self.assert_session_not_quarantined()
+                state = self._request_deadline_state
+                previous_depth = getattr(state, "mutation_scope_depth", 0)
+                active = self._mutation_transaction_active
+                if not previous_depth:
+                    active.set()
+                    state.quarantine_identity = (
+                        self._scenario_quarantine_last_worker_identity
+                    )
+                state.mutation_scope_depth = previous_depth + 1
+            try:
+                yield
+            finally:
+                state.mutation_scope_depth = previous_depth
+                if not previous_depth:
+                    with self._scenario_quarantine_guard():
+                        try:
+                            self._materialize_pending_quarantine_locked(
+                                state.quarantine_identity
+                            )
+                        finally:
+                            active.clear()
+                            self._bounded_apply_lock.release()
+                            released = True
+        finally:
+            if not released:
+                self._bounded_apply_lock.release()
+
+    def _scenario_quarantine_guard(self) -> AbstractContextManager[object]:
+        return self._scenario_quarantine_state_lock
+
+    def _materialize_pending_quarantine_locked(
+        self, identity: t.Optional[t.Tuple[str, int]]
+    ) -> None:
+        payload = self._scenario_quarantine_pending_payloads.get("first")
+        if payload is None:
+            return
+        record = self._scenario_quarantine_record
+        sequence = self._scenario_quarantine_sequence
+        if (
+            record is None
+            or self._scenario_quarantine_materialized_sequence != sequence
+        ):
+            self._scenario_quarantine_generation += 1
+        elif record.session_identity is not None or identity is None:
+            return
+        self._scenario_quarantine_record = IxiaScenarioQuarantineRecord(
+            generation=self._scenario_quarantine_generation,
+            reason=payload[0],
+            baseline=payload[1],
+            mutation_journal=payload[2],
+            expires_at_monotonic=payload[3],
+            created_at_monotonic=payload[4],
+            session_identity=identity
+            if identity is not None
+            else (record.session_identity if record is not None else None),
+        )
+        self._scenario_quarantine_materialized_sequence = sequence
+
+    def session_quarantined_nonblocking(self) -> bool:
+        """Read only real quarantine state, never the REST transaction mutex."""
+        with self._scenario_quarantine_guard():
+            pending = self._scenario_quarantine_pending
+            return (
+                self._session_quarantine_reason is not None
+                or self._scenario_quarantine_record is not None
+                or (pending.is_set())
+            )
+
+    def scenario_quarantine_diagnostics_nonblocking(self) -> str:
+        """Expose retained cause count and a bounded recent view without REST."""
+        with self._scenario_quarantine_guard():
+            record = self._scenario_quarantine_record
+            primary = (
+                (
+                    record.reason
+                    if record is not None
+                    else self._scenario_quarantine_pending_reason
+                )
+                or self._session_quarantine_reason
+                or "unverified operation"
+            )
+            latches = self._scenario_quarantine_latches
+            count = len(latches)
+            recent = tuple(latch[0][:240] for latch in latches[-8:])
+        return f"quarantine primary={primary[:240]!r}; retained_latches={count}; recent_causes={recent!r}"
+
+    def session_unavailable_nonblocking(self) -> bool:
+        """Reject pending quarantine or a busy session without waiting for REST."""
+        pending = self._scenario_quarantine_pending
+        if pending.is_set():
+            return True
+        if not self._bounded_apply_lock.acquire(blocking=False):
+            return True
+        try:
+            return (
+                self._session_quarantine_reason is not None
+                or self._scenario_quarantine_record is not None
+                or (pending.is_set())
+            )
+        finally:
+            self._bounded_apply_lock.release()
+
+    def quarantine_scenario_nonblocking(
+        self,
+        reason: str,
+        baseline: object,
+        mutation_journal: object,
+        expires_at_monotonic: float,
+    ) -> bool:
+        """Latch complete evidence without waiting for REST; retain every new epoch."""
+        incoming = (
+            reason,
+            baseline,
+            mutation_journal,
+            expires_at_monotonic,
+            time.monotonic(),
+        )
+        with self._scenario_quarantine_guard():
+            pending = self._scenario_quarantine_pending
+            payloads = self._scenario_quarantine_pending_payloads
+            record = self._scenario_quarantine_record
+            if "first" not in payloads and record is not None:
+                payloads["first"] = (
+                    record.reason,
+                    record.baseline,
+                    record.mutation_journal,
+                    record.expires_at_monotonic,
+                    record.created_at_monotonic,
+                )
+            payload = payloads.setdefault("first", incoming)
+            self._scenario_quarantine_latches.append(incoming)
+            self._scenario_quarantine_sequence = self._scenario_quarantine_sequence + 1
+            self._scenario_quarantine_pending_reason = payload[0]
+            pending.set()
+            active = self._mutation_transaction_active
+            state = self._request_deadline_state
+            admitted_worker = getattr(state, "mutation_scope_depth", 0) > 0
+            if active.is_set() and not admitted_worker:
+                return False
+            self._materialize_pending_quarantine_locked(
+                self._scenario_quarantine_last_worker_identity
+            )
+            return True
+
+    def capture_scenario_identity_for_preparation(
+        self,
+    ) -> t.Optional[t.Tuple[str, int]]:
+        identity = self._remote_session_identity()
+        with self._scenario_quarantine_guard():
+            self._scenario_quarantine_last_worker_identity = identity
+        return identity
+
+    def materialize_scenario_quarantine_on_worker(self) -> None:
+        """Publish with preparation-cached identity; finalization performs no REST."""
+        state = self._request_deadline_state
+        if not getattr(state, "mutation_scope_depth", 0):
+            raise RuntimeError(
+                "quarantine identity requires a serialized mutation worker"
+            )
+        with self._scenario_quarantine_guard():
+            self._materialize_pending_quarantine_locked(state.quarantine_identity)
 
     @property
     def session_quarantined(self) -> bool:
@@ -2017,6 +2237,7 @@ class Ixia:
             return (
                 self._session_quarantine_reason is not None
                 or self._scenario_quarantine_record is not None
+                or self._scenario_quarantine_pending.is_set()
             )
 
     @property
@@ -2030,18 +2251,32 @@ class Ixia:
         with self._bounded_apply_lock:
             reason = self._session_quarantine_reason
             record = self._scenario_quarantine_record
+            pending = self._scenario_quarantine_pending
+            pending_reason = self._scenario_quarantine_pending_reason
         if record is not None:
             expiry = (
                 "expired; explicit recovery is required" if record.expired else "active"
             )
-            raise IxiaSessionQuarantinedError(
+            error = IxiaSessionQuarantinedError(
                 "IXIA session is quarantined after an unverified churn restore: "
                 f"{record.reason} (generation={record.generation}, {expiry})"
             )
+            error.add_note(self.scenario_quarantine_diagnostics_nonblocking())
+            raise error
         if reason is not None:
-            raise IxiaSessionQuarantinedError(
+            error = IxiaSessionQuarantinedError(
                 f"IXIA session is quarantined after an ambiguous operation: {reason}"
             )
+            error.add_note(self.scenario_quarantine_diagnostics_nonblocking())
+            raise error
+        state = self._request_deadline_state
+        admitted_mutation = getattr(state, "mutation_scope_depth", 0) > 0
+        if pending.is_set() and not admitted_mutation:
+            error = IxiaSessionQuarantinedError(
+                f"IXIA session has pending unverified-operation quarantine: {pending_reason}"
+            )
+            error.add_note(self.scenario_quarantine_diagnostics_nonblocking())
+            raise error
 
     def quarantine_scenario(
         self,
@@ -2054,18 +2289,45 @@ class Ixia:
         if expires_at_monotonic <= created_at:
             raise ValueError("scenario quarantine expiry must be in the future")
         with self._bounded_apply_lock:
-            self._scenario_quarantine_generation += 1
-            record = IxiaScenarioQuarantineRecord(
-                generation=self._scenario_quarantine_generation,
-                reason=reason,
-                baseline=baseline,
-                mutation_journal=mutation_journal,
-                created_at_monotonic=created_at,
-                expires_at_monotonic=expires_at_monotonic,
-                session_identity=self._remote_session_identity(),
-            )
-            self._scenario_quarantine_record = record
-            return record
+            identity = self._remote_session_identity()
+            with self._scenario_quarantine_guard():
+                self._scenario_quarantine_sequence = (
+                    self._scenario_quarantine_sequence + 1
+                )
+                if (
+                    self._scenario_quarantine_pending_payloads.get(
+                        "first"
+                    )
+                    is not None
+                ):
+                    self._scenario_quarantine_latches.append(
+                        (
+                            reason,
+                            baseline,
+                            mutation_journal,
+                            expires_at_monotonic,
+                            created_at,
+                        )
+                    )
+                    self._materialize_pending_quarantine_locked(identity)
+                    retained = self._scenario_quarantine_record
+                    assert retained is not None
+                    return retained
+                self._scenario_quarantine_generation += 1
+                record = IxiaScenarioQuarantineRecord(
+                    generation=self._scenario_quarantine_generation,
+                    reason=reason,
+                    baseline=baseline,
+                    mutation_journal=mutation_journal,
+                    created_at_monotonic=created_at,
+                    expires_at_monotonic=expires_at_monotonic,
+                    session_identity=identity,
+                )
+                self._scenario_quarantine_record = record
+                self._scenario_quarantine_materialized_sequence = (
+                    self._scenario_quarantine_sequence
+                )
+                return record
 
     def reset_scenario_quarantine(
         self,
@@ -2074,20 +2336,33 @@ class Ixia:
         restoration_verified: bool = False,
         session_reset: bool = False,
     ) -> None:
-        with self._bounded_apply_lock:
+        with self._scenario_quarantine_guard():
+            active = self._mutation_transaction_active
+            if active.is_set():
+                raise IxiaSessionQuarantinedError("quarantine worker has not settled")
             record = self._scenario_quarantine_record
             if record is None:
-                raise IxiaSessionQuarantinedError("no scenario quarantine to reset")
+                raise IxiaSessionQuarantinedError(
+                    "no settled scenario quarantine to reset"
+                )
             if record.generation != generation:
                 raise IxiaSessionQuarantinedError(
-                    f"scenario quarantine generation changed from {generation} "
-                    f"to {record.generation}"
+                    "scenario quarantine generation changed"
                 )
-            current_identity = self._remote_session_identity()
+            sequence = self._scenario_quarantine_sequence
+        current_identity = self._remote_session_identity()
+        with self._scenario_quarantine_guard():
+            if (
+                self._scenario_quarantine_record is not record
+                or self._scenario_quarantine_sequence != sequence
+                or (active.is_set())
+            ):
+                raise IxiaSessionQuarantinedError(
+                    "new quarantine or active worker during reset"
+                )
             verified_same_session = (
                 restoration_verified
                 and record.session_identity is not None
-                and current_identity is not None
                 and current_identity == record.session_identity
             )
             replaced_session = (
@@ -2102,6 +2377,14 @@ class Ixia:
                     "captured session or an explicitly replaced remote session"
                 )
             self._scenario_quarantine_record = None
+            pending = self._scenario_quarantine_pending
+            pending.clear()
+            self._scenario_quarantine_pending_reason = None
+            self._scenario_quarantine_pending_payloads.clear()
+            self._scenario_quarantine_latches.clear()
+            self._scenario_quarantine_sequence = sequence + 1
+            self._scenario_quarantine_materialized_sequence = sequence + 1
+            self._scenario_quarantine_last_worker_identity = current_identity
 
     def _quarantine_session(self, reason: str) -> None:
         with self._bounded_apply_lock:

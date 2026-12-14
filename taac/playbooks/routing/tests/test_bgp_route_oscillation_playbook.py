@@ -3,7 +3,9 @@
 
 import json
 import unittest
+from dataclasses import replace
 
+from taac.abstractions.churn.route import RouteChurn
 from taac.constants import BgpPlusPlusProfile
 from taac.playbooks.routing.bgp_ebb_playbooks import (
     get_bgp_ebb_ebgp_route_oscillation_playbook,
@@ -59,6 +61,7 @@ class BgpRouteOscillationPlaybookTest(unittest.TestCase):
             payload["parent_prefixes_to_ignore"],
         )
         self.assertEqual(_step_payload(legacy.steps[0]), payload)
+        self.assertNotIn("scenario_id", payload)
 
     def test_ebgp_playbook_preserves_topology_derived_pool_identity(self) -> None:
         names_by_afi = {
@@ -126,4 +129,35 @@ class BgpRouteOscillationPlaybookTest(unittest.TestCase):
         self.assertEqual(
             legacy.steps[0].description, playbook.stages[0].steps[0].description
         )
-        self.assertEqual(_step_payload(legacy.steps[0]), payload)
+        legacy_payload = _step_payload(legacy.steps[0])
+        self.assertNotIn("scenario_id", legacy_payload)
+        self.assertEqual(
+            {**legacy_payload, "scenario_id": "bgp_ebb_ibgp_route_oscillation"},
+            payload,
+        )
+        self.assertEqual(
+            "bgp_ebb_ibgp_route_oscillation",
+            RouteChurn.from_step_params(payload).scenario.scenario_id,
+        )
+
+    def test_non_ebb06_route_churn_serialization_keeps_legacy_identity_omitted(
+        self,
+    ) -> None:
+        legacy = RouteChurn.from_step_params(
+            {
+                "prefix_pool_regex": "legacy-pools",
+                "expected_prefix_pool_names": ["v4", "v6"],
+                "expected_established_sessions": 2,
+                "prefix_start_index": 0,
+                "prefix_end_index": 1,
+            }
+        )
+        expected = json.dumps(legacy.to_step_params(), sort_keys=True)
+        for scenario_id in ("bgp_route_oscillation", "bgp_ebb_ebgp_route_oscillation"):
+            with self.subTest(scenario_id=scenario_id):
+                churn = replace(
+                    legacy, scenario=replace(legacy.scenario, scenario_id=scenario_id)
+                )
+                actual = churn.to_step_params()
+                self.assertNotIn("scenario_id", actual)
+                self.assertEqual(expected, json.dumps(actual, sort_keys=True))

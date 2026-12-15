@@ -276,6 +276,15 @@ class BufferUtilizationHealthCheck(
             active_queue_labels, fixed_other_labels = resolved
 
             for interface in threshold.interfaces:
+                if check_params.get("log_watermarks") is True:
+                    watermarks = self._get_queue_watermarks_for_interface(
+                        host_counters, interface
+                    )
+                    for label, value in sorted(watermarks.items()):
+                        self.logger.info(
+                            f"Buffer watermark p100.60 on {hostname}:{interface} "
+                            f"({label}): {value} bytes"
+                        )
                 self._check_interface(
                     threshold,
                     interface,

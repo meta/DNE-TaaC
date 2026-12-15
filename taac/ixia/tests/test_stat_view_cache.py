@@ -485,10 +485,11 @@ class GetOrCreateStatViewTest(unittest.TestCase):
             "Packet Loss Duration (ms)",
             "Loss %",
             "Frames Delta",
+            "Tx Frames",
         ]
         view._View.Data.TotalPages = 1
         view._View.Data.PageValues = [
-            [["TRAFFIC_A", "0", "0", "0"]],
+            [["TRAFFIC_A", "0", "0", "0", "1,234"]],
         ]
 
         result = self.ixia._get_packet_loss_statistics_unlocked(view)
@@ -502,9 +503,81 @@ class GetOrCreateStatViewTest(unittest.TestCase):
                     "packet_loss_duration": 0.0,
                     "packet_loss_percentage": 0.0,
                     "frame_delta": 0.0,
+                    "tx_frames": 1234.0,
                 }
             ],
         )
+
+    def test_tx_frames_survive_cached_and_direct_latest_stats(self):
+        self.ixia.test_case_uuid = "test-case"
+        self.ixia.captured_stats = {"test-case": {}}
+        self.ixia.capturing = True
+        row = MagicMock()
+        row.Columns = ["Traffic Item", "Loss %", "Tx Frames"]
+        row.__getitem__.side_effect = {
+            "Traffic Item": "A",
+            "Loss %": "0",
+            "Tx Frames": "1,234",
+        }.__getitem__
+        view = MagicMock()
+        view._ViewName = "Traffic Item Statistics"
+        view.Rows = [row]
+        self.ixia.traffic_item_view_assistant = view
+        self.ixia._capture_packet_loss_stats(view, "test-case", 10.0)
+        cached = self.ixia.get_latest_stats(since_time=0)
+        self.ixia.capturing = False
+        direct = self.ixia.get_latest_stats(since_time=0)
+        self.assertEqual(cached, direct)
+        self.assertEqual(cached[0]["tx_frames"], 1234.0)
+        self.assertEqual(cached[0]["packet_loss_percentage"], 0.0)
+
+    def test_packet_loss_stats_preserve_tx_frames(self):
+        for raw, expected in [
+            (123, 123.0),
+            (0, 0.0),
+            (-1, -1.0),
+            (" 1,234,567 ", 1234567.0),
+        ]:
+            with self.subTest(raw=raw):
+                row = MagicMock()
+                row.Columns = ["Traffic Item", "Tx Frames"]
+                row.__getitem__.side_effect = {
+                    "Traffic Item": "A",
+                    "Tx Frames": raw,
+                }.__getitem__
+                stat = self.ixia._packet_loss_stat("Traffic Item Statistics", row)
+                self.assertEqual(stat["tx_frames"], expected)
+                self.assertEqual(stat["identifier"], "A")
+
+    def test_packet_loss_stats_keep_invalid_tx_distinct_from_zero(self):
+        for raw in [
+            "",
+            "N/A",
+            "1,,234",
+            "12,34",
+            None,
+            True,
+            "nan",
+            "inf",
+            "1e999",
+            float("-inf"),
+        ]:
+            with self.subTest(raw=raw):
+                row = MagicMock()
+                row.Columns = ["Traffic Item", "Tx Frames"]
+                row.__getitem__.side_effect = {
+                    "Traffic Item": "A",
+                    "Tx Frames": raw,
+                }.__getitem__
+                stat = self.ixia._packet_loss_stat("Traffic Item Statistics", row)
+                self.assertIsNone(stat["tx_frames"])
+
+    def test_packet_loss_stats_allow_absent_tx_column(self):
+        row = MagicMock()
+        row.Columns = ["Traffic Item"]
+        row.__getitem__.return_value = "A"
+        stat = self.ixia._packet_loss_stat("Traffic Item Statistics", row)
+        self.assertNotIn("tx_frames", stat)
 
     def test_different_view_names_cached_separately(self):
         """Different view_names produce different cached instances."""

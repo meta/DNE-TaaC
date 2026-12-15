@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # pyre-unsafe
 import asyncio
+import math
 import time
 import typing as t
 
@@ -34,14 +35,30 @@ class IxiaPacketLossHealthCheck(
         input: hc_types.IxiaPacketLossHealthCheckIn,
         check_params: t.Dict[str, t.Any],
     ) -> hc_types.HealthCheckResult:
+        skip_items = set(check_params.get("skip_traffic_items", []))
+        require_tx_frames = check_params.get(
+            "require_positive_tx_frames", False
+        ) and any(
+            name not in skip_items
+            for threshold in input.thresholds
+            for name in threshold.names or []
+        )
         if not obj.has_traffic_items():
             return hc_types.HealthCheckResult(
-                status=hc_types.HealthCheckStatus.SKIP,
+                status=(
+                    hc_types.HealthCheckStatus.FAIL
+                    if require_tx_frames
+                    else hc_types.HealthCheckStatus.SKIP
+                ),
                 message="No traffic items found in the ixia setup.",
             )
         if not self._is_traffic_tracking_enabled(obj):
             return hc_types.HealthCheckResult(
-                status=hc_types.HealthCheckStatus.SKIP,
+                status=(
+                    hc_types.HealthCheckStatus.FAIL
+                    if require_tx_frames
+                    else hc_types.HealthCheckStatus.SKIP
+                ),
                 message="Traffic item tracking is not enabled for any running traffic items",
             )
 
@@ -77,7 +94,6 @@ class IxiaPacketLossHealthCheck(
         )
         remaining_identifiers = all_identifiers - specified_identifiers
         # Exclude explicitly skipped traffic items from the catch-all default
-        skip_items = set(check_params.get("skip_traffic_items", []))
         remaining_identifiers -= skip_items
         if remaining_identifiers:
             # Add a default threshold with 0 packet loss expected for any identifiers not explicitly specified
@@ -99,6 +115,12 @@ class IxiaPacketLossHealthCheck(
                 )
             violations.extend(
                 self.verify_packet_loss_threshold(latest_stats, threshold)
+            )
+        if check_params.get("require_positive_tx_frames", False):
+            violations.extend(
+                self.verify_named_tx_evidence(
+                    latest_stats, input.thresholds, skip_items
+                )
             )
         violations_dict = [try_thrift_to_dict(violation) for violation in violations]
         if violations or missing_identifiers:
@@ -205,6 +227,45 @@ class IxiaPacketLossHealthCheck(
                 )
                 await asyncio.sleep(_IXIA_SNAPSHOT_RETRY_DELAY_SECONDS)
         raise AssertionError("unreachable")
+
+    def verify_named_tx_evidence(
+        self,
+        latest_stats: list[dict[str, t.Any]],
+        thresholds: t.Iterable[hc_types.PacketLossThreshold],
+        skip_items: set[str],
+    ) -> list[hc_types.PacketLossViolation]:
+        required: dict[str, dict[str, hc_types.PacketLossThreshold]] = {}
+        for threshold in thresholds:
+            for name in threshold.names or []:
+                if name in skip_items:
+                    continue
+                fields = required.setdefault(name, {})
+                fields.setdefault("tx_frames", threshold)
+                if (
+                    threshold.expect_packet_loss
+                    and threshold.metric == hc_types.PacketLossMetric.FRAME_DELTA
+                ):
+                    fields.setdefault("frame_delta", threshold)
+
+        violations = []
+        for stat in latest_stats:
+            name = stat["identifier"]
+            for field, threshold in required.get(name, {}).items():
+                value = stat.get(field)
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value <= 0
+                ):
+                    violations.append(
+                        hc_types.PacketLossViolation(
+                            name=name,
+                            str_value=f"missing, invalid, or nonpositive {field}={value!r}",
+                            threshold=threshold,
+                        )
+                    )
+        return violations
 
     def verify_packet_loss_threshold(
         self,

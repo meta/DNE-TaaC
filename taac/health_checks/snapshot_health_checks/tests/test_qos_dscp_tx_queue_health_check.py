@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from taac.constants import TestTopology
 from taac.health_checks.constants import Snapshot
@@ -89,6 +90,61 @@ def _queue_desc_input(
 
 
 class QoSDscpTxQueueHealthCheckTest(unittest.IsolatedAsyncioTestCase):
+    @patch(
+        "neteng.test_infra.dne.taac.health_checks.snapshot_health_checks.qos_dscp_tx_queue_health_check.async_get_device_driver",
+        new_callable=AsyncMock,
+    )
+    async def test_drop_snapshots_use_discards_and_do_not_replace_missing_with_tx(
+        self, get_driver: AsyncMock
+    ) -> None:
+        discard_key = "hw_queue_out_discard_bytes"
+        tx_key = f"{_INTERFACE}.queue0.ncnf.{_KEY_DESC}"
+        drop_key = f"{_INTERFACE}.queue0.ncnf.{discard_key}"
+        (tx_info,) = _queue_desc_input("queue0.ncnf").tx_queue_info_list
+        inputs = hc_types.QoSDscpTxQueueHealthCheckIn(
+            tx_queue_info_list=[tx_info, tx_info(key_desc=discard_key)]
+        )
+        agent_client = get_driver.return_value.async_agent_client
+        client = agent_client.__aenter__.return_value
+        client.getHwPortStats = AsyncMock(
+            return_value={
+                _INTERFACE: SimpleNamespace(
+                    queueOutBytes_={0: 9000},
+                    queueOutDiscardBytes_={0: 200},
+                )
+            }
+        )
+        check = _make_check(inputs)
+        before = await check._queue_byte_counters(_HOSTNAME, inputs)
+        self.assertEqual(before, {tx_key: 9000, drop_key: 200})
+
+        tx_after = 9000 + DEFAULT_QUEUE_OFFSET_BYTES + 1
+        for discarded in (
+            None,
+            199,
+            200 + DEFAULT_QUEUE_OFFSET_BYTES,
+            201 + DEFAULT_QUEUE_OFFSET_BYTES,
+        ):
+            with self.subTest(discarded=discarded):
+                client.getHwPortStats.return_value = {
+                    _INTERFACE: SimpleNamespace(
+                        queueOutBytes_={0: tx_after},
+                        queueOutDiscardBytes_={}
+                        if discarded is None
+                        else {0: discarded},
+                    )
+                }
+                after = await check._queue_byte_counters(_HOSTNAME, inputs)
+                self.assertEqual(after[tx_key], tx_after)
+                self.assertEqual(after.get(drop_key), discarded)
+                result = await self._compare(inputs, before, after)
+                self.assertEqual(
+                    result.status,
+                    hc_types.HealthCheckStatus.PASS
+                    if discarded == 201 + DEFAULT_QUEUE_OFFSET_BYTES
+                    else hc_types.HealthCheckStatus.FAIL,
+                )
+
     async def _compare(
         self,
         input_: hc_types.QoSDscpTxQueueHealthCheckIn,

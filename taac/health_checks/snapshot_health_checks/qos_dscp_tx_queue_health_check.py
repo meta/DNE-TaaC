@@ -78,12 +78,11 @@ class QoSDscpTxQueueHealthCheck(
     async def _queue_byte_counters(
         self, hostname: str, input: hc_types.QoSDscpTxQueueHealthCheckIn
     ) -> t.Dict[str, int]:
-        """Supply the per-queue byte counters fb303 does not export.
+        """Supply the requested per-queue byte counters from hardware stats.
 
-        FBOSS exports per-queue buffer watermarks but no per-queue out_bytes,
-        while getHwPortStats() carries queueOutBytes_ keyed by queue id. Emit
-        the same keys the filters look up so they need not know the source.
-        Absent stats yield nothing, keeping "unexported" distinct from zero.
+        FBOSS keys the transmitted and discarded byte totals by queue ID.
+        Emit TAAC's existing counter keys for them, leaving absent stats missing
+        rather than substituting zero.
         """
         infos = [i for i in input.tx_queue_info_list if i.hostname == hostname]
         if not infos:
@@ -110,7 +109,12 @@ class QoSDscpTxQueueHealthCheck(
         synthesized: t.Dict[str, int] = {}
         for info in infos:
             stats = port_stats.get(info.interface)
-            queue_bytes = getattr(stats, "queueOutBytes_", None) if stats else None
+            field = (
+                "queueOutDiscardBytes_"
+                if info.key_desc == "hw_queue_out_discard_bytes"
+                else "queueOutBytes_"
+            )
+            queue_bytes = getattr(stats, field, None) if stats else None
             if not queue_bytes:
                 continue
             for desc in descs:

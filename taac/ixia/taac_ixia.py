@@ -2,7 +2,9 @@
 # pyre-unsafe
 import ipaddress
 import logging
+import math
 import os
+import re
 import threading
 import time
 import typing as t
@@ -399,7 +401,25 @@ class TaacIxia(Ixia, Thread, AbstractTrafficGenerator):
             if column in column_names:
                 raw = row[column]
                 stat[key] = float(t.cast(t.Any, raw)) if raw != "" else 0.0
+        if "Tx Frames" in column_names:
+            stat["tx_frames"] = TaacIxia._parse_tx_frames(row["Tx Frames"])
         return stat
+
+    @staticmethod
+    def _parse_tx_frames(raw: object) -> float | None:
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            return None
+        if isinstance(raw, str):
+            raw = raw.strip()
+            if "," in raw:
+                if not re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw):
+                    return None
+                raw = raw.replace(",", "")
+        try:
+            value = float(raw)
+        except (ValueError, OverflowError):
+            return None
+        return value if math.isfinite(value) else None
 
     def get_flow_packet_loss_statistics(self) -> t.List[t.Dict[str, object]]:
         """Return cumulative loss per tracked flow from "Flow Statistics".

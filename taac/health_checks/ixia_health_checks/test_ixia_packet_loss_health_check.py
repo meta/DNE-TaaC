@@ -412,6 +412,209 @@ class TestIxiaPacketLossRun(unittest.IsolatedAsyncioTestCase):
 
     @patch(
         "neteng.test_infra.dne.taac.health_checks.ixia_health_checks"
+        ".ixia_packet_loss_health_check.async_everpaste_str",
+        new_callable=AsyncMock,
+        return_value="https://everpaste.test",
+    )
+    async def test_positive_tx_frames_opt_in(self, mock_everpaste):
+        self.mock_ixia.has_traffic_items.return_value = True
+        self.mock_ixia.get_traffic_items.return_value = ["A", "B"]
+        self.mock_ixia.get_traffic_start_time.return_value = 0
+        input_data = hc_types.IxiaPacketLossHealthCheckIn(
+            thresholds=[hc_types.PacketLossThreshold(names=["A", "B"], str_value="0")],
+            sleep_time=0,
+        )
+        for tx_frames in [
+            None,
+            0,
+            -1,
+            "",
+            "123",
+            "bad",
+            True,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ]:
+            with self.subTest(tx_frames=tx_frames):
+                stats = [_make_stat("A"), _make_stat("B")]
+                stats[0]["tx_frames"] = 100
+                if tx_frames is not None:
+                    stats[1]["tx_frames"] = tx_frames
+                self.mock_ixia.get_latest_stats.return_value = stats
+                result = await self.health_check._run(
+                    self.mock_ixia, input_data, {"require_positive_tx_frames": True}
+                )
+                self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+                self.assertIn("B:", result.message)
+                self.assertIn("tx_frames", result.message)
+        self.assertEqual(
+            self.mock_ixia.get_latest_stats.call_args.kwargs.keys(), {"since_time"}
+        )
+        self.mock_ixia.clear_traffic_stats.assert_called()
+
+    @patch(
+        "neteng.test_infra.dne.taac.health_checks.ixia_health_checks"
+        ".ixia_packet_loss_health_check.async_everpaste_str",
+        new_callable=AsyncMock,
+        return_value="https://everpaste.test",
+    )
+    async def test_tx_gate_scope_and_default_compatibility(self, mock_everpaste):
+        self.mock_ixia.has_traffic_items.return_value = True
+        self.mock_ixia.get_traffic_items.return_value = ["A", "B", "OTHER"]
+        self.mock_ixia.get_traffic_start_time.return_value = 0
+        stats = [_make_stat("A"), _make_stat("B"), _make_stat("OTHER")]
+        stats[0]["tx_frames"] = 100
+        self.mock_ixia.get_latest_stats.return_value = stats
+        for names, params in [
+            (["A", "B"], {}),
+            (["A", "B"], {"require_positive_tx_frames": False}),
+            (["A"], {"require_positive_tx_frames": True}),
+            ([], {"require_positive_tx_frames": True}),
+            (
+                ["A", "B"],
+                {"require_positive_tx_frames": True, "skip_traffic_items": ["B"]},
+            ),
+        ]:
+            with self.subTest(names=names, params=params):
+                result = await self.health_check._run(
+                    self.mock_ixia,
+                    hc_types.IxiaPacketLossHealthCheckIn(
+                        thresholds=[
+                            hc_types.PacketLossThreshold(names=names, str_value="0")
+                        ],
+                        sleep_time=0,
+                    ),
+                    params,
+                )
+                self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS)
+        mock_everpaste.assert_not_awaited()
+
+    @patch(
+        "neteng.test_infra.dne.taac.health_checks.ixia_health_checks"
+        ".ixia_packet_loss_health_check.async_everpaste_str",
+        new_callable=AsyncMock,
+        return_value="https://everpaste.test",
+    )
+    async def test_tx_gate_checks_every_row_and_named_item(self, mock_everpaste):
+        self.mock_ixia.has_traffic_items.return_value = True
+        self.mock_ixia.get_traffic_items.return_value = ["A", "B"]
+        self.mock_ixia.get_traffic_start_time.return_value = 0
+        input_data = hc_types.IxiaPacketLossHealthCheckIn(
+            thresholds=[hc_types.PacketLossThreshold(names=["A", "B"], str_value="0")],
+            sleep_time=0,
+        )
+        for counts, expected_status, expected_message in [
+            ([("A", 1), ("B", 2)], hc_types.HealthCheckStatus.PASS, None),
+            ([("A", 1)], hc_types.HealthCheckStatus.FAIL, "missing=B"),
+            (
+                [("A", 1), ("B", 2), ("B", 0)],
+                hc_types.HealthCheckStatus.FAIL,
+                "tx_frames=0",
+            ),
+            ([], hc_types.HealthCheckStatus.FAIL, "missing=A"),
+        ]:
+            with self.subTest(counts=counts):
+                self.mock_ixia.get_latest_stats.return_value = [
+                    {**_make_stat(name), "tx_frames": count} for name, count in counts
+                ]
+                result = await self.health_check._run(
+                    self.mock_ixia, input_data, {"require_positive_tx_frames": True}
+                )
+                self.assertEqual(result.status, expected_status)
+                if expected_message:
+                    self.assertIn(expected_message, result.message)
+
+    @patch(
+        "neteng.test_infra.dne.taac.health_checks.ixia_health_checks"
+        ".ixia_packet_loss_health_check.async_everpaste_str",
+        new_callable=AsyncMock,
+        return_value="https://everpaste.test",
+    )
+    async def test_named_tx_gate_requires_finite_positive_expected_frame_loss(
+        self, mock_everpaste
+    ):
+        self.mock_ixia.has_traffic_items.return_value = True
+        self.mock_ixia.get_traffic_items.return_value = ["A"]
+        self.mock_ixia.get_traffic_start_time.return_value = 0
+        input_data = hc_types.IxiaPacketLossHealthCheckIn(
+            thresholds=[
+                hc_types.PacketLossThreshold(
+                    names=["A"],
+                    str_value="0",
+                    metric=hc_types.PacketLossMetric.FRAME_DELTA,
+                    expect_packet_loss=True,
+                )
+            ],
+            sleep_time=0,
+        )
+        for delta in (0, -1, float("nan"), float("inf"), 1):
+            with self.subTest(delta=delta):
+                self.mock_ixia.get_latest_stats.return_value = [
+                    {**_make_stat("A"), "tx_frames": 100, "frame_delta": delta}
+                ]
+                strict = await self.health_check._run(
+                    self.mock_ixia, input_data, {"require_positive_tx_frames": True}
+                )
+                legacy = await self.health_check._run(self.mock_ixia, input_data, {})
+                self.assertEqual(
+                    strict.status,
+                    hc_types.HealthCheckStatus.PASS
+                    if delta == 1
+                    else hc_types.HealthCheckStatus.FAIL,
+                )
+                self.assertEqual(
+                    legacy.status,
+                    hc_types.HealthCheckStatus.FAIL
+                    if delta == 0
+                    else hc_types.HealthCheckStatus.PASS,
+                )
+
+    def test_duplicate_thresholds_keep_positive_frame_delta_evidence(self) -> None:
+        drop = hc_types.PacketLossThreshold(
+            names=["A"],
+            str_value="0",
+            metric=hc_types.PacketLossMetric.FRAME_DELTA,
+            expect_packet_loss=True,
+        )
+        percent = hc_types.PacketLossThreshold(
+            names=["A"], str_value="0", metric=hc_types.PacketLossMetric.PERCENTAGE
+        )
+        for thresholds in ([drop, percent], [percent, drop]):
+            with self.subTest(thresholds=thresholds):
+                violations = self.health_check.verify_named_tx_evidence(
+                    [{**_make_stat("A"), "tx_frames": 100, "frame_delta": -1}],
+                    thresholds,
+                    set(),
+                )
+                (violation,) = violations
+                self.assertEqual(violation.name, "A")
+                self.assertEqual(violation.threshold, drop)
+                self.assertIn("frame_delta=-1", violation.str_value)
+
+    async def test_tx_gate_fails_instead_of_skipping_unavailable_evidence(self):
+        input_data = hc_types.IxiaPacketLossHealthCheckIn(
+            thresholds=[hc_types.PacketLossThreshold(names=["A"], str_value="0")],
+            sleep_time=0,
+        )
+        self.mock_ixia.get_traffic_items.return_value = []
+        for has_items in [False, True]:
+            with self.subTest(has_items=has_items):
+                self.mock_ixia.has_traffic_items.return_value = has_items
+                result = await self.health_check._run(
+                    self.mock_ixia, input_data, {"require_positive_tx_frames": True}
+                )
+                self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+                skipped = await self.health_check._run(
+                    self.mock_ixia,
+                    input_data,
+                    {"require_positive_tx_frames": True, "skip_traffic_items": ["A"]},
+                )
+                self.assertEqual(skipped.status, hc_types.HealthCheckStatus.SKIP)
+        self.mock_ixia.get_latest_stats.assert_not_called()
+
+    @patch(
+        "neteng.test_infra.dne.taac.health_checks.ixia_health_checks"
         ".ixia_packet_loss_health_check.asyncio.sleep",
         new_callable=AsyncMock,
     )

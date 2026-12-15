@@ -2664,6 +2664,153 @@ class EosCompilerLifecycleTaskTest(TestCase):
 
         get_driver.assert_not_awaited()
 
+    async def test_snapshot_removes_a_leftover_persistent_artifact(self) -> None:
+        """R345 nrqeb006: the Deploy EOS reload cleared everything the killed R344
+        run left except /mnt/flash/openr_config, and every later run refused."""
+        for kind_line in (
+            "taac-file-kind:file",
+            "taac-file-kind:symlink:"
+            + base64.b64encode(b"/tmp/stale").decode("ascii")
+            + ":0:0",
+        ):
+            with self.subTest(kind_line=kind_line):
+                driver = MagicMock()
+                driver.async_read_file = AsyncMock()
+                driver.async_execute_show_or_configure_cmd_on_shell = AsyncMock(
+                    side_effect=[
+                        f"switch#\n{kind_line}\nswitch#",
+                        "switch#",
+                        "switch#\ntaac-file-kind:absent\nswitch#",
+                    ]
+                )
+                logger = MagicMock()
+                shared_data: dict[object, object] = {}
+                task = EosCompilerLifecycleTask(
+                    hostname="dut.example.com",
+                    logger=logger,
+                    shared_data=shared_data,
+                )
+                params = _file_snapshot_params(
+                    "ns:openr_config", "/mnt/flash/openr_config"
+                )
+                params["preserve_symlink"] = True
+                params["remove_leftover"] = True
+
+                with patch(
+                    f"{_MODULE}.async_get_device_driver",
+                    AsyncMock(return_value=driver),
+                ):
+                    await task.run(params)
+
+                self.assertEqual(
+                    {
+                        "__eos_compiler_lifecycle__:routing_config_snapshot:ns:openr_config": {
+                            "exists": False,
+                            "content_base64": "",
+                        }
+                    },
+                    shared_data,
+                )
+                commands = [
+                    shell_call.args[0]
+                    for shell_call in driver.async_execute_show_or_configure_cmd_on_shell.await_args_list
+                ]
+                self.assertEqual(
+                    "bash sudo rm -f '/mnt/flash/openr_config' && sudo test ! -e "
+                    "'/mnt/flash/openr_config' && sudo test ! -L "
+                    "'/mnt/flash/openr_config'",
+                    commands[1],
+                )
+                self.assertIn(
+                    "Removing leftover /mnt/flash/openr_config from dut.example.com",
+                    logger.warning.call_args.args[0],
+                )
+                driver.async_read_file.assert_not_awaited()
+
+    async def test_snapshot_does_not_touch_an_absent_persistent_artifact(
+        self,
+    ) -> None:
+        driver = MagicMock()
+        driver.async_execute_show_or_configure_cmd_on_shell = AsyncMock(
+            return_value="switch#\ntaac-file-kind:absent\nswitch#"
+        )
+        logger = MagicMock()
+        shared_data: dict[object, object] = {}
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com",
+            logger=logger,
+            shared_data=shared_data,
+        )
+        params = _file_snapshot_params("ns:openr_config", "/mnt/flash/openr_config")
+        params["remove_leftover"] = True
+
+        with patch(
+            f"{_MODULE}.async_get_device_driver",
+            AsyncMock(return_value=driver),
+        ):
+            await task.run(params)
+
+        self.assertEqual(
+            [{"exists": False, "content_base64": ""}], list(shared_data.values())
+        )
+        driver.async_execute_show_or_configure_cmd_on_shell.assert_awaited_once()
+        logger.warning.assert_not_called()
+
+    async def test_snapshot_refuses_a_persistent_artifact_it_cannot_remove(
+        self,
+    ) -> None:
+        driver = MagicMock()
+        driver.async_execute_show_or_configure_cmd_on_shell = AsyncMock(
+            side_effect=[
+                "switch#\ntaac-file-kind:file\nswitch#",
+                "rm: cannot remove '/mnt/flash/openr_config': Read-only file system",
+                "switch#\ntaac-file-kind:file\nswitch#",
+            ]
+        )
+        shared_data: dict[object, object] = {}
+        task = EosCompilerLifecycleTask(
+            hostname="dut.example.com",
+            logger=MagicMock(),
+            shared_data=shared_data,
+        )
+        params = _file_snapshot_params("ns:openr_config", "/mnt/flash/openr_config")
+        params["remove_leftover"] = True
+
+        with patch(
+            f"{_MODULE}.async_get_device_driver",
+            AsyncMock(return_value=driver),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "could not remove leftover /mnt/flash/openr_config on dut.example.com",
+            ):
+                await task.run(params)
+
+        self.assertEqual({}, shared_data)
+
+    async def test_invalid_remove_leftover_flags_are_rejected(self) -> None:
+        for flags, message in (
+            ({"remove_leftover": "yes"}, "remove_leftover must be a bool"),
+            (
+                {"require_absent": True, "remove_leftover": True},
+                "require_absent and remove_leftover are exclusive",
+            ),
+        ):
+            with self.subTest(flags=flags):
+                params = {**_routing_config_params("routing_config_snapshot"), **flags}
+                task = EosCompilerLifecycleTask(
+                    hostname="dut.example.com",
+                    logger=MagicMock(),
+                    shared_data={},
+                )
+                get_driver = AsyncMock()
+
+                with patch(f"{_MODULE}.async_get_device_driver", get_driver):
+                    with self.assertRaisesRegex(ValueError, message):
+                        await task.run(params)
+
+                get_driver.assert_not_awaited()
+
     async def test_routing_config_snapshot_reports_transport_failure(self) -> None:
         driver = MagicMock()
         driver.async_read_file = AsyncMock(

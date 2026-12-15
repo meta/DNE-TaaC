@@ -180,21 +180,23 @@ _EBB_STATE_GUARD_FILES = (
     ("peer_input_base64", "/tmp/peers.b64"),
     ("peer_input_json", "/tmp/experiment_peers.json"),
 )
-# EBB full-scale teardown deletes the Open/R config setup installs.
+# EBB full-scale teardown deletes the Open/R config setup installs. The link is
+# snapshotted first so that a live leftover refuses before the flash file is removed.
 _EBB_FULL_SCALE_STATE_GUARD_FILES = (
-    ("openr_config", "/mnt/flash/openr_config"),
     ("openr_config_link", "/etc/openr_config"),
+    ("openr_config", "/mnt/flash/openr_config"),
 )
 # Full-scale setup creates these and `_teardown_cleanup_task` deletes them, so a
-# DUT at its baseline never has them.
-_EBB_FULL_SCALE_SETUP_ARTIFACTS = frozenset(
+# DUT at its baseline never has them. A reload clears all but the flash file, so
+# any other one means the leftover run's runtime state is still live.
+_EBB_FULL_SCALE_LIVE_SETUP_ARTIFACTS = frozenset(
     {
         "/tmp/peers.b64",
         "/tmp/experiment_peers.json",
-        "/mnt/flash/openr_config",
         "/etc/openr_config",
     }
 )
+_EBB_FULL_SCALE_PERSISTENT_SETUP_ARTIFACTS = frozenset({"/mnt/flash/openr_config"})
 # Snapshot and exactly restore the Open/R binary persistent store.
 _EBB_FULL_SCALE_OPENR_STATE_GUARD_FILES: tuple[tuple[str, str], ...] = (
     *_EBB_FULL_SCALE_STATE_GUARD_FILES,
@@ -6609,6 +6611,7 @@ def _ebb_device_state_guard_tasks(
     symlink_aware_files: t.Sequence[tuple[str, str]] = (),
     scoped_config: EbbScopedRoutingConfigParams | None = None,
     setup_artifacts: t.AbstractSet[str] = frozenset(),
+    removable_artifacts: t.AbstractSet[str] = frozenset(),
     stopped_file_writers: t.Mapping[str, str] | None = None,
 ) -> tuple[list[t.Any], list[t.Any]]:
     component_operation_id = f"{operation_namespace}:routing_component"
@@ -6655,6 +6658,11 @@ def _ebb_device_state_guard_tasks(
                     else {}
                 ),
                 **({"require_absent": True} if destination in setup_artifacts else {}),
+                **(
+                    {"remove_leftover": True}
+                    if destination in removable_artifacts
+                    else {}
+                ),
             )
             for operation_id, destination, preserve_symlink in guarded_files
         ),
@@ -6781,7 +6789,8 @@ def _ebb_full_scale_state_guard_tasks(
             else _EBB_FULL_SCALE_STATE_GUARD_FILES
         ),
         scoped_config=scoped_config,
-        setup_artifacts=_EBB_FULL_SCALE_SETUP_ARTIFACTS,
+        setup_artifacts=_EBB_FULL_SCALE_LIVE_SETUP_ARTIFACTS,
+        removable_artifacts=_EBB_FULL_SCALE_PERSISTENT_SETUP_ARTIFACTS,
         stopped_file_writers=(
             _EBB_FULL_SCALE_OPENR_STOPPED_FILE_WRITERS
             if guard_openr_persistent_store

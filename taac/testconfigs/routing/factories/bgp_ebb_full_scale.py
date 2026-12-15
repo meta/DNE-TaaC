@@ -170,15 +170,10 @@ _UG_2_7_2_EBGP_POOLS = (
     rf"^{_TC7_SHARED_EBGP_RUNTIME_POOL_V4}$",
     rf"^{_TC7_SHARED_EBGP_RUNTIME_POOL_V6}$",
 )
-_FY26_DRAIN_PNH_REASON = (
-    "its Open/R PNH readiness check is passed no range inventory, so it runs on "
-    "the runtime's FY26 defaults rather than the resolved injection"
-)
 # Playbooks whose contract still pins FY26 geometry outside this factory. They
 # build only at EBB_FY26_SCALE until that pin moves; selecting one at another
 # scale fails with the reason rather than emitting FY26 numbers.
 _FY26_ONLY_PLAYBOOKS: t.Mapping[str, str] = {
-    "bgp_ebb_plane_drain_undrain_playbook": _FY26_DRAIN_PNH_REASON,
     **dict.fromkeys(
         _TC7_PLAYBOOK_NAMES,
         "the UG 2.7 runtime steps pin the FY26 two-port 1,272-session contract",
@@ -1170,15 +1165,27 @@ def _ebb_ibgp_capture_interfaces(bound: BoundTopology) -> tuple[str, ...]:
     return interfaces
 
 
-def _ebb_fauu_capture_kwargs(
-    bound: BoundTopology, scale: EbbScaleProfile
+def _ebb_ibgp_capture_kwargs(
+    bound: BoundTopology, scale: EbbScaleProfile, *, stage: str
 ) -> dict[str, t.Any]:
     interfaces = _ebb_ibgp_capture_interfaces(bound)
     if scale != EBB_FY26_SCALE:
         return {"tcp_dump_capture_interfaces_ibgp": interfaces}
     if len(interfaces) != 1:
-        raise ValueError("FY26 FAUU capture requires exactly one bound iBGP link")
+        raise ValueError(f"FY26 {stage} capture requires exactly one bound iBGP link")
     return {"tcp_dump_capture_interface_ibgp": interfaces[0]}
+
+
+def _ebb_fauu_capture_kwargs(
+    bound: BoundTopology, scale: EbbScaleProfile
+) -> dict[str, t.Any]:
+    return _ebb_ibgp_capture_kwargs(bound, scale, stage="FAUU")
+
+
+def _ebb_plane_capture_kwargs(
+    bound: BoundTopology, scale: EbbScaleProfile
+) -> dict[str, t.Any]:
+    return _ebb_ibgp_capture_kwargs(bound, scale, stage="plane")
 
 
 def _observe_only_cpu_rss_periodic_tasks(playbook: Playbook) -> Playbook:
@@ -1603,7 +1610,16 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             profile=profile,
             precheck_thresholds=full_scale_precheck_thresholds,
             tcp_dump_capture_interface_ebgp=ixia_interface_mimic_ebgp,
-            tcp_dump_capture_interface_ibgp=ixia_interface_mimic_ibgp,
+            **_ebb_plane_capture_kwargs(bound, scale),
+            # FY26's frozen readiness payload omits the optional range fields.
+            ibgp_pnh_start_ipv4s=None
+            if scale == EBB_FY26_SCALE
+            else ibgp_pnh_start_ipv4s,
+            ibgp_pnh_start_ipv6s=None
+            if scale == EBB_FY26_SCALE
+            else ibgp_pnh_start_ipv6s,
+            ibgp_pnh_count=None if scale == EBB_FY26_SCALE else openr_pnh_count,
+            ibgp_pnh_step=None if scale == EBB_FY26_SCALE else openr_pnh_step,
             bgp_mon_parent_network=bound_bgp_mon_network,
             quiescence_window_seconds=scale.drain_convergence_quiescence_seconds,
             characterization=OBSERVE_ONLY_ON_DEVICE,

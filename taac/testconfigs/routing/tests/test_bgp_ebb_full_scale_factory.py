@@ -754,6 +754,11 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
             ),
             mock.patch.object(
                 factory,
+                "_ebb_plane_capture_kwargs",
+                return_value={"tcp_dump_capture_interface_ibgp": "Ethernet2"},
+            ),
+            mock.patch.object(
+                factory,
                 "_ebb_route_count_histogram_by_afi",
                 return_value={"ipv4": {}, "ipv6": {}},
             ),
@@ -853,6 +858,11 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
                     mock.patch.object(
                         factory,
                         "_ebb_fauu_capture_kwargs",
+                        return_value={"tcp_dump_capture_interface_ibgp": "Ethernet2"},
+                    ),
+                    mock.patch.object(
+                        factory,
+                        "_ebb_plane_capture_kwargs",
                         return_value={"tcp_dump_capture_interface_ibgp": "Ethernet2"},
                     ),
                     mock.patch.object(
@@ -2347,6 +2357,258 @@ class EbbFauuDualScaleFactoryTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "has no physical capture interface"):
             factory._ebb_fauu_capture_kwargs(damaged, EBB_FY27_SCALE)
+
+
+class EbbPlaneDualScaleFactoryTest(unittest.TestCase):
+    """CICD-EBB-14 accepts FY27 once it carries bound PNH ranges and both links.
+
+    The plane drain matches ``.*IBGP.*PLANE_.*`` across all four planes, and
+    FY27 binds planes 1-2 and 3-4 to two iBGP links. Capturing only the first
+    link would silently miss planes 3-4, so FY27 must resolve every bound
+    iBGP SOURCE interface with distinct per-link capture identities, while
+    FY26 keeps the legacy singular serialization byte-identically.
+    """
+
+    _PLAYBOOK = "bgp_ebb_plane_drain_undrain_playbook"
+    _UG_FOUR = [
+        "bgp_ebb_attribute_churn_playbook",
+        "bgp_ebb_fauu_drain_undrain_playbook",
+        "bgp_ebb_plane_drain_undrain_playbook",
+        "bgp_ebb_ibgp_route_oscillation_playbook",
+    ]
+
+    @staticmethod
+    def _config(
+        scale: EbbScaleProfile, playbooks: list[str] | None = None
+    ) -> taac_types.TestConfig:
+        return factory.create_bgp_ebb_full_scale_test_config(
+            NRQEB008_ASH6,
+            name=f"PLANE_{scale.name}",
+            playbooks_selected=playbooks or [EbbPlaneDualScaleFactoryTest._PLAYBOOK],
+            profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            enable_update_group=True,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            next_hops=EBB_NEXT_HOPS_IXIA03,
+            scale=scale,
+        )
+
+    def test_fy27_factory_threads_pnh_inventory_and_every_capture_link(self) -> None:
+        builder = factory.get_bgp_ebb_plane_drain_undrain_playbook
+        with mock.patch.object(factory, builder.__name__, wraps=builder) as wrapped:
+            config = self._config(EBB_FY27_SCALE)
+        (playbook,) = config.playbooks or []
+        self.assertEqual(self._PLAYBOOK, playbook.name)
+        expected_interfaces = tuple(port[0] for port in NRQEB008_ASH6.ixia_ports[1:3])
+        self.assertEqual(
+            expected_interfaces,
+            wrapped.call_args.kwargs["tcp_dump_capture_interfaces_ibgp"],
+        )
+        self.assertNotIn("tcp_dump_capture_interface_ibgp", wrapped.call_args.kwargs)
+        injected = EbbInjectionScaleReachesEveryPnhCheckTest._injection_task_params(
+            config
+        )
+        (pnh,) = EbbInjectionScaleReachesEveryPnhCheckTest._pnh_payloads(config)
+        self.assertEqual(100, pnh["count"])
+        self.assertEqual(2, pnh["step"])
+        self.assertEqual(injected["start_ipv4s"], pnh["start_ipv4s"])
+        self.assertEqual(injected["start_ipv6s"], pnh["start_ipv6s"])
+        steps = [step for stage in playbook.stages or [] for step in stage.steps or []]
+        captures = [
+            json.loads(json.loads(step.input_json)["task"]["params"]["json_params"])
+            for step in steps
+            if step.name == taac_types.StepName.RUN_TASK_STEP
+            and step.input_json is not None
+            and json.loads(step.input_json)["task"]["task_name"]
+            == "ixia_packet_capture"
+        ]
+        verifiers = [
+            json.loads(step.step_params.json_params)
+            for step in steps
+            if step.step_params is not None
+            and step.step_params.json_params is not None
+            and json.loads(step.step_params.json_params).get("custom_step_name")
+            == "verify_drain_convergence"
+            and json.loads(step.step_params.json_params)["use_pcap_analysis"]
+        ]
+        # eBGP start/stop/save x2 phases (6) + two iBGP links x3 modes x2 phases
+        # (12).
+        self.assertEqual(18, len(captures))
+        self.assertEqual(6, len(verifiers))
+        reports = [
+            payload
+            for step in steps
+            if (payload := _json_params(step.step_params)).get("custom_step_name")
+            == "generate_consolidated_convergence_report"
+        ]
+        self.assertEqual(
+            ["drain", "undrain"], [payload["phase"] for payload in reports]
+        )
+        for payload in reports:
+            phase = payload["phase"]
+            self.assertEqual(
+                {
+                    role: f"bgp_plane_{phase}_{role}.pcap"
+                    for role in ("ebgp", "ibgp_source_1", "ibgp_source_2")
+                },
+                payload["pcap_files"],
+            )
+        for phase in ("drain", "undrain"):
+            for index, interface in enumerate(expected_interfaces, start=1):
+                capture_id = f"plane_{phase}_ibgp_source_{index}"
+                matching = [p for p in captures if p["capture_id"] == capture_id]
+                self.assertEqual(
+                    ["start", "stop", "save"], [p["mode"] for p in matching]
+                )
+                self.assertEqual({interface}, {p["interface"] for p in matching})
+                self.assertIn(
+                    f"bgp_{capture_id}.pcap", [p["pcap_filename"] for p in verifiers]
+                )
+        counter = [
+            json.loads(step.step_params.json_params)
+            for stage in playbook.stages or []
+            for step in stage.steps or []
+            if step.step_params is not None
+            and step.step_params.json_params is not None
+            and json.loads(step.step_params.json_params).get("custom_step_name")
+            == "verify_drain_convergence"
+            and not json.loads(step.step_params.json_params).get(
+                "use_pcap_analysis", False
+            )
+        ]
+        self.assertEqual(["drain", "undrain"], [p["phase"] for p in counter])
+        for payload in counter:
+            self.assertEqual(20, payload["quiescence_window_seconds"])
+            self.assertEqual(600, payload["max_convergence_time_seconds"])
+            self.assertEqual(5, payload["poll_interval_seconds"])
+
+    def test_fy26_factory_passes_only_legacy_capture_and_omits_pnh_fields(self) -> None:
+        builder = factory.get_bgp_ebb_plane_drain_undrain_playbook
+        with mock.patch.object(factory, builder.__name__, wraps=builder) as wrapped:
+            config = self._config(EBB_FY26_SCALE)
+        kwargs = wrapped.call_args.kwargs
+        self.assertEqual(
+            NRQEB008_ASH6.ixia_ports[1][0], kwargs["tcp_dump_capture_interface_ibgp"]
+        )
+        self.assertNotIn("tcp_dump_capture_interfaces_ibgp", kwargs)
+        self.assertIsNone(kwargs["ibgp_pnh_start_ipv4s"])
+        self.assertIsNone(kwargs["ibgp_pnh_start_ipv6s"])
+        self.assertIsNone(kwargs["ibgp_pnh_count"])
+        self.assertIsNone(kwargs["ibgp_pnh_step"])
+        self.assertEqual(
+            [], EbbInjectionScaleReachesEveryPnhCheckTest._pnh_payloads(config)
+        )
+        (playbook,) = config.playbooks or []
+        steps = [step for stage in playbook.stages or [] for step in stage.steps or []]
+        capture_ids = {
+            json.loads(json.loads(step.input_json)["task"]["params"]["json_params"])[
+                "capture_id"
+            ]
+            for step in steps
+            if step.name == taac_types.StepName.RUN_TASK_STEP
+            and step.input_json is not None
+            and json.loads(step.input_json)["task"]["task_name"]
+            == "ixia_packet_capture"
+        }
+        self.assertIn("plane_drain_ibgp_source", capture_ids)
+        self.assertIn("plane_undrain_ibgp_source", capture_ids)
+        self.assertNotIn("plane_drain_ibgp_source_1", capture_ids)
+
+    def test_plane_capture_kwargs_follow_bound_port_mapping(self) -> None:
+        port_map = factory.ebb_port_map(EBB_FY27_SCALE)
+        port_map["ibgp"], port_map["ibgp_b"] = port_map["ibgp_b"], port_map["ibgp"]
+        bound = ebb_topology(
+            scale=EBB_FY27_SCALE, openr_mode=OpenRMode.NONE
+        ).bind_to_inventory(
+            NRQEB008_ASH6,
+            port_map=port_map,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            peer_groups=EBB_PEER_GROUPS,
+            as_numbers=EBB_AS_NUMBERS,
+        )
+        self.assertEqual(
+            {
+                "tcp_dump_capture_interfaces_ibgp": factory._ebb_ibgp_capture_interfaces(
+                    bound
+                )
+            },
+            factory._ebb_plane_capture_kwargs(bound, EBB_FY27_SCALE),
+        )
+        self.assertEqual(
+            tuple(port[0] for port in NRQEB008_ASH6.ixia_ports[1:3]),
+            factory._ebb_plane_capture_kwargs(bound, EBB_FY27_SCALE)[
+                "tcp_dump_capture_interfaces_ibgp"
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "exactly one bound iBGP link"):
+            factory._ebb_plane_capture_kwargs(bound, EBB_FY26_SCALE)
+
+    def test_fy27_unscheduled_equivalent_keeps_all_four_ug_cases(self) -> None:
+        """Preserve all four UG selections and topology-resolved PNH readiness."""
+        config = self._config(EBB_FY27_SCALE, playbooks=list(self._UG_FOUR))
+        self.assertEqual(
+            self._UG_FOUR, [playbook.name for playbook in config.playbooks or []]
+        )
+        self.assertEqual(
+            self._UG_FOUR,
+            [
+                playbook.name
+                for playbook in cicd_ebb_int_tc.NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG.playbooks
+                or []
+            ],
+        )
+        injected = EbbInjectionScaleReachesEveryPnhCheckTest._injection_task_params(
+            config
+        )
+        for playbook in config.playbooks or []:
+            if playbook.name != self._PLAYBOOK:
+                continue
+            payloads = [
+                json.loads(check.check_params.json_params or "{}")
+                for check in playbook.prechecks or []
+                if check.check_id == "startup_ibgp_pnh_verification"
+                and check.check_params is not None
+            ]
+            self.assertEqual(1, len(payloads))
+            self.assertEqual(injected["start_ipv4s"], payloads[0]["start_ipv4s"])
+            self.assertEqual(injected["start_ipv6s"], payloads[0]["start_ipv6s"])
+            self.assertEqual(100, payloads[0]["count"])
+            self.assertEqual(2, payloads[0]["step"])
+
+    def test_plane_singleton_plural_preserves_legacy_capture_payloads(self) -> None:
+        builder = factory.get_bgp_ebb_plane_drain_undrain_playbook
+        with mock.patch.object(factory, builder.__name__, wraps=builder) as wrapped:
+            self._config(EBB_FY26_SCALE)
+        kwargs = dict(wrapped.call_args.kwargs)
+        interface = kwargs.pop("tcp_dump_capture_interface_ibgp")
+        singular = builder(**kwargs, tcp_dump_capture_interface_ibgp=interface)
+        plural = builder(**kwargs, tcp_dump_capture_interfaces_ibgp=(interface,))
+
+        def captures(playbook):
+            return [
+                json.loads(json.loads(step.input_json)["task"]["params"]["json_params"])
+                for stage in playbook.stages or []
+                for step in stage.steps or []
+                if step.name == taac_types.StepName.RUN_TASK_STEP
+                and step.input_json is not None
+                and json.loads(step.input_json)["task"]["task_name"]
+                == "ixia_packet_capture"
+            ]
+
+        self.assertTrue(captures(singular))
+        self.assertEqual(captures(singular), captures(plural))
+        for invalid in (("",), (interface, interface)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                builder(**kwargs, tcp_dump_capture_interfaces_ibgp=invalid)
+
+    def test_plane_rejects_dual_capture_inputs(self) -> None:
+        with self.assertRaisesRegex(ValueError, "not both"):
+            factory.get_bgp_ebb_plane_drain_undrain_playbook(
+                device_name="dut.example.com",
+                peergroup_ibgp_v6="IBGP_V6",
+                peergroup_ibgp_v4="IBGP_V4",
+                tcp_dump_capture_interface_ibgp="Ethernet1",
+                tcp_dump_capture_interfaces_ibgp=("Ethernet1", "Ethernet2"),
+            )
 
 
 class EbbFy27AttributeChurnFactoryTest(unittest.TestCase):

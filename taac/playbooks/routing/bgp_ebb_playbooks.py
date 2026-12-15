@@ -2212,6 +2212,11 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
     precheck_convergence: PrecheckConvergenceBudget = (
         DEFAULT_PRECHECK_CONVERGENCE_BUDGET
     ),
+    tcp_dump_capture_interfaces_ibgp: t.Sequence[str] | None = None,
+    ibgp_pnh_start_ipv4s: t.Sequence[str] | None = None,
+    ibgp_pnh_start_ipv6s: t.Sequence[str] | None = None,
+    ibgp_pnh_count: int | None = None,
+    ibgp_pnh_step: int | None = None,
 ) -> Playbook:
     """
     Build CICD-EBB-14: Plane drain and undrain.
@@ -2239,6 +2244,11 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
         soak_time_seconds: Soak time in seconds (default: 1200)
         quiescence_window_seconds: Counter-based convergence poll stability
             floor in seconds (default: 30s)
+        tcp_dump_capture_interfaces_ibgp: All iBGP capture interfaces; one preserves legacy capture identities, multiple use ordered suffixes. Mutually exclusive with the singular input.
+        ibgp_pnh_start_ipv4s: Optional topology-resolved IPv4 PNH range starts.
+        ibgp_pnh_start_ipv6s: Optional topology-resolved IPv6 PNH range starts.
+        ibgp_pnh_count: Optional PNH count per range.
+        ibgp_pnh_step: Optional PNH address stride.
 
     Returns:
         Playbook configured for BGP plane drain/undrain testing
@@ -2258,6 +2268,10 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
                 parent_network=bgp_mon_parent_network,
             ),
             check_ibgp_pnh=(profile == BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R),
+            ibgp_pnh_start_ipv4s=_optional_pnh_route_starts(ibgp_pnh_start_ipv4s),
+            ibgp_pnh_start_ipv6s=_optional_pnh_route_starts(ibgp_pnh_start_ipv6s),
+            ibgp_pnh_count=ibgp_pnh_count,
+            ibgp_pnh_step=ibgp_pnh_step,
             cpu_characterization=cpu_characterization,
             rss_delta=rss_delta,
             precheck_convergence=precheck_convergence,
@@ -2282,6 +2296,7 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
                     prefix_pool_regex=prefix_pool_regex,
                     tcp_dump_capture_interface_ebgp=tcp_dump_capture_interface_ebgp,
                     tcp_dump_capture_interface_ibgp=tcp_dump_capture_interface_ibgp,
+                    tcp_dump_capture_interfaces_ibgp=tcp_dump_capture_interfaces_ibgp,
                     soak_time_seconds=soak_time_seconds,
                     quiescence_window_seconds=quiescence_window_seconds,
                 )

@@ -7,6 +7,8 @@ used in TAAC test playbooks.
 """
 
 import asyncio
+import csv
+import io
 import ipaddress
 import itertools
 import json
@@ -6044,6 +6046,48 @@ def create_interface_flap_step(
         step_params=params,
         description=description,
         id=step_id,
+    )
+
+
+def create_continuous_interface_flap_step(
+    interface_flap_method: int,
+    duration_s: int,
+    down_hold_s: int = 30,
+    up_hold_s: int = 10,
+    up_timeout_s: int = 300,
+    poll_interval_s: float = 1,
+    jq_params: t.Optional[t.Dict[str, str]] = None,
+    transform_params: t.Optional[t.Dict[str, t.Any]] = None,
+    description: t.Optional[str] = None,
+) -> Step:
+    """Create a step that flaps interfaces back to back for `duration_s`.
+
+    Each iteration disables the interfaces, holds them down for `down_hold_s`,
+    enables them and records how long every interface takes to read UP
+    (polled every `poll_interval_s`), then holds for `up_hold_s`. The step
+    fails as soon as an interface does not go down, or is not UP within
+    `up_timeout_s`. Per-interface link-up statistics and a per-iteration CSV
+    are logged at the end, including when the step fails.
+    """
+    params = Params(
+        json_params=json.dumps(
+            {
+                "enable": True,
+                "interface_flap_method": interface_flap_method,
+                "continuous_flap_duration_s": duration_s,
+                "down_hold_s": down_hold_s,
+                "up_hold_s": up_hold_s,
+                "up_timeout_s": up_timeout_s,
+                "poll_interval_s": poll_interval_s,
+            }
+        ),
+        jq_params=jq_params,
+        transform_params=transform_params,
+    )
+    return Step(
+        name=StepName.INTERFACE_FLAP_STEP,
+        step_params=params,
+        description=description,
     )
 
 
@@ -12952,12 +12996,31 @@ _EOS_INTERFACE_FLAP_METHODS: t.FrozenSet[taac_types.InterfaceFlapMethod] = froze
 )
 
 
+def _percentile(sorted_values: t.Sequence[float], percent: float) -> float:
+    """Nearest-rank percentile of an ascending, non-empty sequence."""
+    rank = max(1, math.ceil(percent / 100 * len(sorted_values)))
+    return sorted_values[rank - 1]
+
+
+def _format_link_up_iteration(iteration: int, up_times: t.Dict[str, float]) -> str:
+    seconds = sorted(up_times.values())
+    slowest = max(up_times, key=lambda name: up_times[name])
+    return (
+        f"Iteration {iteration}: {len(seconds)} links UP {seconds[-1]:.1f}s after "
+        f"enable (min {seconds[0]:.1f}s, median {_percentile(seconds, 50):.1f}s, "
+        f"slowest {slowest})"
+    )
+
+
 class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
     STEP_NAME = taac_types.StepName.INTERFACE_FLAP_STEP
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._port_id_cache: t.Optional[t.Dict[str, int]] = None
+        # Set by the continuous flap to collect when each interface's enable
+        # was applied; None otherwise.
+        self._enable_issue_times: t.Optional[t.Dict[str, float]] = None
 
     async def run(
         self,
@@ -12993,6 +13056,11 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
             interface_flap_method = (
                 taac_types.InterfaceFlapMethod.SSH_PORT_STATE_CHANGE
             )
+        if params.get("continuous_flap_duration_s"):
+            await self._async_continuous_flap(
+                device_name, interfaces, interface_flap_method, params
+            )
+            return
         await self.async_flap_interfaces(
             device_name,
             interfaces,
@@ -13049,6 +13117,173 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
         self.logger.info(
             f"Successfully {action} interfaces {interface_names} via {interface_flap_method.name}"
         )
+
+    async def _async_continuous_flap(
+        self,
+        hostname: str,
+        interfaces: t.List[str],
+        interface_flap_method: taac_types.InterfaceFlapMethod,
+        params: t.Dict[str, t.Any],
+    ) -> None:
+        """Flap `interfaces` back to back until the duration runs out.
+
+        Every iteration disables the links, holds them down, enables them and
+        times each link until it is UP again. A new iteration starts only
+        while time remains, so the run can overshoot by one iteration.
+        """
+        duration_s = params["continuous_flap_duration_s"]
+        down_hold_s = params.get("down_hold_s", 30)
+        up_hold_s = params.get("up_hold_s", 10)
+        deadline = time.monotonic() + duration_s
+        results: t.List[t.Dict[str, float]] = []
+        links_disabled = False
+        try:
+            while time.monotonic() < deadline:
+                iteration = len(results) + 1
+                links_disabled = True
+                await self.async_flap_interfaces(
+                    hostname, interfaces, interface_flap_method, False, False
+                )
+                await asyncio.sleep(down_hold_s)
+                await self._async_assert_links_down(interfaces, iteration)
+                issued_at = await self._async_enable_and_note_issue_times(
+                    hostname, interfaces, interface_flap_method
+                )
+                links_disabled = False
+                up_times = await self._async_time_links_up(
+                    interfaces,
+                    issued_at,
+                    iteration,
+                    params.get("up_timeout_s", 300),
+                    params.get("poll_interval_s", 1),
+                )
+                results.append(up_times)
+                self.logger.info(_format_link_up_iteration(iteration, up_times))
+                await asyncio.sleep(up_hold_s)
+        finally:
+            if links_disabled:
+                await self._async_restore_links(
+                    hostname, interfaces, interface_flap_method
+                )
+            await self._async_report_link_up_times(results)
+
+    async def _async_restore_links(
+        self,
+        hostname: str,
+        interfaces: t.List[str],
+        interface_flap_method: taac_types.InterfaceFlapMethod,
+    ) -> None:
+        """Re-enable links the flap left disabled when it stopped early."""
+        self.logger.warning(
+            f"Continuous flap stopped with links disabled; re-enabling {interfaces}"
+        )
+        try:
+            await self.async_flap_interfaces(
+                hostname, interfaces, interface_flap_method, True, False
+            )
+        except Exception as e:
+            # Must not replace the error that stopped the flap.
+            self.logger.error(f"Failed to re-enable {interfaces} on {hostname}: {e}")
+
+    async def _async_enable_and_note_issue_times(
+        self,
+        hostname: str,
+        interfaces: t.List[str],
+        interface_flap_method: taac_types.InterfaceFlapMethod,
+    ) -> t.Dict[str, float]:
+        """Enable `interfaces` and return when each enable was applied.
+
+        Thrift writes are paced in batches, so each interface is stamped when
+        its batch returns. Paths that apply the whole set at once (SSH, EOS
+        CLI) stamp every interface when the command returns.
+        """
+        issued_at: t.Dict[str, float] = {}
+        self._enable_issue_times = issued_at
+        try:
+            await self.async_flap_interfaces(
+                hostname, interfaces, interface_flap_method, True, False
+            )
+        finally:
+            self._enable_issue_times = None
+        done = time.monotonic()
+        for name in interfaces:
+            issued_at.setdefault(name, done)
+        return issued_at
+
+    async def _async_assert_links_down(
+        self, interfaces: t.List[str], iteration: int
+    ) -> None:
+        status = await self.driver.async_get_interfaces_status(
+            interfaces, skip_logging=True
+        )
+        still_up = sorted(name for name, is_up in status.items() if is_up)
+        if still_up:
+            raise RuntimeError(
+                f"Iteration {iteration}: {still_up} on {self.device.name} stayed "
+                "UP after being disabled"
+            )
+
+    async def _async_time_links_up(
+        self,
+        interfaces: t.List[str],
+        issued_at: t.Dict[str, float],
+        iteration: int,
+        up_timeout_s: float,
+        poll_interval_s: float,
+    ) -> t.Dict[str, float]:
+        """Seconds from each interface's enable until it first reads UP."""
+        start = min(issued_at.values())
+        pending = set(interfaces)
+        up_times: t.Dict[str, float] = {}
+        while True:
+            try:
+                status = await self.driver.async_get_interfaces_status(
+                    sorted(pending), skip_logging=True
+                )
+            except Exception as e:
+                # A missed poll only coarsens the timing; the timeout still bounds it.
+                self.logger.warning(f"Iteration {iteration}: link poll failed: {e}")
+                status = {}
+            now = time.monotonic()
+            for name, is_up in status.items():
+                if is_up and name in pending:
+                    up_times[name] = max(0.0, now - issued_at[name])
+                    pending.discard(name)
+            if not pending:
+                return up_times
+            if now - start >= up_timeout_s:
+                raise RuntimeError(
+                    f"Iteration {iteration}: {sorted(pending)} on {self.device.name} "
+                    f"not UP {up_timeout_s}s after being enabled"
+                )
+            await asyncio.sleep(poll_interval_s)
+
+    async def _async_report_link_up_times(
+        self, results: t.List[t.Dict[str, float]]
+    ) -> None:
+        if not results:
+            return
+        per_interface: t.Dict[str, t.List[float]] = defaultdict(list)
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["iteration", "interface", "seconds_to_up"])
+        for iteration, up_times in enumerate(results, start=1):
+            for name, seconds in sorted(up_times.items()):
+                per_interface[name].append(seconds)
+                writer.writerow([iteration, name, f"{seconds:.1f}"])
+        url = await async_everpaste_str(buffer.getvalue())
+        lines = [
+            f"Link-up times on {self.device.name} over {len(results)} flap "
+            f"iterations (CSV: {url})",
+            f"{'interface':<24}{'min':>8}{'median':>8}{'p99':>8}{'max':>8}",
+        ]
+        for name in sorted(per_interface):
+            seconds = sorted(per_interface[name])
+            lines.append(
+                f"{name:<24}{seconds[0]:>8.1f}{_percentile(seconds, 50):>8.1f}"
+                f"{_percentile(seconds, 99):>8.1f}{seconds[-1]:>8.1f}"
+            )
+        self.logger.info("\n".join(lines))
 
     async def _dispatch_flap(
         self,
@@ -13183,6 +13418,10 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
                     [self.driver.async_set_port_state(pid, enable) for pid in batch],
                     sequential,
                 )
+                if enable and self._enable_issue_times is not None:
+                    applied_at = time.monotonic()
+                    for name in interface_names[start : start + _SET_PORT_STATE_BATCH]:
+                        self._enable_issue_times.setdefault(name, applied_at)
                 if start + _SET_PORT_STATE_BATCH < len(port_ids):
                     await asyncio.sleep(_SET_PORT_STATE_BATCH_DELAY_S)
             return True

@@ -203,7 +203,8 @@ def gen_snake_test_config(
     frame_size_settings: t.Optional[ixia_types.FrameSize] = None,
     playbooks_to_skip: t.Optional[t.List[str]] = None,
     include_link_flap_longevity: bool = False,
-    link_flap_longevity_iterations: int = 33,
+    link_flap_longevity_duration_s: int = 3 * 3600,
+    link_flap_longevity_up_timeout_s: int = 300,
     link_flap_longevity_disable_delay_s: int = 30,
     link_flap_longevity_enable_delay_s: int = 20,
     link_flap_longevity_soak_s: int = 3600,
@@ -313,10 +314,10 @@ def gen_snake_test_config(
                 used to select DUT-local endpoints in a cross-device snake.
             include_link_flap_longevity: When True, include the long
                 link-flap longevity playbook variant.
-            link_flap_longevity_iterations / _disable_delay_s /
-                _enable_delay_s / _soak_s / _interface_slice: Tuning
-                knobs for that playbook (33 cycles over all interfaces,
-                1-hour soak). ``_interface_slice`` is a positional slice
+            link_flap_longevity_duration_s / _up_timeout_s / _soak_s /
+                _interface_slice: Tuning knobs for that playbook (3 hours of
+                back-to-back flaps, each link-up timed and required within
+                ``_up_timeout_s``, then a 1-hour soak). ``_interface_slice`` is a positional slice
                 expression (e.g. ``":3"`` = first 3 interfaces) to flap a
                 subset; ``None`` flaps all. ``_disable_delay_s`` /
                 ``_enable_delay_s`` also set the per-interface spacing of
@@ -482,7 +483,8 @@ def gen_snake_test_config(
         iteration,
         playbooks_to_skip,
         include_link_flap_longevity,
-        link_flap_longevity_iterations=link_flap_longevity_iterations,
+        link_flap_longevity_duration_s=link_flap_longevity_duration_s,
+        link_flap_longevity_up_timeout_s=link_flap_longevity_up_timeout_s,
         link_flap_longevity_disable_delay_s=link_flap_longevity_disable_delay_s,
         link_flap_longevity_enable_delay_s=link_flap_longevity_enable_delay_s,
         link_flap_longevity_soak_s=link_flap_longevity_soak_s,
@@ -590,7 +592,8 @@ def gen_eos_snake_test_config(
     agent_recovery_wait_s: int = 120,
     reload_recovery_wait_s: int = 300,
     include_link_flap_longevity: bool = False,
-    link_flap_longevity_iterations: int = 33,
+    link_flap_longevity_duration_s: int = 3 * 3600,
+    link_flap_longevity_up_timeout_s: int = 300,
     link_flap_longevity_soak_s: int = 3600,
     tx_disable_via_cmis: bool = False,
     include_ptp: bool = True,
@@ -625,7 +628,8 @@ def gen_eos_snake_test_config(
             agent restart/crash or a reload, once the snake has relinked and
             IXIA has resent NDP and cleared its stats, before the postchecks.
         include_link_flap_longevity: Add the link-flap longevity playbook
-            (``link_flap_longevity_iterations`` cycles, then a soak).
+            (``link_flap_longevity_duration_s`` of back-to-back shut/no-shut
+            cycles with every link-up timed, then a soak).
         tx_disable_via_cmis: Disable transmitters through the CMIS Tx Disable
             register instead of `transceiver transmitter disabled`, which EOS
             refuses for non-coherent optics such as FR4.
@@ -660,7 +664,8 @@ def gen_eos_snake_test_config(
         agent_recovery_wait_s=agent_recovery_wait_s,
         reload_recovery_wait_s=reload_recovery_wait_s,
         include_link_flap_longevity=include_link_flap_longevity,
-        link_flap_longevity_iterations=link_flap_longevity_iterations,
+        link_flap_longevity_duration_s=link_flap_longevity_duration_s,
+        link_flap_longevity_up_timeout_s=link_flap_longevity_up_timeout_s,
         link_flap_longevity_soak_s=link_flap_longevity_soak_s,
         tx_disable_via_cmis=tx_disable_via_cmis,
     )
@@ -859,6 +864,7 @@ MINIPACK3_STANDALONE_TEST_CONFIG_ZR4_800G = gen_snake_test_config(
     iteration=10,
     include_link_flap_longevity=True,
     link_flap_longevity_enable_delay_s=300,
+    link_flap_longevity_up_timeout_s=600,
 )
 
 KODIAK3_STANDALONE_TEST_CONFIG_100G = gen_snake_test_config(
@@ -987,6 +993,7 @@ KODIAK3_STANDALONE_TEST_CONFIG_ZR4_800G = gen_snake_test_config(
     iteration=10,
     include_link_flap_longevity=True,
     link_flap_longevity_enable_delay_s=300,
+    link_flap_longevity_up_timeout_s=600,
 )
 
 
@@ -1135,6 +1142,7 @@ ICEPACK_STANDALONE_TEST_CONFIG_FR4_800G = gen_snake_test_config(
     iteration=10,
     include_link_flap_longevity=True,
     link_flap_longevity_enable_delay_s=300,
+    link_flap_longevity_up_timeout_s=600,
 )
 
 

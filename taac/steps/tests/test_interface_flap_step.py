@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # pyre-unsafe
+import asyncio
 import json
 import time
 import unittest
@@ -11,9 +12,11 @@ from taac.constants import (  # oss-rewrite (force ShipIt re-export to taac.* ro
 )
 from taac.libs.parameter_evaluator import ParameterEvaluator
 from taac.steps.step_definitions import (
+    create_continuous_interface_flap_step,
     create_interface_flap_step,
     InterfaceFlapStep,
 )
+from taac.test_as_a_config import types as taac_types
 from taac.test_as_a_config.thrift_types import (
     BaseInput,
     InterfaceFlapMethod,
@@ -644,3 +647,146 @@ class InterfaceFlapThriftRateLimitTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(await self.step.flap_with_thrift(["eth1/1/1"], True, False))
         self.driver.async_get_all_interfaces_info.assert_awaited_once()
+
+
+class _FakeClock:
+    """Monotonic clock that only moves when the step sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class ContinuousInterfaceFlapTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        device = MagicMock(spec=TestDevice)
+        device.name = "test_device"
+        self.flap_step = InterfaceFlapStep(
+            name="test_continuous_flap",
+            device=device,
+            topology=MagicMock(spec=TestTopology),
+            test_case_results=[],
+            test_config=MagicMock(spec=TestConfig),
+            test_case_name="test_case",
+            test_case_start_time=time.time(),
+            parameter_evaluator=MagicMock(spec=ParameterEvaluator),
+            step=MagicMock(spec=Step),
+        )
+        self.driver = AsyncMock()
+        self.flap = AsyncMock()
+        self.flap_step.async_flap_interfaces = self.flap
+        self.clock = _FakeClock()
+        for target, replacement in (
+            (
+                f"{BASE_PATH}.async_get_device_driver",
+                AsyncMock(return_value=self.driver),
+            ),
+            (f"{BASE_PATH}.time.monotonic", self.clock.monotonic),
+            (f"{BASE_PATH}.asyncio.sleep", self.clock.sleep),
+        ):
+            patcher = patch(target, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        everpaste = patch(
+            f"{BASE_PATH}.async_everpaste_str",
+            new_callable=AsyncMock,
+            return_value="https://everpaste/csv",
+        )
+        self.everpaste = everpaste.start()
+        self.addCleanup(everpaste.stop)
+
+    def _params(self, duration_s: int) -> dict:
+        step_params = create_continuous_interface_flap_step(
+            interface_flap_method=InterfaceFlapMethod.THRIFT_PORT_STATE_CHANGE,
+            duration_s=duration_s,
+        ).step_params
+        assert step_params is not None and step_params.json_params is not None
+        params = json.loads(step_params.json_params)
+        params["interfaces"] = _make_test_interfaces(["eth1/1/1", "eth1/2/1"])
+        return params
+
+    async def test_times_each_link_up_after_enable(self) -> None:
+        self.driver.async_get_interfaces_status.side_effect = [
+            {"eth1/1/1": False, "eth1/2/1": False},
+            {"eth1/1/1": True, "eth1/2/1": False},
+            {"eth1/2/1": True},
+        ]
+        # One iteration: 30s down + 1s poll + 10s up hold overruns 35s.
+        await self.flap_step.run(taac_types.BaseInput(), self._params(duration_s=35))
+        self.assertEqual(
+            [c.args[3] for c in self.flap.await_args_list],
+            [False, True],
+        )
+        csv_text = self.everpaste.await_args_list[-1].args[0]
+        self.assertIn("1,eth1/1/1,0.0", csv_text)
+        self.assertIn("1,eth1/2/1,1.0", csv_text)
+
+    async def test_fails_when_a_link_is_not_up_in_time(self) -> None:
+        self.driver.async_get_interfaces_status.return_value = {
+            "eth1/1/1": False,
+            "eth1/2/1": False,
+        }
+        with self.assertRaisesRegex(RuntimeError, "not UP 300s after being enabled"):
+            await self.flap_step.run(
+                taac_types.BaseInput(), self._params(duration_s=3600)
+            )
+
+    async def test_reenables_and_fails_when_a_link_stays_up(self) -> None:
+        self.driver.async_get_interfaces_status.return_value = {
+            "eth1/1/1": True,
+            "eth1/2/1": False,
+        }
+        with self.assertRaisesRegex(RuntimeError, "stayed UP after being disabled"):
+            await self.flap_step.run(
+                taac_types.BaseInput(), self._params(duration_s=3600)
+            )
+        self.assertEqual(
+            [c.args[3] for c in self.flap.await_args_list],
+            [False, True],
+        )
+
+    async def test_keeps_flapping_until_the_duration_runs_out(self) -> None:
+        def status(interfaces, skip_logging=False):
+            # Down while disabled, UP on the first poll after the enable.
+            enabled = self.flap.await_args_list[-1].args[3]
+            return {name: enabled for name in interfaces}
+
+        self.driver.async_get_interfaces_status.side_effect = status
+        # Each iteration takes 40s (30s down + 10s up hold), so 100s runs three.
+        await self.flap_step.run(taac_types.BaseInput(), self._params(duration_s=100))
+        self.assertEqual(self.flap.await_count, 6)
+        self.assertIn("3,eth1/2/1,0.0", self.everpaste.await_args_list[-1].args[0])
+
+    async def test_stamps_each_thrift_batch_when_it_is_applied(self) -> None:
+        names = [f"eth1/{i}/1" for i in range(1, 11)]
+        self.flap_step.driver = self.driver
+        self.driver.async_get_all_interfaces_info.return_value = {
+            name: MagicMock(port_id=i) for i, name in enumerate(names)
+        }
+        issued_at: dict[str, float] = {}
+        self.flap_step._enable_issue_times = issued_at
+        await self.flap_step.flap_with_thrift(names, enable=True, sequential=False)
+        # Batches of four, 0.5s apart.
+        self.assertEqual(
+            [issued_at[name] for name in names],
+            [0.0] * 4 + [0.5] * 4 + [1.0] * 2,
+        )
+
+    async def test_reenables_links_when_stopped_while_they_are_down(self) -> None:
+        async def cancel_during_down_hold(seconds: float) -> None:
+            raise asyncio.CancelledError
+
+        with patch(f"{BASE_PATH}.asyncio.sleep", cancel_during_down_hold):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.flap_step.run(
+                    taac_types.BaseInput(), self._params(duration_s=3600)
+                )
+        self.assertEqual(
+            [c.args[3] for c in self.flap.await_args_list],
+            [False, True],
+        )

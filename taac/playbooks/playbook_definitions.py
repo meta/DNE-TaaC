@@ -147,6 +147,7 @@ from taac.steps.step_definitions import (
     create_ecmp_member_static_route_step,
     create_fpf_rapid_flap_step_lldp,
     create_hardware_capacity_delta_step,
+    create_continuous_interface_flap_step,
     create_interface_flap_step,
     create_ixia_all_gateway_resolution_step,
     create_ixia_api_step,
@@ -17407,7 +17408,10 @@ def gen_snake_playbooks(
     iteration: int,
     playbooks_to_skip: t.Optional[t.List[str]] = None,
     include_link_flap_longevity: bool = False,
-    link_flap_longevity_iterations: int = 33,
+    link_flap_longevity_duration_s: int = 3 * 3600,
+    link_flap_longevity_down_hold_s: int = 30,
+    link_flap_longevity_up_hold_s: int = 10,
+    link_flap_longevity_up_timeout_s: int = 300,
     link_flap_longevity_disable_delay_s: int = 30,
     # Links take up to ~15s to relink after an admin enable; 20s keeps the
     # single-shot port-state and LLDP postchecks from racing the recovery.
@@ -18072,29 +18076,24 @@ def gen_snake_playbooks(
                 name="test_snake_link_flap_with_longevity",
                 prechecks=_prechecks,
                 stages=[
-                    # Stage 1: Flap links repeatedly. Each cycle takes
-                    # ~(disable_delay + enable_delay) s; total ~= iterations x that.
-                    # Defaults (33 iters, 30s/10s) => ~22 min over all interfaces.
+                    # Stage 1: flap back to back for the whole duration, timing
+                    # every link's recovery after each enable.
                     create_steps_stage(
                         steps=[
-                            create_interface_flap_step(
-                                enable=False,
+                            create_continuous_interface_flap_step(
                                 interface_flap_method=1,
-                                delay=link_flap_longevity_disable_delay_s,
+                                duration_s=link_flap_longevity_duration_s,
+                                down_hold_s=link_flap_longevity_down_hold_s,
+                                up_hold_s=link_flap_longevity_up_hold_s,
+                                up_timeout_s=link_flap_longevity_up_timeout_s,
                                 jq_params={"interfaces": f'."{hostname}".interfaces'},
                                 transform_params=_flap_transform_params,
-                                description=f"Sequentially disable {_flap_scope_desc}",
-                            ),
-                            create_interface_flap_step(
-                                enable=True,
-                                interface_flap_method=1,
-                                delay=link_flap_longevity_enable_delay_s,
-                                jq_params={"interfaces": f'."{hostname}".interfaces'},
-                                transform_params=_flap_transform_params,
-                                description=f"Sequentially enable {_flap_scope_desc}",
+                                description=(
+                                    f"Flap {_flap_scope_desc} continuously and "
+                                    "time each link-up"
+                                ),
                             ),
                         ],
-                        iteration=link_flap_longevity_iterations,
                     ),
                     # Stage 2: Validate links are UP and LLDP is correct
                     create_steps_stage(
@@ -18393,7 +18392,9 @@ def gen_eos_snake_playbooks(
     agent_recovery_wait_s: int = SNAKE_AGENT_LLDP_SETTLE_S,
     reload_recovery_wait_s: int = 300,
     include_link_flap_longevity: bool = False,
-    link_flap_longevity_iterations: int = 33,
+    link_flap_longevity_duration_s: int = 3 * 3600,
+    link_flap_longevity_up_hold_s: int = 10,
+    link_flap_longevity_up_timeout_s: int = 300,
     link_flap_longevity_soak_s: int = 3600,
     tx_disable_via_cmis: bool = False,
 ) -> t.List[taac_types.Playbook]:
@@ -18613,10 +18614,19 @@ def gen_eos_snake_playbooks(
                 stages=[
                     create_steps_stage(
                         steps=[
-                            _flap(False, "Shut all snake interfaces"),
-                            _flap(True, "No-shut all snake interfaces"),
+                            create_continuous_interface_flap_step(
+                                interface_flap_method=EOS_SNAKE_FLAP_METHOD,
+                                duration_s=link_flap_longevity_duration_s,
+                                down_hold_s=disable_delay_s,
+                                up_hold_s=link_flap_longevity_up_hold_s,
+                                up_timeout_s=link_flap_longevity_up_timeout_s,
+                                jq_params=interfaces_jq,
+                                description=(
+                                    "Shut and no-shut all snake interfaces "
+                                    "continuously and time each link-up"
+                                ),
+                            ),
                         ],
-                        iteration=link_flap_longevity_iterations,
                     ),
                     create_steps_stage(
                         steps=[

@@ -1431,6 +1431,20 @@ class TestSetupOrchestrator:
         try:
             ixia_cleaned_before_release = await self._close_ixia_lifecycle()
         except (Exception, asyncio.CancelledError) as error:
+            if (
+                not TAAC_OSS
+                and not self._skip_testbed_isolation
+                and self.test_bed_chunker is not None
+            ):
+                try:
+                    await asyncio.wait_for(
+                        self.test_bed_chunker.async_restore_test_bed_connectivity(),
+                        600.0,
+                    )
+                except (Exception, asyncio.CancelledError) as restore_error:
+                    error.add_note(
+                        f"Test bed connectivity restore failed: {type(restore_error).__name__}: {restore_error}"
+                    )
             if not TAAC_OSS:
                 try:
                     await asyncio.wait_for(

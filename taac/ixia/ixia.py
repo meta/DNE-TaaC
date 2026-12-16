@@ -1416,11 +1416,8 @@ class _StatisticsEpoch:
     ) -> None:  # noqa: C901
         reported = body.get("url")
         state = body.get("state")
-        if (
-            selected
-            and type(reported) is str
-            and reported == ""
-            and state in ("SUCCESS", "EXCEPTION")
+        if reported == "" and (
+            state == "SUCCESS" or (selected and state == "EXCEPTION")
         ):
             if state == "EXCEPTION":
                 self._fail_completed_snapshot(url, body)

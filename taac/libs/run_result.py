@@ -48,6 +48,7 @@ def build_run_result(
     sections: t.Sequence[trr_types.SectionResult],
     investigation_artifacts: t.Sequence[trr_types.InvestigationArtifact] = (),
     artifacts: t.Sequence[trr_types.RunArtifact] = (),
+    fboss_stacks: t.Sequence[trr_types.FbossStackRecord] = (),
     error_message: t.Optional[str] = None,
     log_file: t.Optional[str] = None,
 ) -> trr_types.RunResult:
@@ -63,6 +64,7 @@ def build_run_result(
         sections=list(sections),
         investigation_artifacts=list(investigation_artifacts),
         artifacts=list(artifacts),
+        fboss_stacks=list(fboss_stacks),
         error_message=error_message,
         log_file=log_file,
     )

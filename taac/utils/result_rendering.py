@@ -373,6 +373,18 @@ def _failing_check_lines(
     return lines
 
 
+def fboss_stack_lines(stacks: t.Sequence[trr_types.FbossStackRecord]) -> list[str]:
+    lines = []
+    for stack in stacks:
+        lines.append(f"{stack.hostname}: {stack.summary}")
+        if stack.requested:
+            lines.append(f"  requested: {', '.join(stack.requested)}")
+        lines.extend(
+            f"  running: {name}:{uuid}" for name, uuid in sorted(stack.running.items())
+        )
+    return lines
+
+
 def format_run_report(run_result: trr_types.RunResult) -> str:
     """Render a RunResult as verbosely as the run itself logged it.
 
@@ -389,6 +401,8 @@ def format_run_report(run_result: trr_types.RunResult) -> str:
     ]
     if run_result.error_message:
         lines.append(f"Error: {_collapse_and_truncate(run_result.error_message)}")
+    if run_result.fboss_stacks:
+        lines.extend(["", "FBOSS STACKS", *fboss_stack_lines(run_result.fboss_stacks)])
     if run_result.sections:
         lines.extend(["", "EXECUTION SECTIONS", section_table(run_result.sections)])
     investigation_summary = investigation_artifacts_section(

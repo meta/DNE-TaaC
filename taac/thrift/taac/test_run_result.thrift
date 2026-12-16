@@ -106,6 +106,18 @@ struct RunArtifact {
   3: optional string description;
 }
 
+// What setup did to one device's FBOSS forwarding stack.
+struct FbossStackRecord {
+  1: string hostname;
+  // The tool that installed the stack, empty when setup left it alone.
+  2: string updater;
+  // The requested fbpkg pins, tags resolved to UUIDs.
+  3: list<string> requested;
+  // Package name to the UUID the device runs after setup.
+  4: map<string, string> running;
+  5: string summary;
+}
+
 struct RunResult {
   // The tictaac CLI ships as an fbpkg independently of whatever deserializes
   // this, so producer and consumer can be arbitrarily far apart in version.
@@ -128,4 +140,5 @@ struct RunResult {
   11: optional string log_file;
   12: list<InvestigationArtifact> investigation_artifacts;
   13: list<RunArtifact> artifacts;
+  14: list<FbossStackRecord> fboss_stacks;
 }

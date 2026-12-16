@@ -16,8 +16,12 @@ from taac.ixia.taac_ixia import (
 
 def _create_taac_ixia():
     """Create a TaacIxia with mocked session/logger and an empty stat view cache."""
-    with patch.object(TaacIxia, "__init__", lambda self: None):
-        ixia = TaacIxia()
+    with patch("neteng.test_infra.dne.taac.ixia.ixia.ConfigeratorClient"):
+        ixia = TaacIxia(
+            session_id=17,
+            chassis_ip="test-ixia.invalid",
+            logger=MagicMock(),
+        )
     ixia.logger = MagicMock()
     ixia.session = MagicMock()
     ixia.ixnetwork = MagicMock()

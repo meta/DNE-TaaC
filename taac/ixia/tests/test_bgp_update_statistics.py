@@ -1,7 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import threading
+import typing as t
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from neteng.test_infra.dne.taac.ixia.ixia import _filter_bgp_stats_by_port, Ixia
@@ -32,9 +34,15 @@ class _View:
 
 
 def _make_ixia() -> Ixia:
-    ixia = Ixia.__new__(Ixia)
+    with patch("neteng.test_infra.dne.taac.ixia.ixia.ConfigeratorClient"):
+        ixia = Ixia(session_id=17, chassis_ip="test-ixia.invalid")
     ixia.logger = MagicMock()
     ixia._snapshot_lock = threading.RLock()
+    transport = SimpleNamespace(request=MagicMock())
+    connection = SimpleNamespace(_session=transport)
+    ixia.session = t.cast(
+        t.Any, SimpleNamespace(TestPlatform=SimpleNamespace(_connection=connection))
+    )
     ixia.ixnetwork = MagicMock()
     ixia.is_uhd_chassis = False
     ixia.get_port_identifier = MagicMock(return_value="1/1")

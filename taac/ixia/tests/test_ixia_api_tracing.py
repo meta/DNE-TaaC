@@ -80,8 +80,8 @@ class TracingTestBase(unittest.TestCase):
         self.trace_path = Path(tmpdir.name) / "trace.jsonl"
         self.setup_slice_path = build_slice_path(self.trace_path, 0, "setup")
 
-        with patch.object(Ixia, "__init__", lambda self: None):
-            self.ixia = Ixia()
+        with patch("neteng.test_infra.dne.taac.ixia.ixia.ConfigeratorClient"):
+            self.ixia = Ixia(session_id=17, chassis_ip="test-ixia.invalid")
         self.ixia.logger = logging.getLogger(__name__)
         self.ixia._request_deadline_state = threading.local()
         self.ixia._request_deadline_wrapper_lock = threading.Lock()

@@ -27,6 +27,7 @@ from taac.ixia.abstract_traffic_generator import (
 )
 from taac.ixia.ixia import (  # oss-rewrite (force ShipIt re-export to taac.* root)
     Ixia,
+    IxiaLifecycleClosedError,
     IxiaOperationTimeoutError,
     IxiaSetupError,
 )
@@ -114,6 +115,7 @@ class TaacIxia(Ixia, Thread, AbstractTrafficGenerator):
         self.test_case_uuid: t.Optional[str] = None
         self.paused = False
         self._in_flight = False
+        self._sampler_stop = threading.Event()
         self._traffic_preparation_pending = False
         self._deferred_traffic_generation_complete = False
         self._traffic_start_pending = False
@@ -185,7 +187,7 @@ class TaacIxia(Ixia, Thread, AbstractTrafficGenerator):
         # Slow path: serialize first-time construction PER view_name, so a
         # construction of view A does NOT block a construction of view B.
         construction_lock = self._get_stat_view_construction_lock(view_name)
-        with construction_lock:
+        with self._lifecycle_access(), construction_lock:
             # Re-check under the per-view lock to avoid two threads racing past
             # the index-lock fast path and both constructing the same view.
             with self._stat_view_index_lock:
@@ -233,13 +235,17 @@ class TaacIxia(Ixia, Thread, AbstractTrafficGenerator):
             sample_time (int): Time interval between samples.
         """
 
-        while self.capturing:
+        while self.capturing and not self._sampler_stop.is_set():
             try:
                 if not self.paused:
                     self._in_flight = True
                     timestamp = int(time.time())
                     uuid = none_throws(self.test_case_uuid)
-                    with self.stat_view_snapshot():
+                    with (
+                        self.request_deadline(600, "IXIA statistics sampler"),
+                        self._lifecycle_access(),
+                        self.stat_view_snapshot(),
+                    ):
                         # Capture traffic rate statistics
                         self._capture_traffic_rate_stats(
                             self.traffic_item_view_assistant, uuid, timestamp
@@ -252,9 +258,12 @@ class TaacIxia(Ixia, Thread, AbstractTrafficGenerator):
                         self._capture_ptp_drill_down_stats(
                             self.ptp_drill_down_view_assistant, uuid, timestamp
                         )
+            except IxiaLifecycleClosedError:
+                self.capturing = False
+                self._sampler_stop.set()
             finally:
                 self._in_flight = False
-            time.sleep(sample_time)
+            self._sampler_stop.wait(sample_time)
 
     def _capture_traffic_rate_stats(
         self,
@@ -712,6 +721,9 @@ class TaacIxia(Ixia, Thread, AbstractTrafficGenerator):
             )
 
     def run(self):
+        if self._sampler_stop.is_set():
+            self.capturing = False
+            return
         # sample_time=0 disables the background periodic sampler entirely.
         # Foreground HC stat reads (get_latest_stats) still work via the
         # fallback direct-snapshot path; only the continuous Scuba-logging
@@ -2455,3 +2467,8 @@ class TaacIxia(Ixia, Thread, AbstractTrafficGenerator):
         self.log_to_scuba_ixia_packet_loss(none_throws(self.test_case_uuid))
         self.enable_traffic(traffic_regexes, enable=False)
         self.rotate_api_trace_phase(TEARDOWN_PHASE)
+
+    def _begin_lifecycle_teardown(self, timeout_seconds: float = 30.0) -> float:
+        self._sampler_stop.set()
+        self.capturing = False
+        return super()._begin_lifecycle_teardown(timeout_seconds)

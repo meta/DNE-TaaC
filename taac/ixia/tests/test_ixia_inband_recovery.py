@@ -90,9 +90,9 @@ class _RecoveryTestBase(unittest.TestCase):
         attempts_remaining: int = 3,
         session_id: int | None = 108,
     ) -> Ixia:
-        """Build an Ixia with __init__ bypassed; only recovery state set."""
-        with patch.object(Ixia, "__init__", lambda self: None):
-            ix = Ixia()
+        """Build an Ixia with real lifecycle state and mocked recovery providers."""
+        with patch("neteng.test_infra.dne.taac.ixia.ixia.ConfigeratorClient"):
+            ix = Ixia(session_id=session_id or 108, chassis_ip="test-ixia.invalid")
         ix.logger = MagicMock()
         ix.ixia_recovery = SimpleNamespace(enabled=enabled, cooldown_minutes=30)
         ix._ixia_recovery_attempts_remaining = attempts_remaining

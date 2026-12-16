@@ -2,6 +2,7 @@
 
 # pyre-strict
 
+import json
 import logging
 import threading
 import time
@@ -10,6 +11,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from ixnetwork_restpy.connection import AsyncOperation, Connection
+from ixnetwork_restpy.errors import BadRequestError
 from taac.ixia.ixia import (
     Ixia,
     IxiaOperationStateError,
@@ -19,6 +22,7 @@ from taac.ixia.ixia import (
     IxnIxNetworkError,
     UhdIxNetworkError,
 )
+from requests import Response
 from requests.exceptions import ConnectionError as RequestsConnectionError, ReadTimeout
 
 
@@ -41,6 +45,19 @@ class _CountingTransport:
         with self._counter_lock:
             self.request_writes += 1
             self._request = request
+
+
+class _BoundedApplyClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
 
 
 class ApplyChangesTimeoutTest(unittest.TestCase):
@@ -81,6 +98,221 @@ class ApplyChangesTimeoutTest(unittest.TestCase):
         timeout = t.cast(float, kwargs["timeout"])
         time.sleep(timeout)
         raise TimeoutError("server did not reply")
+
+    def _use_offline_restpy_connection(self) -> None:
+        connection = Connection.__new__(Connection)
+        connection._hostname = "ixia.invalid"
+        connection._scheme = "https"
+        connection._rest_port = 443
+        connection._url_prefix = None
+        connection._platform = "linux"
+        connection._headers = {}
+        connection._verify_cert = False
+        connection._trace = Connection.TRACE_NONE
+        connection._async_operation = AsyncOperation()
+        connection._session = self.transport
+        self.ixia.session.TestPlatform._connection = connection
+        self.topology.ApplyOnTheFly.side_effect = lambda: connection._execute(
+            "/api/v1/sessions/17/ixnetwork/globals/topology/operations/applyonthefly",
+            {},
+        )
+
+    @staticmethod
+    def _response(status: int, payload: object) -> Response:
+        response = Response()
+        response.status_code = status
+        response._content = json.dumps(payload).encode()
+        return response
+
+    def test_apply_once_fences_vendor_exception_without_abort_or_repost(self) -> None:
+        self._use_offline_restpy_connection()
+        self.request.side_effect = [
+            self._response(
+                202,
+                {
+                    "url": "/api/v1/sessions/17/ixnetwork/globals/topology/operations/applyonthefly/1",
+                    "state": "EXCEPTION",
+                    "message": "Action ApplyChanges timed out, no updates received in the last 60 seconds.",
+                },
+            ),
+            self._response(200, []),
+        ]
+        with self.assertRaisesRegex(BadRequestError, "ApplyChanges timed out"):
+            self.ixia.apply_changes_once(5.0)
+
+        post_calls = [
+            call
+            for call in self.request.call_args_list
+            if (call.args[0] if call.args else call.kwargs["method"]) == "POST"
+        ]
+        self.assertEqual(1, len(post_calls))
+        self.assertTrue(self.ixia.session_quarantined)
+        with self.assertRaises(IxiaSessionQuarantinedError):
+            self.ixia.apply_changes_once(5.0)
+        self.topology.ApplyOnTheFly.assert_called_once_with()
+        self.topology.AbortApplyOnTheFly.assert_not_called()
+
+    def test_apply_once_stops_restpy_409_and_redirect_replays(self) -> None:
+        for status in (409, 307):
+            with self.subTest(status=status):
+                self.setUp()
+                self._use_offline_restpy_connection()
+                response = self._response(status, {})
+                response.headers["location"] = "/different-host-or-path"
+                self.request.side_effect = [response, self._response(204, None)]
+                with self.assertRaisesRegex(IxiaOperationStateError, f"HTTP {status}"):
+                    self.ixia.apply_changes_once(5.0)
+                self.request.assert_called_once()
+                self.assertFalse(self.request.call_args.kwargs["allow_redirects"])
+                self.assertTrue(self.ixia.session_quarantined)
+                self.topology.AbortApplyOnTheFly.assert_not_called()
+
+    def test_apply_once_can_complete_without_quarantining(self) -> None:
+        self._use_offline_restpy_connection()
+        self.request.return_value = self._response(200, {"state": "SUCCESS"})
+        self.ixia.apply_changes_once(5.0)
+        self.request.assert_called_once()
+        self.assertFalse(self.ixia.session_quarantined)
+        self.topology.AbortApplyOnTheFly.assert_not_called()
+
+    def test_guarded_worker_blocks_other_transports_and_survives_late_success(
+        self,
+    ) -> None:
+        entered = threading.Event()
+        finish = threading.Event()
+        failures: list[Exception] = []
+
+        def vendor_apply(*_args: object, **_kwargs: object) -> Response:
+            entered.set()
+            if not finish.wait(5.0):
+                raise AssertionError("test did not release fake vendor call")
+            return self._response(200, {"state": "SUCCESS"})
+
+        def run() -> None:
+            try:
+                self.ixia.apply_changes_once(10.0)
+            except Exception as error:
+                failures.append(error)
+
+        self._use_offline_restpy_connection()
+        self.request.side_effect = vendor_apply
+        with patch.object(self.ixia, "_connect") as connect:
+            worker = threading.Thread(target=run)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2.0))
+                with self.assertRaisesRegex(
+                    IxiaOperationStateError, "exclusive worker"
+                ):
+                    self.ixia.apply_changes_once(1.0)
+                with self.assertRaises(IxiaOperationStateError):
+                    self.transport.request("PATCH", "https://ixia.invalid/pool")
+                with self.assertRaises(IxiaOperationStateError):
+                    self.ixia.connect()
+                with self.assertRaisesRegex(
+                    IxiaSessionQuarantinedError, "unfinished IXIA"
+                ):
+                    self.ixia.seal_lifecycle_for_teardown()
+                with self.assertRaises(IxiaSessionQuarantinedError):
+                    self.ixia.tear_down()
+                connect.assert_not_called()
+                self.request.assert_called_once()
+            finally:
+                finish.set()
+                worker.join(5.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(1, len(failures))
+        self.assertIsInstance(failures[0], IxiaSessionQuarantinedError)
+        self.assertTrue(self.ixia.session_quarantined)
+        with self.assertRaises(IxiaSessionQuarantinedError):
+            self.ixia.tear_down()
+
+    def test_vendor_timeout_blocks_removal_reconnect_and_direct_restpy_write(
+        self,
+    ) -> None:
+        self._use_offline_restpy_connection()
+        original = BadRequestError("Action ApplyChanges timed out", 400)
+        self.topology.ApplyOnTheFly.side_effect = original
+        with self.assertRaises(BadRequestError) as raised:
+            self.ixia.apply_changes_once(5.0)
+        self.assertIs(original, raised.exception)
+
+        session = self.ixia.session.Session
+        session.remove = MagicMock()
+        with patch.object(self.ixia, "_connect") as connect:
+            for call in (
+                self.ixia.tear_down,
+                self.ixia.connect,
+                self.ixia.seal_lifecycle_for_teardown,
+                self.ixia._attempt_inband_recovery,
+                lambda: self.transport.request("POST", "https://ixia.invalid/write"),
+            ):
+                with self.assertRaises(IxiaSessionQuarantinedError):
+                    call()
+            connect.assert_not_called()
+        session.remove.assert_not_called()
+        self.request.assert_not_called()
+        self.topology.AbortApplyOnTheFly.assert_not_called()
+
+    def test_successful_guarded_cleanup_allows_owned_removal_only(self) -> None:
+        self._use_offline_restpy_connection()
+        self.request.return_value = self._response(200, {"state": "SUCCESS"})
+        self.ixia.apply_changes_once(5.0)
+        self.assertTrue(self.ixia.seal_lifecycle_for_teardown())
+        self.ixia.session_id = 17
+        self.ixia.session_name = "offline-test"
+        self.ixia.session.Session.remove = lambda: self.transport.request(
+            "DELETE", "https://ixia.invalid/session"
+        )
+        self.ixia.tear_down()
+        self.assertTrue(self.ixia._teardown_complete)
+        with self.assertRaises(IxiaOperationStateError):
+            self.ixia.connect()
+        with self.assertRaises(IxiaOperationStateError):
+            self.ixia.apply_changes_once(1.0)
+        self.assertEqual(2, self.request.call_count)
+
+    def test_observed_apply_requires_terminal_state_not_a_void_sdk_return(self) -> None:
+        self._use_offline_restpy_connection()
+        on_post = MagicMock()
+        self.request.return_value = self._response(204, None)
+        with self.assertRaisesRegex(IxiaOperationStateError, "terminal SUCCESS"):
+            self.ixia.apply_changes_once(5.0, on_post=on_post)
+        on_post.assert_called_once_with()
+        self.request.assert_called_once()
+        self.assertTrue(self.ixia.session_quarantined)
+        self.topology.AbortApplyOnTheFly.assert_not_called()
+
+    def test_observed_apply_accepts_same_request_terminal_success(self) -> None:
+        self._use_offline_restpy_connection()
+        on_post = MagicMock()
+        self.request.return_value = self._response(
+            202, {"state": "SUCCESS", "url": "", "result": "kVoid"}
+        )
+        self.ixia.apply_changes_once(5.0, on_post=on_post)
+        on_post.assert_called_once_with()
+        self.request.assert_called_once()
+        self.assertFalse(self.ixia.session_quarantined)
+
+    def test_apply_without_notification_rejects_http200_pending(self) -> None:
+        self._use_offline_restpy_connection()
+        self.request.return_value = self._response(200, {"state": "IN_PROGRESS"})
+        with self.assertRaisesRegex(IxiaOperationStateError, "terminal SUCCESS"):
+            self.ixia.apply_changes_once(5.0)
+        self.request.assert_called_once()
+        self.assertTrue(self.ixia.session_quarantined)
+        self.topology.ApplyOnTheFly.assert_called_once_with()
+        self.topology.AbortApplyOnTheFly.assert_not_called()
+
+    def test_apply_without_notification_rejects_http200_exception(self) -> None:
+        self._use_offline_restpy_connection()
+        self.request.return_value = self._response(200, {"state": "EXCEPTION"})
+        with self.assertRaisesRegex(IxiaOperationStateError, "terminal SUCCESS"):
+            self.ixia.apply_changes_once(5.0)
+        self.request.assert_called_once()
+        self.assertTrue(self.ixia.session_quarantined)
+        self.topology.ApplyOnTheFly.assert_called_once_with()
+        self.topology.AbortApplyOnTheFly.assert_not_called()
 
     def test_success_applies_remaining_request_timeout(self) -> None:
         self.ixia.apply_changes_bounded(1.0)
@@ -872,3 +1104,321 @@ class ApplyChangesTimeoutTest(unittest.TestCase):
             self.ixia.apply_changes_bounded(0)
         with self.assertRaisesRegex(ValueError, "abort_timeout_seconds"):
             self.ixia.apply_changes_bounded(1.0, abort_timeout_seconds=0)
+
+    def _bounded_admission_fixture(self) -> SimpleNamespace:
+        self._use_offline_restpy_connection()
+        case = SimpleNamespace(
+            clock=_BoundedApplyClock(),
+            admissions=[],
+            rpc=[],
+            failure=None,
+            waiting=None,
+        )
+        clock = SimpleNamespace(
+            monotonic=case.clock.monotonic, sleep=case.clock.sleep, time=time.time
+        )
+        self.enterContext(patch("neteng.test_infra.dne.taac.ixia.ixia.time", clock))
+        connection = self.ixia.session.TestPlatform._connection
+        self.topology.AbortApplyOnTheFly.side_effect = lambda: connection._execute(
+            "/api/v1/sessions/17/ixnetwork/globals/topology/operations/abortapplyonthefly",
+            {},
+        )
+
+        def server(*args: t.Any, **kwargs: t.Any) -> Response:
+            state = self.ixia._request_deadline_state
+            case.rpc.append(
+                (
+                    args[0] if args else kwargs["method"],
+                    args[1] if len(args) > 1 else kwargs["url"],
+                    state.deadline,
+                    state.phase,
+                    kwargs["timeout"],
+                    t.cast(t.Any, self.ixia._bounded_apply_lock)._is_owned(),
+                )
+            )
+            if case.failure is not None and len(case.rpc) == 1:
+                case.clock.now += 0.1
+                raise case.failure
+            return self._response(204, None)
+
+        self.request.side_effect = server
+        return case
+
+    def _release_admission_holder(
+        self, release: threading.Event, holder: threading.Thread
+    ) -> None:
+        release.set()
+        holder.join(2.0)
+        self.assertFalse(holder.is_alive())
+
+    def _contend_bounded_admission(self, case: SimpleNamespace, elapsed: float) -> None:
+        entered, release = threading.Event(), threading.Event()
+        failures: list[Exception] = []
+
+        def hold() -> None:
+            with self.ixia._bounded_apply_lock:
+                entered.set()
+                if not release.wait(5.0):
+                    failures.append(AssertionError("admission holder not released"))
+
+        holder = threading.Thread(target=hold)
+        self.addCleanup(self._release_admission_holder, release, holder)
+        holder.start()
+        self.assertTrue(entered.wait(2.0))
+        acquire = self.ixia._acquire_mutation_lock
+
+        def debit(expiry: float | None) -> None:
+            case.admissions.append(
+                (expiry, getattr(self.ixia._request_deadline_state, "deadline", None))
+            )
+            case.clock.now += elapsed
+            if case.waiting is not None:
+                case.waiting()
+            self._release_admission_holder(release, holder)
+            self.assertEqual([], failures)
+            acquire(expiry)
+
+        self.enterContext(
+            patch.object(self.ixia, "_acquire_mutation_lock", side_effect=debit)
+        )
+
+    def _observe_bounded_admission(
+        self, timeout: float, **kwargs: t.Any
+    ) -> Exception | None:
+        try:
+            self.ixia.apply_changes_bounded(timeout, **kwargs)
+        except Exception as error:
+            return error
+        return None
+
+    def _assert_no_bounded_admission_rpc(self, case: SimpleNamespace) -> None:
+        self.topology.ApplyOnTheFly.assert_not_called()
+        self.topology.AbortApplyOnTheFly.assert_not_called()
+        self.request.assert_not_called()
+        self.assertEqual([], case.clock.sleeps)
+
+    def test_bounded_apply_admission_no_caller_starts_rpc_budget_after_real_lock_wait(
+        self,
+    ) -> None:
+        case = self._bounded_admission_fixture()
+        self._contend_bounded_admission(case, 2.0)
+        error = self._observe_bounded_admission(1.0)
+        with self.subTest(
+            verdict="original caller absent: separate finite30 SDK admission"
+        ):
+            self.assertEqual([(130.0, None)], case.admissions)
+        with self.subTest(
+            verdict="full one-second Apply RPC window follows completed admission"
+        ):
+            self.assertIsNone(error)
+            self.assertEqual(1, len(case.rpc))
+            self.assertEqual((103.0, "ApplyOnTheFly", 1.0, True), case.rpc[0][2:])
+            self.topology.ApplyOnTheFly.assert_called_once_with()
+        self.topology.AbortApplyOnTheFly.assert_not_called()
+        self.assertFalse(self.ixia.session_quarantined)
+        self.assertFalse(hasattr(self.ixia._request_deadline_state, "deadline"))
+        self.assertEqual([], case.clock.sleeps)
+
+    def test_bounded_apply_admission_original_caller_and_tighter_ceiling_are_not_renewed(
+        self,
+    ) -> None:
+        for caller, apply, expected in ((5.0, 1.0, 103.0), (2.5, 5.0, 102.5)):
+            with self.subTest(caller=caller, apply=apply):
+                self.setUp()
+                case = self._bounded_admission_fixture()
+                with self.ixia.request_deadline(caller, "Original Apply caller"):
+                    original = self.ixia._request_deadline_state.deadline
+                    self.ixia._request_deadline_state.request_ceiling = 0.25
+                    self._contend_bounded_admission(case, 2.0)
+                    error = self._observe_bounded_admission(apply)
+                    with self.subTest(
+                        verdict="admission debits original absolute caller, not new Apply allowance"
+                    ):
+                        self.assertEqual([(original, original)], case.admissions)
+                    with self.subTest(
+                        verdict="admitted Apply uses min(remaining original, unchanged RPC allowance)"
+                    ):
+                        self.assertIsNone(error)
+                        self.assertEqual(1, len(case.rpc))
+                        self.assertEqual(expected, case.rpc[0][2])
+                        self.assertEqual(0.25, case.rpc[0][4])
+                    self.assertEqual(
+                        original, self.ixia._request_deadline_state.deadline
+                    )
+                    self.assertEqual(
+                        0.25, self.ixia._request_deadline_state.request_ceiling
+                    )
+                    self.assertEqual(
+                        "Original Apply caller", self.ixia._request_deadline_state.phase
+                    )
+                self.topology.AbortApplyOnTheFly.assert_not_called()
+                self.assertFalse(self.ixia.session_quarantined)
+
+    def test_bounded_apply_admission_30s_fallback_rejects_late_no_caller_without_rpc(
+        self,
+    ) -> None:
+        case = self._bounded_admission_fixture()
+        self._contend_bounded_admission(case, 31.0)
+        error = self._observe_bounded_admission(60.0)
+        with self.subTest(
+            verdict="no caller uses existing30 admission policy, not Apply60"
+        ):
+            self.assertEqual([(130.0, None)], case.admissions)
+        with self.subTest(
+            verdict="expired admission is not an Apply timeout or abort attempt"
+        ):
+            self.assertIsInstance(error, IxiaOperationTimeoutError)
+            self.assertTrue(t.cast(IxiaOperationTimeoutError, error).deadline_expired)
+        with self.subTest(
+            verdict="no Apply, Abort, HTTP or backoff after admission failure"
+        ):
+            self._assert_no_bounded_admission_rpc(case)
+        self.assertFalse(self.ixia.session_quarantined)
+
+    def test_bounded_apply_admission_expired_original_caller_never_dispatches_or_aborts(
+        self,
+    ) -> None:
+        for contended in (False, True):
+            with self.subTest(contended=contended):
+                self.setUp()
+                case = self._bounded_admission_fixture()
+                with self.ixia.request_deadline(1.0, "Expired original Apply caller"):
+                    original = self.ixia._request_deadline_state.deadline
+                    if contended:
+                        self._contend_bounded_admission(case, 2.0)
+                    else:
+                        case.clock.now += 2.0
+                    error = self._observe_bounded_admission(5.0)
+                    self.assertEqual(
+                        original, self.ixia._request_deadline_state.deadline
+                    )
+                    self.assertIsInstance(error, IxiaOperationTimeoutError)
+                    with self.subTest(
+                        verdict="expired admission must not enter Apply or Abort"
+                    ):
+                        self._assert_no_bounded_admission_rpc(case)
+                    self.assertTrue(
+                        t.cast(IxiaOperationTimeoutError, error).deadline_expired
+                    )
+                self.assertFalse(self.ixia.session_quarantined)
+
+    def _bounded_admission_guard(self, case: SimpleNamespace, guard: str) -> None:
+        fence = self.ixia._lifecycle_fence
+        assert fence is not None
+        if guard == "hold":
+            self.ixia.retain_lifecycle("independent old bounded Apply hold")
+        elif guard == "native":
+            self.ixia.quarantine_scenario_nonblocking(
+                "native Apply admission uncertainty",
+                object(),
+                (),
+                case.clock.now + 60.0,
+            )
+        elif guard == "closing":
+            fence.begin_cleanup()
+        elif guard in ("worker", "fence-worker"):
+            entered, release = threading.Event(), threading.Event()
+            transaction = (
+                self.ixia.guarded_mutation_worker if guard == "worker" else fence.worker
+            )
+
+            def worker() -> None:
+                with transaction():
+                    entered.set()
+                    if not release.wait(5.0):
+                        raise AssertionError("mutation worker not released")
+
+            thread = threading.Thread(target=worker)
+            self.addCleanup(self._release_admission_holder, release, thread)
+            thread.start()
+            self.assertTrue(entered.wait(2.0))
+
+    def test_bounded_apply_admission_worker_native_hold_and_closing_guards_remain_authoritative(
+        self,
+    ) -> None:
+        for guard, late in (
+            ("worker", False),
+            ("hold", False),
+            ("native", False),
+            ("closing", False),
+            ("fence-worker", True),
+            ("hold", True),
+            ("native", True),
+            ("closing", True),
+        ):
+            with self.subTest(guard=guard, late=late):
+                self.setUp()
+                case = self._bounded_admission_fixture()
+                if late:
+                    case.waiting = (
+                        lambda case=case, guard=guard: self._bounded_admission_guard(
+                            case, guard
+                        )
+                    )
+                    self._contend_bounded_admission(case, 1.0)
+                else:
+                    self._bounded_admission_guard(case, guard)
+                error = self._observe_bounded_admission(5.0)
+                self.assertIsInstance(
+                    error, (IxiaSessionQuarantinedError, IxiaOperationStateError)
+                )
+                self._assert_no_bounded_admission_rpc(case)
+                if guard == "hold":
+                    fence = self.ixia._lifecycle_fence
+                    assert fence is not None
+                    self.assertEqual(
+                        "independent old bounded Apply hold",
+                        fence._hold,
+                    )
+
+    def test_bounded_apply_admission_then_transport_timeout_keeps_original_abort10_and_cause(
+        self,
+    ) -> None:
+        case = self._bounded_admission_fixture()
+        case.failure = ReadTimeout("admitted original SDK transport timeout")
+        self._contend_bounded_admission(case, 2.0)
+        error = self._observe_bounded_admission(1.0)
+        with self.subTest(
+            verdict="admission is completed before the original Apply timeout path"
+        ):
+            self.assertIsInstance(error, IxiaOperationTimeoutError)
+            self.assertIs(
+                case.failure, t.cast(IxiaOperationTimeoutError, error).__cause__
+            )
+            self.assertFalse(t.cast(IxiaOperationTimeoutError, error).deadline_expired)
+        with self.subTest(
+            verdict="one admitted Apply and original independent Abort10, no repost"
+        ):
+            self.topology.ApplyOnTheFly.assert_called_once_with()
+            self.topology.AbortApplyOnTheFly.assert_called_once_with()
+            self.assertEqual(2, len(case.rpc))
+            self.assertEqual(1.0, case.rpc[0][4])
+            self.assertEqual(10.0, case.rpc[1][4])
+            self.assertTrue(all(row[5] for row in case.rpc))
+            self.assertIn(
+                "AbortApplyOnTheFly acknowledged",
+                " ".join(getattr(error, "__notes__", ())),
+            )
+        self.assertFalse(self.ixia.session_quarantined)
+        self.assertEqual([], case.clock.sleeps)
+
+    def test_bounded_apply_admission_validates_finite_positive_apply_and_abort_before_any_work(
+        self,
+    ) -> None:
+        for field in ("apply", "abort"):
+            for value in (0.0, -1.0, float("nan"), float("inf")):
+                with self.subTest(field=field, value=value):
+                    self.setUp()
+                    case = self._bounded_admission_fixture()
+                    error = self._observe_bounded_admission(
+                        value if field == "apply" else 1.0,
+                        abort_timeout_seconds=value if field == "abort" else 10.0,
+                    )
+                    with self.subTest(
+                        verdict="bounded Apply and abort allowances must be finite and positive"
+                    ):
+                        self.assertIsInstance(error, ValueError)
+                    with self.subTest(
+                        verdict="invalid allowance cannot wait, dispatch or abort"
+                    ):
+                        self._assert_no_bounded_admission_rpc(case)

@@ -21,8 +21,9 @@ import time
 import typing as t
 import uuid
 import warnings
+from urllib.parse import urljoin, urlsplit
 from collections import Counter, defaultdict, namedtuple
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from ipaddress import ip_address, IPv6Address
 
@@ -1240,6 +1241,420 @@ _IPV4_PHB_FIELD = {
 }
 
 
+class IxiaLifecycleClosedError(IxiaOperationStateError):
+    pass
+
+@dataclass(frozen=True)
+class _AsyncStatisticsReceipt:
+    request_url: str
+    poll_url: str
+
+
+@dataclass
+class _StatisticsEpoch:
+    active_sends: int = 0
+    unfinished_requests: set[str] = field(default_factory=set)
+    pending_operations: dict[str, _AsyncStatisticsReceipt] = field(default_factory=dict)
+    first_backend_fault: str | None = None
+    first_fault_origin: tuple[str, str] | None = None
+    first_error: BaseException | None = None
+    snapshot_busy: bool = False
+    snapshot_request_url: str | None = None
+
+    def fault(self, reason: str, url: str) -> None:
+        if self.first_backend_fault is None:
+            self.first_backend_fault = reason
+            parts = urlsplit(url)
+            self.first_fault_origin = (parts.scheme, parts.netloc)
+
+    def has_unfinished_work(self) -> bool:
+        return bool(
+            self.active_sends
+            or self.unfinished_requests
+            or self.pending_operations
+        )
+
+    def require_settled(self) -> None:
+        if self.has_unfinished_work() or self.first_backend_fault:
+            if self.first_error is not None:
+                raise self.first_error
+            raise IxiaOperationStateError(
+                "IXIA statistics have an unfinished mutable request: "
+                + (self.first_backend_fault or "pending operation")
+            )
+
+    def require_send_admission(self, method: str, url: str) -> None:
+        parts = urlsplit(url)
+        if (
+            method.upper() == "GET"
+            and self.first_fault_origin == (parts.scheme, parts.netloc)
+            and parts.path.endswith("/ixnetwork/globals/appErrors/error")
+        ):
+            return
+        if (
+            self.snapshot_busy
+            and self.snapshot_request_url is not None
+            and not self.has_unfinished_work()
+            and method.upper() in ("GET", "PATCH")
+        ):
+            request = urlsplit(self.snapshot_request_url)
+            root = request.path.rsplit("/statistics/", 1)[0]
+            if (
+                (parts.scheme, parts.netloc) == (request.scheme, request.netloc)
+                and parts.path.startswith(root + "/statistics/view/")
+                and parts.path.endswith("/data")
+                and not parts.query
+                and not parts.fragment
+            ):
+                self.snapshot_busy = False
+                self.first_backend_fault = None
+                self.first_fault_origin = None
+        if self.pending_operations and not (
+            method.upper() == "GET" and url in self.pending_operations
+        ):
+            self.fault(
+                "Statistics SDK attempted another request before its pending operation completed",
+                url,
+            )
+        if self.first_backend_fault is not None:
+            self.require_settled()
+
+    @staticmethod
+    def _is_selected_operation(method: str, url: str) -> bool:
+        return method.upper() == "POST" and urlsplit(url).path.rstrip(
+            "/"
+        ).lower().endswith("/statistics/csvsnapshot/operations/takecsvsnapshot")
+
+    def observe_response(self, method: str, url: str, response: t.Any) -> None:  # noqa: C901
+        if self.first_backend_fault is not None:
+            return
+        pending = self.pending_operations.get(url) if method.upper() == "GET" else None
+        status = response.status_code
+        if type(status) is not int or not 200 <= status < 300:
+            if url in self.unfinished_requests or pending is not None:
+                self.fault(
+                    f"IXIA mutable statistics request returned HTTP {status}", url
+                )
+            return
+        selected = self._is_selected_operation(method, url)
+        operation = (
+            method.upper() == "POST" and "/operations/" in urlsplit(url).path.lower()
+        )
+        if status != 202 and pending is None and not operation:
+            self.unfinished_requests.discard(url)
+            return
+        if status == 202 and pending is None:
+            self.unfinished_requests.add(url)
+        content = response.content
+        synchronous_void = operation and pending is None and status in (200, 204)
+        if synchronous_void and not content:
+            self.unfinished_requests.discard(url)
+            return
+        try:
+            body = json.loads(content)
+        except (ValueError, TypeError):
+            self.fault("IXIA statistics operation response is malformed", url)
+            return
+        if synchronous_void and body is None:
+            self.unfinished_requests.discard(url)
+            return
+        if (
+            operation
+            and not selected
+            and pending is None
+            and status != 202
+            and not (isinstance(body, dict) and ("state" in body or "url" in body))
+        ):
+            self.unfinished_requests.discard(url)
+            return
+        if not isinstance(body, dict):
+            self.fault("IXIA statistics operation response is not an object", url)
+            return
+        if pending is not None and "url" in body:
+            reported = body["url"]
+            if type(reported) is not str or (
+                reported
+                and urljoin(
+                    pending.request_url,
+                    reported if "://" in reported else "/" + reported.lstrip("/"),
+                )
+                != pending.poll_url
+            ):
+                self.fault("IXIA statistics terminal status location is not matched", url)
+                return
+        if pending is None:
+            self._observe_accepted_operation(url, body, selected=selected)
+        elif body.get("state") == "SUCCESS":
+            self.pending_operations.pop(url)
+            self.unfinished_requests.discard(pending.request_url)
+        elif body.get("state") == "EXCEPTION" and self._is_selected_operation(
+            "POST", pending.request_url
+        ):
+            self.pending_operations.pop(url)
+            self._fail_completed_snapshot(pending.request_url, body)
+        elif body.get("state") != "IN_PROGRESS":
+            self.fault(
+                "IXIA statistics pending operation has no matched terminal outcome", url
+            )
+
+    def _fail_completed_snapshot(self, url: str, body: dict[str, t.Any]) -> None:
+        self.unfinished_requests.discard(url)
+        self.snapshot_request_url = url
+        message = body.get("message")
+        self.snapshot_busy = (
+            type(message) is str
+            and "Snapshot DefaultSnapshotSettings already in progress" in message
+        )
+        self.fault(f"CSV snapshot returned terminal EXCEPTION: {message}", url)
+
+    def _observe_accepted_operation(
+        self, url: str, body: dict[str, t.Any], *, selected: bool
+    ) -> None:  # noqa: C901
+        reported = body.get("url")
+        state = body.get("state")
+        if (
+            selected
+            and type(reported) is str
+            and reported == ""
+            and state in ("SUCCESS", "EXCEPTION")
+        ):
+            if state == "EXCEPTION":
+                self._fail_completed_snapshot(url, body)
+            else:
+                self.unfinished_requests.discard(url)
+            return
+        if "url" in body and (type(reported) is not str or not reported):
+            self.fault("IXIA statistics operation status location is malformed", url)
+            return
+        if type(reported) is str and reported:
+            poll_url = urljoin(
+                url, reported if "://" in reported else "/" + reported.lstrip("/")
+            )
+            request, poll = urlsplit(url), urlsplit(poll_url)
+            if (request.scheme, request.netloc) != (
+                poll.scheme,
+                poll.netloc,
+            ) or not poll.path.startswith(request.path + "/"):
+                self.fault("IXIA statistics operation status location is not matched", url)
+                return
+        else:
+            poll_url = url
+        if state == "SUCCESS":
+            self.unfinished_requests.discard(url)
+            return
+        if selected and state == "EXCEPTION":
+            self._fail_completed_snapshot(url, body)
+            return
+        self.pending_operations.setdefault(
+            poll_url, _AsyncStatisticsReceipt(url, poll_url)
+        )
+        if state != "IN_PROGRESS" or poll_url == url:
+            self.fault("IXIA statistics accepted operation has no matched completion", url)
+
+
+@dataclass
+class _StatisticsScope:
+    parent: "_StatisticsScope | None"
+    epoch: _StatisticsEpoch
+    dispatched: bool = False
+
+
+class _StatisticsThreadState(threading.local):
+    def __init__(self) -> None:
+        self.operation: _StatisticsScope | None = None
+
+
+@dataclass
+class _ApplyReceipt:
+    on_post: t.Callable[[], None] | None
+    posted: bool = False
+    poll_url: str | None = None
+    terminal_success: bool = False
+
+    @staticmethod
+    def is_apply_post(method: str, url: str) -> bool:
+        return method.upper() == "POST" and url.lower().endswith(
+            "/operations/applyonthefly"
+        )
+
+    def before_send(self, method: str, url: str) -> None:
+        if self.is_apply_post(method, url):
+            if self.posted:
+                raise IxiaOperationStateError("Refusing a second ApplyOnTheFly POST")
+            self.posted = True
+            if self.on_post is not None:
+                self.on_post()
+
+    def observe(self, method: str, url: str, response: t.Any) -> None:
+        initial = self.is_apply_post(method, url)
+        if not initial and not (method.upper() == "GET" and url == self.poll_url):
+            return
+        if not 200 <= response.status_code < 300:
+            return
+        try:
+            body = response.json()
+        except ValueError:
+            return
+        if not isinstance(body, dict):
+            return
+        if initial and isinstance(body.get("url"), str) and body["url"]:
+            # Match the same resolution used by RestPy for its GET. Do not poll
+            # the operation collection, guess an ID, or follow its resultUrl.
+            reported_url = body["url"]
+            poll_url = urljoin(
+                url, reported_url if "://" in reported_url else "/" + reported_url.lstrip("/")
+            )
+            post, poll = urlsplit(url), urlsplit(poll_url)
+            if (
+                (post.scheme, post.netloc) != (poll.scheme, poll.netloc)
+                or not poll.path.startswith(post.path + "/")
+            ):
+                raise IxiaOperationStateError("Unexpected ApplyOnTheFly status location")
+            self.poll_url = poll_url
+        self.terminal_success = body.get("state") == "SUCCESS"
+
+class IxiaLifecycleFence:
+    """Process-local admission and retention for single-shot IXIA mutations.
+
+    The state lock is never held across I/O, so teardown can retain the session
+    even if the worker holding the mutation lock never returns.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._calls: dict[int, int] = {}
+        self._worker: int | None = None
+        self._worker_depth = 0
+        self._engaged = False
+        self._cleanup: int | None = None
+        self._sealed = False
+        self._closing = False
+        self._hold: str | None = None
+
+    @property
+    def retained(self) -> bool:
+        with self._lock:
+            return self._hold is not None
+
+    def retain(self, reason: str) -> None:
+        with self._lock:
+            if self._hold is None:
+                self._hold = reason
+
+    def _require_not_retained(self) -> None:
+        if self._hold is not None:
+            raise IxiaSessionQuarantinedError(
+                f"IXIA session retained for owner reconciliation: {self._hold}"
+            )
+
+    @property
+    def worker_busy(self) -> bool:
+        with self._lock:
+            return self._worker not in (None, threading.get_ident())
+
+    @property
+    def worker_is_current(self) -> bool:
+        with self._lock:
+            return self._worker == threading.get_ident()
+
+
+
+    def begin_cleanup(self) -> None:
+        with self._lock:
+            self._retain_if_worker_active()
+            self._require_not_retained()
+            self._closing = True
+
+    @contextmanager
+    def access(self) -> t.Iterator[None]:
+        thread = threading.get_ident()
+        with self._lock:
+            self._require_not_retained()
+            if self._worker not in (None, thread):
+                raise IxiaOperationStateError("IXIA mutation worker is still active")
+            if self._cleanup not in (None, thread) or (
+                (self._sealed or self._closing)
+                and self._cleanup != thread
+                and not self._calls.get(thread)
+            ):
+                raise IxiaLifecycleClosedError("IXIA lifecycle is closed for cleanup")
+            self._calls[thread] = self._calls.get(thread, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                outstanding = self._calls[thread] - 1
+                if outstanding:
+                    self._calls[thread] = outstanding
+                else:
+                    del self._calls[thread]
+
+    @contextmanager
+    def worker(self) -> t.Iterator[None]:
+        thread = threading.get_ident()
+        with self._lock:
+            self._require_not_retained()
+            if self._sealed or self._closing or self._cleanup is not None:
+                raise IxiaOperationStateError("IXIA lifecycle is closed for cleanup")
+            if self._worker not in (None, thread) or any(
+                owner != thread for owner in self._calls
+            ):
+                raise IxiaOperationStateError("IXIA is not idle for an exclusive worker")
+            self._engaged = True
+            self._worker = thread
+            self._worker_depth += 1
+        try:
+            yield
+            with self._lock:
+                self._require_not_retained()
+        finally:
+            with self._lock:
+                self._worker_depth -= 1
+                if not self._worker_depth:
+                    self._worker = None
+
+    def _retain_if_worker_active(self) -> None:
+        if self._worker is not None and self._hold is None:
+            self._hold = "cleanup encountered an unfinished IXIA mutation worker"
+
+    def seal_for_cleanup(self) -> bool:
+        """Reject retention and prevent new workers across awaited lease release."""
+        with self._lock:
+            self._retain_if_worker_active()
+            if self._engaged and self._calls and self._hold is None:
+                self._hold = "cleanup encountered an unfinished IXIA transport call"
+            self._require_not_retained()
+            self._sealed = True
+            return self._engaged
+
+    @contextmanager
+    def cleanup(self) -> t.Iterator[None]:
+        with self._lock:
+            self._retain_if_worker_active()
+            self._require_not_retained()
+            if self._cleanup is not None:
+                raise IxiaOperationStateError("IXIA cleanup is already active")
+            self._cleanup = threading.get_ident()
+        try:
+            yield
+        except BaseException:
+            self.retain("IXIA session removal did not complete")
+            raise
+        finally:
+            with self._lock:
+                self._cleanup = None
+
+@dataclass
+class _CapturePhaseBudget:
+    remaining_seconds: float
+
+@dataclass(frozen=True)
+class IxiaPacketCapturePhase:
+    hostname: str
+    session_identity: t.Tuple[str, int]
+    vport_hrefs: t.Tuple[t.Tuple[str, str], ...]
+    export_name: str
+
 class Ixia:
     OPERATION_TIMEOUT_ERROR = IxiaOperationTimeoutError
 
@@ -1251,6 +1666,7 @@ class Ixia:
     _current_playbook_name: t.Optional[str] = None
     _current_testconfig_name: t.Optional[str] = None
     _defer_traffic_preparation: bool = False
+    _statistics_state: _StatisticsThreadState | None = None
     auto_nrz_100g_rs_fec: bool = True
     ixia_primary_chassis: t.Optional[str] = None
     use_tx_rx_sync: bool = True
@@ -1438,6 +1854,7 @@ class Ixia:
         self._capture_stopped: bool = (
             False  # Track if we've already stopped packet capture
         )
+        self._packet_capture_phase: IxiaPacketCapturePhase | None = None
         # Opt-in IXIA REST API tier soft recovery on 5xx during connect().
         # Type-annotated as Any because the Thrift type cannot be imported
         # from this OSS-shared module. The real type is
@@ -1466,8 +1883,10 @@ class Ixia:
         self._current_playbook_name: t.Optional[str] = None
         self._current_testconfig_name: t.Optional[str] = None
         self._request_deadline_state = threading.local()
+        self._statistics_state = _StatisticsThreadState()
         self._request_deadline_wrapper_lock = threading.Lock()
         self._bounded_apply_lock = threading.RLock()
+        self._lifecycle_fence = IxiaLifecycleFence()
         self._deadline_wrapped_transport: t.Optional[t.Any] = None
         self._deadline_request_wrapper: t.Optional[t.Any] = None
         self._session_quarantine_reason: t.Optional[str] = None
@@ -1564,131 +1983,8 @@ class Ixia:
             return port_name.upper()
 
     def connect(self) -> None:
-        """API to connect to an Ixia session
-
-        Search for an existing session with the respective Session ID and/or
-        Name first. If found, then that SessionAssistant object is returned.
-        Else, a new session will be created for this automation run.
-
-        NOTE:
-        - If the API server is a WINDOWS based, then there is only one
-        Session that can be used and it is always up and running (even if
-        we try to kill it)
-
-        - Else if it is LINUX based, then it can support multiple connections
-        (upto 10 depending on the Server resources). In which case, each
-        new/existing session gets it own Session ID and Session Name.
-        """
-
-        self.logger.info(
-            f"{_CYAN}{_BOLD}[IXIA]{_RESET} Connecting to chassis "
-            f"{_YELLOW}{self.primary_chassis_ip}{_RESET} "
-            f"(session_id={self.session_id or 'new'}, "
-            f"session_name={self.session_name or 'auto'})"
-        )
-        if self.cleanup_config and not self.is_existing_session:
-            self.logger.info(
-                f"{_CYAN}[IXIA]{_RESET} {_DIM}Cleaning up existing config — "
-                f"starting fresh{_RESET}"
-            )
-        SessionAssistant = (
-            UhdSessionAssistant if self.is_uhd_chassis else IxnSessionAssistant
-        )
-        replacement_session: t.Optional[object] = None
-        try:
-            replacement_session = SessionAssistant(
-                # pyrefly: ignore [bad-argument-type]
-                IpAddress=Ixia.get_formatted_ip_address(self.primary_chassis_ip),
-                RestPort=None,
-                UserName=self.username,
-                Password=self.password,
-                SessionName=self.session_name,
-                SessionId=self.session_id,
-                ApiKey=self.ApiKey,
-                ClearConfig=(
-                    self.cleanup_config if not self.is_existing_session else False
-                ),
-            )
-        except Exception as exc:
-            if not self._should_attempt_recovery(exc):
-                self._raise_session_unavailable(exc)
-            self._ixia_recovery_attempts_remaining -= 1
-            self.logger.warning(
-                f"{_YELLOW}[IXIA]{_RESET} SessionAssistant failed with 5xx — "
-                f"attempting in-band recovery: {type(exc).__name__}: {exc!r}"
-            )
-            recovered = self._attempt_inband_recovery()
-            if not recovered:
-                self._raise_session_unavailable(exc)
-            self.logger.info(
-                f"{_GREEN}[IXIA]{_RESET} Recovery succeeded — retrying SessionAssistant"
-            )
-            try:
-                replacement_session = SessionAssistant(
-                    # pyrefly: ignore [bad-argument-type]
-                    IpAddress=Ixia.get_formatted_ip_address(self.primary_chassis_ip),
-                    RestPort=None,
-                    UserName=self.username,
-                    Password=self.password,
-                    SessionName=self.session_name,
-                    SessionId=self.session_id,
-                    ApiKey=self.ApiKey,
-                    ClearConfig=(
-                        self.cleanup_config if not self.is_existing_session else False
-                    ),
-                )
-            except Exception as retry_exc:
-                self._raise_session_unavailable(retry_exc)
-
-        if replacement_session is None:
-            raise IxiaSessionUnavailableError(
-                "SessionAssistant did not return a replacement session"
-            )
-        was_new_session = not self.session_id
-        replacement_session = t.cast(t.Any, replacement_session)
-        replacement_identity = self._remote_session_identity(replacement_session)
-        if replacement_identity is None:
-            raise IxiaSessionUnavailableError(
-                "SessionAssistant returned a session without a stable remote identity"
-            )
-        _chassis, replacement_session_id = replacement_identity
-        # pyrefly: ignore [missing-attribute]
-        replacement_session_name = str(replacement_session.Session.Name)
-
-        with self._bounded_apply_lock:
-            with self._request_deadline_wrapper_lock:
-                self._install_request_deadline_wrapper_locked(replacement_session)
-                # pyrefly: ignore [bad-assignment]
-                self.session = replacement_session
-                self.session_id = replacement_session_id
-                self.session_name = replacement_session_name
-                # pyrefly: ignore [missing-attribute]
-                self.ixnetwork = replacement_session.Ixnetwork
-                if (
-                    self._session_quarantine_reason is not None
-                    and self._quarantined_session_identity is not None
-                    and replacement_identity != self._quarantined_session_identity
-                ):
-                    self._session_quarantine_reason = None
-                    self._quarantined_session_identity = None
-
-        action = "Created new" if was_new_session else "Reusing existing"
-        self.logger.info(
-            f"{_GREEN}{_BOLD}[IXIA]{_RESET} {action} session — "
-            f"ID: {_YELLOW}{self.session_id}{_RESET}, "
-            f"Name: {_YELLOW}{self.session_name}{_RESET}"
-        )
-
-        if self.session_quarantined:
-            self.logger.warning(
-                f"{_YELLOW}[IXIA]{_RESET} Remote session remains quarantined "
-                f"after reconnect: {replacement_identity}"
-            )
-
-        # Emitted here rather than after port assignment so that a trace of a
-        # setup that died AT port assignment (the force-take-ownership
-        # collision this tracer exists for) still names its session.
-        self._publish_trace_session_preamble()
+        with self._lifecycle_access():
+            self._connect()
 
     def _remote_session_identity(
         self, session: t.Optional[t.Any] = None
@@ -1824,7 +2120,8 @@ class Ixia:
 
         @functools.wraps(current_request)
         def traced_request_with_deadline(*args: t.Any, **kwargs: t.Any) -> t.Any:
-            return self._trace_and_send(current_request, args, kwargs)
+            with self._lifecycle_access():
+                return self._trace_and_send(current_request, args, kwargs)
 
         setattr(traced_request_with_deadline, _TRACED_REQUEST_OWNER, self)
         transport.request = traced_request_with_deadline
@@ -1899,9 +2196,19 @@ class Ixia:
                 f"{phase} request deadline expired",
                 deadline_expired=True,
             )
+        request_ceiling = getattr(state, "request_ceiling", None)
+        if request_ceiling is not None:
+            remaining = min(remaining, request_ceiling)
         kwargs["timeout"] = cap_timeout_at_deadline(kwargs.get("timeout"), remaining)
+        no_replay = getattr(state, "no_replay", False)
+        receipt: _ApplyReceipt | None = getattr(state, "apply_receipt", None)
+        method, url = extract_request_method_and_url(args, kwargs) if receipt else ("", "")
+        if receipt is not None:
+            receipt.before_send(method, url)
+        if no_replay:
+            kwargs["allow_redirects"] = False
         try:
-            return send(*args, **kwargs)
+            response = self._send_statistics_transport(send, args, kwargs)
         except IxiaOperationTimeoutError:
             raise
         except (TimeoutError, RequestsTimeout) as error:
@@ -1909,6 +2216,17 @@ class Ixia:
                 f"{phase} transport request timed out",
                 deadline_expired=time.monotonic() >= deadline,
             ) from error
+        if no_replay and (
+            response.status_code == 409 or 300 <= response.status_code < 400
+        ):
+            # RestPy follows redirects and reissues 409s in _send_recv. Stop it
+            # before the SDK can repeat a possibly accepted mutation.
+            raise IxiaOperationStateError(
+                f"{phase} got HTTP {response.status_code}; replay is disabled"
+            )
+        if receipt is not None:
+            receipt.observe(method, url, response)
+        return response
 
     def _begin_trace_span(
         self,
@@ -2060,7 +2378,7 @@ class Ixia:
         self._acquire_mutation_lock(expires_at_monotonic)
         released = False
         try:
-            with self._scenario_quarantine_guard():
+            with self._lifecycle_access(), self._scenario_quarantine_guard():
                 pending = self._scenario_quarantine_pending
                 if pending.is_set():
                     error = IxiaSessionQuarantinedError(
@@ -2233,12 +2551,10 @@ class Ixia:
 
     @property
     def session_quarantined(self) -> bool:
-        with self._bounded_apply_lock:
-            return (
-                self._session_quarantine_reason is not None
-                or self._scenario_quarantine_record is not None
-                or self._scenario_quarantine_pending.is_set()
-            )
+        fence = self._lifecycle_fence
+        if fence is not None and fence.retained:
+            return True
+        return self.session_quarantined_nonblocking()
 
     @property
     def scenario_quarantine_record(
@@ -2248,7 +2564,8 @@ class Ixia:
             return self._scenario_quarantine_record
 
     def assert_session_not_quarantined(self) -> None:
-        with self._bounded_apply_lock:
+        fence = self._lifecycle_fence
+        with fence.access() if fence is not None else nullcontext(), self._scenario_quarantine_guard():
             reason = self._session_quarantine_reason
             record = self._scenario_quarantine_record
             pending = self._scenario_quarantine_pending
@@ -2422,41 +2739,42 @@ class Ixia:
         sleep_timer: int = 0,
     ) -> None:
         """Apply pending topology changes without retrying an ambiguous timeout."""
-        if abort_timeout_seconds <= 0:
-            raise ValueError("abort_timeout_seconds must be positive")
-        with self._bounded_apply_lock:
+        if not 0 < timeout_seconds < float("inf"):
+            raise ValueError("timeout_seconds must be finite and positive")
+        if not 0 < abort_timeout_seconds < float("inf"):
+            raise ValueError("abort_timeout_seconds must be finite and positive")
+        with self._bounded_apply_admission(), self.request_deadline(timeout_seconds, "ApplyOnTheFly"):
             self.assert_session_not_quarantined()
-            with self.request_deadline(timeout_seconds, "ApplyOnTheFly"):
-                try:
-                    self.ixnetwork.Globals.Topology.ApplyOnTheFly()
-                except IxiaOperationTimeoutError as error:
-                    abort_error = self._abort_apply_on_the_fly(abort_timeout_seconds)
-                    if abort_error is None:
-                        error.add_note(
-                            "AbortApplyOnTheFly acknowledged by the IXIA server"
-                        )
-                    else:
-                        reason = (
-                            f"ApplyOnTheFly timed out and abort failed: "
-                            f"{type(abort_error).__name__}: {abort_error}"
-                        )
-                        self._quarantine_session(reason)
-                        error.add_note(reason)
-                        self.logger.error(reason)
-                    raise
-                if sleep_timer:
-                    deadline = getattr(self._request_deadline_state, "deadline", None)
-                    if deadline is None:
-                        raise IxiaOperationStateError(
-                            "ApplyOnTheFly operation deadline state is missing"
-                        )
-                    remaining = deadline - time.monotonic()
-                    if sleep_timer + 1.0 > remaining:
-                        raise IxiaOperationTimeoutError(
-                            "ApplyOnTheFly sleep leaves insufficient operation "
-                            "deadline margin"
-                        )
-                    time.sleep(sleep_timer)
+            try:
+                self.ixnetwork.Globals.Topology.ApplyOnTheFly()
+            except IxiaOperationTimeoutError as error:
+                abort_error = self._abort_apply_on_the_fly(abort_timeout_seconds)
+                if abort_error is None:
+                    error.add_note(
+                        "AbortApplyOnTheFly acknowledged by the IXIA server"
+                    )
+                else:
+                    reason = (
+                        f"ApplyOnTheFly timed out and abort failed: "
+                        f"{type(abort_error).__name__}: {abort_error}"
+                    )
+                    self._quarantine_session(reason)
+                    error.add_note(reason)
+                    self.logger.error(reason)
+                raise
+            if sleep_timer:
+                deadline = getattr(self._request_deadline_state, "deadline", None)
+                if deadline is None:
+                    raise IxiaOperationStateError(
+                        "ApplyOnTheFly operation deadline state is missing"
+                    )
+                remaining = deadline - time.monotonic()
+                if sleep_timer + 1.0 > remaining:
+                    raise IxiaOperationTimeoutError(
+                        "ApplyOnTheFly sleep leaves insufficient operation "
+                        "deadline margin"
+                    )
+                time.sleep(sleep_timer)
             self.logger.debug(
                 "[GLOBAL] Successfully applied bounded changes on the fly"
             )
@@ -2525,59 +2843,8 @@ class Ixia:
         return True
 
     def _attempt_inband_recovery(self) -> bool:
-        """Best-effort soft restart of `ixnetworkweb` via the recovery module.
-
-        Returns True iff the lib reports success AND `/api/v1/sessions`
-        returned 200 within the poll window. Any exception inside the lib
-        is logged and treated as a recovery failure.
-        """
-        # OSS guard: recovery telemetry is internal-only (the surrounding
-        # file is OSS-shared). Skip in OSS builds without even attempting
-        # the import, matching the convention used by `fetch_ixia_credentials`
-        # elsewhere in this module. See `.llms/skills/taac_oss_privacy_rules.md`.
-        if TAAC_OSS:
-            return False
-        # Lazy import: keeps the dep chain off the hot connect path and
-        # prevents a circular import.
-        try:
-            from taac.ixia.recovery import restart_ixnetwork
-        except ImportError as ie:
-            self.logger.warning(
-                f"{_YELLOW}[IXIA]{_RESET} IXIA recovery module not importable "
-                f"({ie!r}) — skipping in-band recovery"
-            )
-            return False
-        cooldown = getattr(self.ixia_recovery, "cooldown_minutes", 30)
-        try:
-            result = restart_ixnetwork(
-                chassis_hostname=str(self.primary_chassis_ip),
-                username=str(self.username),
-                password=self.password,
-                cooldown_minutes=int(cooldown),
-                triggered_by="phase2_inband",
-            )
-        except Exception as e:
-            self.logger.warning(
-                f"{_YELLOW}[IXIA]{_RESET} in-band recovery raised "
-                f"unexpectedly: {type(e).__name__}: {e!r}"
-            )
-            return False
-        if not result.get("success"):
-            blocked = result.get("blocked_reason") or ""
-            extra = ""
-            if blocked.startswith("restart_post_status_"):
-                details = result.get("details") or {}
-                extra = (
-                    f" | post={details.get('restart_post_status')}"
-                    f" url={details.get('restart_url')!r}"
-                    f" body_snippet={details.get('restart_post_body_snippet')!r}"
-                )
-            self.logger.warning(
-                f"{_YELLOW}[IXIA]{_RESET} in-band recovery refused/failed: "
-                f"blocked_reason={blocked!r}{extra}"
-            )
-            return False
-        return True
+        with self._lifecycle_access():
+            return self._attempt_inband_recovery_unfenced()
 
     def _extract_5xx_status(self, exc: BaseException) -> int:
         """Best-effort numeric status for telemetry (defaults to 502)."""
@@ -8449,39 +8716,14 @@ class Ixia:
             self.logger.error(f"Error clearing BGP statistics: {str(e)}")
 
     def tear_down(self) -> None:
-        """API used to tear down any existing session"""
-
+        """Remove a known, run-owned session; never remove a retained session."""
         if self._teardown_complete:
             return
-        if self.session:
-            if self.teardown_session:
-                self.logger.debug(
-                    "[GLOBAL] Attempting to tear down the Session ID "
-                    f"{self.session_id} configured as {self.session_name} "
-                    " as requested by the user..."
-                )
-                self.session.Session.remove()
-                # Only mark complete once a real teardown happened. When
-                # teardown_session is False the session is intentionally
-                # preserved, so a later call (e.g. after the flag is flipped)
-                # must still be able to act.
-                self._teardown_complete = True
-                self.logger.info(
-                    "[GLOBAL] Successfully tore down the session(s) "
-                    "as requested by the user!"
-                )
-            else:
-                self.logger.info(
-                    f"[GLOBAL] Not tearing down the Session ID {self.session_id} as "
-                    "requested by the user!"
-                )
-
-        else:
-            # No session to remove — the guard's invariant is already satisfied.
-            self._teardown_complete = True
-            self.logger.warning(
-                "No session object found and hence the tear down is a NO-OP"
-            )
+        fence = self._lifecycle_fence
+        if self.teardown_session:
+            self.seal_lifecycle_for_teardown()
+        with self._sdk_admission_lock(), fence.cleanup() if fence is not None else nullcontext():
+            self._tear_down_session()
 
     @staticmethod
     def fetch_ixia_credentials(secret_name: str, secret_group: str) -> t.Optional[str]:
@@ -10906,15 +11148,96 @@ class Ixia:
 
     @contextmanager
     def stat_view_snapshot(self, timeout_seconds: float = 600) -> t.Iterator[None]:
-        if not self._snapshot_lock.acquire(timeout=timeout_seconds):
-            raise IxiaOperationTimeoutError(
-                f"Timed out after {timeout_seconds}s waiting for IXIA statistics "
-                "snapshot lock"
-            )
+        if not 0 < timeout_seconds < float("inf"):
+            raise ValueError("IXIA statistics timeout must be finite and positive")
+        with (
+            self.request_deadline(timeout_seconds, "IXIA statistics snapshot"),
+            self._lifecycle_access(),
+        ):
+            remaining = self._request_deadline_state.deadline - time.monotonic()
+            if remaining <= 0 or not self._snapshot_lock.acquire(
+                timeout=min(remaining, threading.TIMEOUT_MAX)
+            ):
+                raise IxiaOperationTimeoutError(
+                    "IXIA statistics snapshot admission expired",
+                    deadline_expired=True,
+                )
+            try:
+                with self._statistics_operation_scope():
+                    yield
+            finally:
+                self._snapshot_lock.release()
+
+    @contextmanager
+    def _statistics_operation_scope(self) -> t.Iterator[None]:
+        state = self._statistics_state
+        if state is None:
+            state = _StatisticsThreadState()
+            self._statistics_state = state
+        previous = state.operation
+        operation = _StatisticsScope(
+            previous, previous.epoch if previous is not None else _StatisticsEpoch()
+        )
+        state.operation = operation
+        deadline = self._request_deadline_state
+        no_replay = getattr(deadline, "no_replay", False)
+        deadline.no_replay = True
         try:
-            yield
+            try:
+                yield
+                operation.epoch.require_settled()
+            except BaseException as error:
+                if operation.epoch.first_error is None:
+                    operation.epoch.first_error = error
+                fence = self._lifecycle_fence
+                if operation.dispatched and (
+                    operation.epoch.has_unfinished_work()
+                    or (fence is not None and fence.worker_is_current)
+                    or self._mutation_transaction_active.is_set()
+                ):
+                    self.retain_lifecycle(
+                        f"IXIA statistics left an unfinished mutation ({type(error).__name__})"
+                    )
+                raise
         finally:
-            self._snapshot_lock.release()
+            state.operation = previous
+            deadline.no_replay = no_replay
+
+    def _send_statistics_transport(
+        self,
+        send: t.Callable[..., t.Any],
+        args: tuple[t.Any, ...],
+        kwargs: dict[str, t.Any],
+    ) -> t.Any:
+        state = self._statistics_state
+        operation = state.operation if state is not None else None
+        if operation is None:
+            return send(*args, **kwargs)
+        epoch = operation.epoch
+        method, url = extract_request_method_and_url(args, kwargs)
+        epoch.require_send_admission(method, url)
+        current = operation
+        while current is not None:
+            current.dispatched = True
+            current = current.parent
+        epoch.active_sends += 1
+        if method.upper() not in ("GET", "HEAD"):
+            epoch.unfinished_requests.add(url)
+        try:
+            response = send(*args, **kwargs)
+        except BaseException:
+            if epoch.unfinished_requests or epoch.pending_operations:
+                epoch.fault("IXIA statistics transport left an unfinished mutation", url)
+            raise
+        else:
+            try:
+                epoch.observe_response(method, url, response)
+            except Exception:
+                if epoch.unfinished_requests or epoch.pending_operations:
+                    epoch.fault("IXIA mutable statistics response could not be inspected", url)
+            return response
+        finally:
+            epoch.active_sends -= 1
 
     @retryable(num_tries=20, sleep_time=10, debug=True)
     def get_bgp_update_statistics(
@@ -14503,9 +14826,10 @@ class Ixia:
             inactive = {}
             for interface, vport in vports.items():
                 capture = vport.Capture
+                is_running, is_control_running = self._capture_running_flags(vport)
                 status = {
-                    "is_capture_running": bool(capture.IsCaptureRunning),
-                    "is_control_capture_running": bool(capture.IsControlCaptureRunning),
+                    "is_capture_running": is_running,
+                    "is_control_capture_running": is_control_running,
                     "control_capture_state": str(capture.ControlCaptureState),
                 }
                 if not all(
@@ -14728,3 +15052,685 @@ class Ixia:
         except Exception as e:
             self.logger.error(f"✗ Failed to download PCAP file: {e}")
             raise ValueError(f"Failed to download PCAP: {e}")
+
+
+    def _attempt_inband_recovery_unfenced(self) -> bool:
+        """Best-effort soft restart of `ixnetworkweb` via the recovery module.
+
+        Returns True iff the lib reports success AND `/api/v1/sessions`
+        returned 200 within the poll window. Any exception inside the lib
+        is logged and treated as a recovery failure.
+        """
+        # OSS guard: recovery telemetry is internal-only (the surrounding
+        # file is OSS-shared). Skip in OSS builds without even attempting
+        # the import, matching the convention used by `fetch_ixia_credentials`
+        # elsewhere in this module. See `.llms/skills/taac_oss_privacy_rules.md`.
+        if TAAC_OSS:
+            return False
+        # Lazy import: keeps the dep chain off the hot connect path and
+        # prevents a circular import.
+        try:
+            from taac.ixia.recovery import restart_ixnetwork
+        except ImportError as ie:
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} IXIA recovery module not importable "
+                f"({ie!r}) — skipping in-band recovery"
+            )
+            return False
+        cooldown = getattr(self.ixia_recovery, "cooldown_minutes", 30)
+        try:
+            result = restart_ixnetwork(
+                chassis_hostname=str(self.primary_chassis_ip),
+                username=str(self.username),
+                password=self.password,
+                cooldown_minutes=int(cooldown),
+                triggered_by="phase2_inband",
+            )
+        except Exception as e:
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} in-band recovery raised "
+                f"unexpectedly: {type(e).__name__}: {e!r}"
+            )
+            return False
+        if not result.get("success"):
+            blocked = result.get("blocked_reason") or ""
+            extra = ""
+            if blocked.startswith("restart_post_status_"):
+                details = result.get("details") or {}
+                extra = (
+                    f" | post={details.get('restart_post_status')}"
+                    f" url={details.get('restart_url')!r}"
+                    f" body_snippet={details.get('restart_post_body_snippet')!r}"
+                )
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} in-band recovery refused/failed: "
+                f"blocked_reason={blocked!r}{extra}"
+            )
+            return False
+        return True
+
+    def _begin_lifecycle_teardown(self, timeout_seconds: float = 30.0) -> float:
+        if not 0 < timeout_seconds < float("inf"):
+            raise ValueError("IXIA cleanup admission timeout must be finite and positive")
+        deadline = time.monotonic() + timeout_seconds
+        caller = getattr(self._request_deadline_state, "deadline", None)
+        if caller is not None:
+            deadline = min(deadline, caller)
+        fence = self._lifecycle_fence
+        if fence is not None:
+            fence.begin_cleanup()
+        if self.session_quarantined_nonblocking():
+            raise IxiaSessionQuarantinedError("Unverified IXIA session cannot be removed")
+        return deadline
+
+    @contextmanager
+    def _bounded_apply_admission(self) -> t.Iterator[None]:
+        self.assert_session_not_quarantined()
+        caller = getattr(self._request_deadline_state, "deadline", None)
+        with self._sdk_admission_lock(caller), self._lifecycle_access():
+            if caller is not None and time.monotonic() >= caller:
+                raise IxiaMutationLockTimeoutError(
+                    "IXIA bounded Apply admission expired before dispatch",
+                    deadline_expired=True,
+                )
+            yield
+
+    @staticmethod
+    def _capture_file_for_name(
+        saved_files: t.Sequence[str], vport_name: str, *, software_only: bool = False,
+    ) -> str:
+        normalized_name = vport_name.replace(":", "-").replace("/", "-").upper()
+        matches = []
+        for path in saved_files:
+            filename = path.rsplit("/", 1)[-1].upper()
+            if software_only:
+                if filename == f"{normalized_name}_SW.CAP":
+                    matches.append(path)
+            elif normalized_name in filename:
+                matches.append(path)
+        if len(matches) != 1:
+            raise ValueError(
+                f"Expected exactly one saved capture for {vport_name}; "
+                f"matches={matches!r}, available={list(saved_files)!r}"
+            )
+        return matches[0]
+
+    @contextmanager
+    def _capture_phase_reads(
+        self, budget: _CapturePhaseBudget, label: str, *, retain: bool = False,
+    ) -> t.Iterator[None]:
+        started = time.monotonic()
+        if budget.remaining_seconds <= 0:
+            if retain:
+                self.retain_lifecycle(f"{label} exhausted capture read allowance")
+            raise IxiaOperationTimeoutError("Capture read allowance expired", deadline_expired=True)
+        scope = (
+            self._unreplayed_operation(budget.remaining_seconds, label, request_ceiling=60.0)
+            if retain else self.request_deadline(budget.remaining_seconds, label)
+        )
+        try:
+            with scope:
+                state = self._request_deadline_state
+                previous = getattr(state, "request_ceiling", None)
+                state.request_ceiling = 60.0 if previous is None else min(60.0, previous)
+                try:
+                    yield
+                    if time.monotonic() >= state.deadline:
+                        raise IxiaOperationTimeoutError("Capture reads completed after deadline", deadline_expired=True)
+                finally:
+                    state.request_ceiling = previous
+        finally:
+            budget.remaining_seconds -= time.monotonic() - started
+
+    @contextmanager
+    def _capture_phase_writes(self, budget: _CapturePhaseBudget, label: str) -> t.Iterator[None]:
+        started = time.monotonic()
+        if budget.remaining_seconds <= 0:
+            self.retain_lifecycle("Capture configuration exhausted the write allowance")
+            raise IxiaOperationTimeoutError("Capture write allowance expired", deadline_expired=True)
+        try:
+            with self._unreplayed_operation(budget.remaining_seconds, label):
+                yield
+        finally:
+            budget.remaining_seconds -= time.monotonic() - started
+
+    @staticmethod
+    def _capture_running_flags(vport: "Vport") -> t.Tuple[bool | None, bool | None]:
+        capture = vport.Capture
+        return (
+            _normalize_ixia_boolean(capture.IsCaptureRunning),
+            _normalize_ixia_boolean(capture.IsControlCaptureRunning),
+        )
+
+    def _configure_capture_phase_vports(
+        self, vports: t.Mapping[str, "Vport"], reads: _CapturePhaseBudget, writes: _CapturePhaseBudget,
+    ) -> None:
+        for vport in vports.values():
+            with self._capture_phase_writes(writes, "capture phase configuration"):
+                vport.RxMode = "capture"
+            with self._capture_phase_reads(reads, "capture phase configuration resolve", retain=True):
+                capture = vport.Capture
+            with self._capture_phase_writes(writes, "capture phase configuration"):
+                self._set_packet_capture_flags(vport, capture, True, 30)
+
+    def _connect(self) -> None:
+        """API to connect to an Ixia session
+
+        Search for an existing session with the respective Session ID and/or
+        Name first. If found, then that SessionAssistant object is returned.
+        Else, a new session will be created for this automation run.
+
+        NOTE:
+        - If the API server is a WINDOWS based, then there is only one
+        Session that can be used and it is always up and running (even if
+        we try to kill it)
+
+        - Else if it is LINUX based, then it can support multiple connections
+        (upto 10 depending on the Server resources). In which case, each
+        new/existing session gets it own Session ID and Session Name.
+        """
+
+        self.logger.info(
+            f"{_CYAN}{_BOLD}[IXIA]{_RESET} Connecting to chassis "
+            f"{_YELLOW}{self.primary_chassis_ip}{_RESET} "
+            f"(session_id={self.session_id or 'new'}, "
+            f"session_name={self.session_name or 'auto'})"
+        )
+        if self.cleanup_config and not self.is_existing_session:
+            self.logger.info(
+                f"{_CYAN}[IXIA]{_RESET} {_DIM}Cleaning up existing config — "
+                f"starting fresh{_RESET}"
+            )
+        SessionAssistant = (
+            UhdSessionAssistant if self.is_uhd_chassis else IxnSessionAssistant
+        )
+        replacement_session: t.Optional[object] = None
+        try:
+            replacement_session = SessionAssistant(
+                # pyrefly: ignore [bad-argument-type]
+                IpAddress=Ixia.get_formatted_ip_address(self.primary_chassis_ip),
+                RestPort=None,
+                UserName=self.username,
+                Password=self.password,
+                SessionName=self.session_name,
+                SessionId=self.session_id,
+                ApiKey=self.ApiKey,
+                ClearConfig=(
+                    self.cleanup_config if not self.is_existing_session else False
+                ),
+            )
+        except Exception as exc:
+            if not self._should_attempt_recovery(exc):
+                self._raise_session_unavailable(exc)
+            self._ixia_recovery_attempts_remaining -= 1
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} SessionAssistant failed with 5xx — "
+                f"attempting in-band recovery: {type(exc).__name__}: {exc!r}"
+            )
+            recovered = self._attempt_inband_recovery()
+            if not recovered:
+                self._raise_session_unavailable(exc)
+            self.logger.info(
+                f"{_GREEN}[IXIA]{_RESET} Recovery succeeded — retrying SessionAssistant"
+            )
+            try:
+                replacement_session = SessionAssistant(
+                    # pyrefly: ignore [bad-argument-type]
+                    IpAddress=Ixia.get_formatted_ip_address(self.primary_chassis_ip),
+                    RestPort=None,
+                    UserName=self.username,
+                    Password=self.password,
+                    SessionName=self.session_name,
+                    SessionId=self.session_id,
+                    ApiKey=self.ApiKey,
+                    ClearConfig=(
+                        self.cleanup_config if not self.is_existing_session else False
+                    ),
+                )
+            except Exception as retry_exc:
+                self._raise_session_unavailable(retry_exc)
+
+        if replacement_session is None:
+            raise IxiaSessionUnavailableError(
+                "SessionAssistant did not return a replacement session"
+            )
+        was_new_session = not self.session_id
+        replacement_session = t.cast(t.Any, replacement_session)
+        replacement_identity = self._remote_session_identity(replacement_session)
+        if replacement_identity is None:
+            raise IxiaSessionUnavailableError(
+                "SessionAssistant returned a session without a stable remote identity"
+            )
+        _chassis, replacement_session_id = replacement_identity
+        # pyrefly: ignore [missing-attribute]
+        replacement_session_name = str(replacement_session.Session.Name)
+
+        with self._bounded_apply_lock:
+            with self._request_deadline_wrapper_lock:
+                self._install_request_deadline_wrapper_locked(replacement_session)
+                # pyrefly: ignore [bad-assignment]
+                self.session = replacement_session
+                self.session_id = replacement_session_id
+                self.session_name = replacement_session_name
+                # pyrefly: ignore [missing-attribute]
+                self.ixnetwork = replacement_session.Ixnetwork
+                if (
+                    self._session_quarantine_reason is not None
+                    and self._quarantined_session_identity is not None
+                    and replacement_identity != self._quarantined_session_identity
+                ):
+                    self._session_quarantine_reason = None
+                    self._quarantined_session_identity = None
+
+        action = "Created new" if was_new_session else "Reusing existing"
+        self.logger.info(
+            f"{_GREEN}{_BOLD}[IXIA]{_RESET} {action} session — "
+            f"ID: {_YELLOW}{self.session_id}{_RESET}, "
+            f"Name: {_YELLOW}{self.session_name}{_RESET}"
+        )
+
+        if self.session_quarantined:
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} Remote session remains quarantined "
+                f"after reconnect: {replacement_identity}"
+            )
+
+        # Emitted here rather than after port assignment so that a trace of a
+        # setup that died AT port assignment (the force-take-ownership
+        # collision this tracer exists for) still names its session.
+        self._publish_trace_session_preamble()
+
+    @contextmanager
+    def _lifecycle_access(self) -> t.Iterator[None]:
+        fence = self._lifecycle_fence
+        if fence is not None and fence.worker_busy:
+            raise IxiaOperationStateError("IXIA mutation worker is still active")
+        with self._sdk_admission_lock(), fence.access() if fence is not None else nullcontext():
+            yield
+
+    def _prepare_capture_phase(
+        self, hostname: str, interfaces: t.Sequence[str],
+    ) -> tuple[t.Tuple[str, int], t.Dict[str, "Vport"]]:
+        identity = self._remote_session_identity()
+        if identity is None or self._packet_capture_phase is not None:
+            raise IxiaOperationStateError("Capture phase session is not available")
+        vports = self._resolve_capture_phase_vports(hostname, interfaces)
+        self._require_capture_phase_idle(vports)
+        return identity, vports
+
+    def _require_capture_phase_idle(self, vports: t.Mapping[str, "Vport"]) -> None:
+        if any(
+            self._capture_running_flags(vport) != (False, False)
+            for vport in vports.values()
+        ):
+            raise IxiaOperationStateError("Capture phase session is not idle")
+
+    def _reresolve_capture_phase_vports(
+        self, phase: IxiaPacketCapturePhase
+    ) -> t.Dict[str, "Vport"]:
+        hrefs = dict(phase.vport_hrefs)
+        vports = self._resolve_capture_phase_vports(phase.hostname, tuple(hrefs))
+        if any(vport.href != hrefs[interface] for interface, vport in vports.items()):
+            raise IxiaOperationStateError("Capture phase vport identity changed")
+        return vports
+
+    def _resolve_capture_phase_vports(
+        self, hostname: str, interfaces: t.Sequence[str]
+    ) -> t.Dict[str, "Vport"]:
+        requested = {
+            interface: DESIRED_VPORT_NAME.format(
+                port_identifier=self.get_port_identifier(f"{hostname}:{interface}")
+            )
+            for interface in interfaces
+        }
+        vports = list(self.ixnetwork.Vport.find())
+        by_name = {vport.Name: vport for vport in vports}
+        if (
+            len(set(requested.values())) != len(interfaces)
+            or len({vport.href for vport in vports}) != len(vports)
+            or len(vports) != len(interfaces)
+            or set(by_name) != set(requested.values())
+        ):
+            raise IxiaOperationStateError(
+                "Capture phase must own every session vport exactly once"
+            )
+        return {interface: by_name[name] for interface, name in requested.items()}
+
+    def _save_packet_captures_by_name(
+        self, names: t.Mapping[str, str], capture_name: str, *, software_only: bool,
+    ) -> dict[str, str]:
+        saved_files = self.ixnetwork.SaveCaptureFiles(capture_name)
+        if not saved_files:
+            raise ValueError("No capture files were saved")
+        result = {
+            interface: self._capture_file_for_name(saved_files, name, software_only=software_only)
+            for interface, name in names.items()
+        }
+        if len(set(result.values())) != len(result):
+            raise ValueError(f"Saved capture files are not unique: {result!r}")
+        self.logger.info(f"Saved {len(result)} capture files in one batch")
+        return result
+
+    @contextmanager
+    def _sdk_admission_lock(self, expires_at_monotonic: float | None = None) -> t.Iterator[None]:
+        if not self._bounded_apply_lock.acquire(blocking=False):
+            deadline = (
+                getattr(self._request_deadline_state, "deadline", None)
+                if expires_at_monotonic is None else expires_at_monotonic
+            )
+            self._acquire_mutation_lock(time.monotonic() + 30.0 if deadline is None else deadline)
+        elif expires_at_monotonic is not None and time.monotonic() >= expires_at_monotonic:
+            self._bounded_apply_lock.release()
+            raise IxiaMutationLockTimeoutError("IXIA SDK admission expired before dispatch", deadline_expired=True)
+        try:
+            yield
+        finally:
+            self._bounded_apply_lock.release()
+
+    def _seal_lifecycle_before(self, deadline: float) -> bool:
+        state = self._request_deadline_state
+        previous = getattr(state, "deadline", None)
+        state.deadline = deadline if previous is None else min(deadline, previous)
+        try:
+            if time.monotonic() >= state.deadline:
+                self.retain_lifecycle("IXIA cleanup worker reached an expired caller deadline")
+                raise TimeoutError("IXIA cleanup caller deadline expired before worker admission")
+            return self.seal_lifecycle_for_teardown()
+        finally:
+            if previous is None:
+                del state.deadline
+            else:
+                state.deadline = previous
+
+    def _set_packet_capture_flags(
+        self, vport: "Vport", capture: t.Any, control_plane: bool, control_buffer_percent: int,
+    ) -> None:
+        if control_plane:
+            capture.SoftwareEnabled = True
+            capture.HardwareEnabled = False
+            capture.ControlBufferBehaviour = "bufferLiveNonCircular"
+            capture.ControlBufferSize = control_buffer_percent
+            capture.ControlInterfaceType = "specificInterface"
+            capture.CaptureMode = "captureContinuousMode"
+        else:
+            capture.HardwareEnabled = True
+            capture.SoftwareEnabled = False
+        capture.SliceSize = 65535
+        try:
+            if hasattr(vport, "ClearStats"):
+                vport.ClearStats()  # type: ignore
+        except Exception as clear_error:
+            if getattr(self._request_deadline_state, "no_replay", False):
+                raise
+            self.logger.warning(f"Could not clear previous capture data: {clear_error}")
+
+    def _tear_down_session(self) -> None:
+        if self._teardown_complete:
+            return
+        if self.session:
+            if self.teardown_session:
+                self.logger.debug(
+                    "[GLOBAL] Attempting to tear down the Session ID "
+                    f"{self.session_id} configured as {self.session_name} "
+                    " as requested by the user..."
+                )
+                self.session.Session.remove()
+                # Only mark complete once a real teardown happened. When
+                # teardown_session is False the session is intentionally
+                # preserved, so a later call (e.g. after the flag is flipped)
+                # must still be able to act.
+                self._teardown_complete = True
+                self.logger.info(
+                    "[GLOBAL] Successfully tore down the session(s) "
+                    "as requested by the user!"
+                )
+            else:
+                self.logger.info(
+                    f"[GLOBAL] Not tearing down the Session ID {self.session_id} as "
+                    "requested by the user!"
+                )
+
+        else:
+            # No session to remove — the guard's invariant is already satisfied.
+            self._teardown_complete = True
+            self.logger.warning(
+                "No session object found and hence the tear down is a NO-OP"
+            )
+
+    @contextmanager
+    def _unreplayed_operation(
+        self, timeout_seconds: float, phase: str, *, request_ceiling: float | None = None
+    ) -> t.Iterator[None]:
+        """Keep a failed operation fenced until its state is reconciled externally."""
+        fence = self._lifecycle_fence
+        with (
+            self.request_deadline(timeout_seconds, phase),
+            self.guarded_mutation_worker(),
+        ):
+            state = self._request_deadline_state
+            previous_no_replay = getattr(state, "no_replay", False)
+            previous_ceiling = getattr(state, "request_ceiling", None)
+            state.no_replay = True
+            if request_ceiling is not None:
+                state.request_ceiling = (
+                    min(previous_ceiling, request_ceiling)
+                    if previous_ceiling is not None
+                    else request_ceiling
+                )
+            try:
+                yield
+                if time.monotonic() >= state.deadline:
+                    raise IxiaOperationTimeoutError(
+                        f"{phase} completed after its deadline", deadline_expired=True
+                    )
+            except BaseException as error:
+                # A client exception (including a 202 error body) does not
+                # prove the vendor stopped applying the mutation.
+                reason = f"{phase} did not complete ({type(error).__name__})"
+                if fence is None:
+                    self._quarantine_session(reason)
+                else:
+                    fence.retain(reason)
+                error.add_note(f"IXIA session quarantined: {reason}")
+                raise
+            finally:
+                state.no_replay = previous_no_replay
+                state.request_ceiling = previous_ceiling
+
+    def _verify_started_capture_phase(
+        self, phase: IxiaPacketCapturePhase, phase_name: str, timeout_seconds: float
+    ) -> None:
+        try:
+            if timeout_seconds <= 0:
+                self.retain_lifecycle("Capture start exhausted its shared read allowance")
+                raise IxiaOperationTimeoutError("Capture verification allowance expired", deadline_expired=True)
+            with self._unreplayed_operation(
+                timeout_seconds, "capture phase verification", request_ceiling=60.0
+            ):
+                self.verify_packet_captures_active(dict(phase.vport_hrefs))
+        except BaseException as error:
+            # A failed read does not prove a pending write. Keep the known
+            # start fenced because we cannot prove all owned captures are active.
+            error.add_note(
+                "StartCapture returned; read-only capture verification did not finish "
+                f"successfully for IXIA session {phase.session_identity}, phase {phase_name}, "
+                f"vports {phase.vport_hrefs}. Keep leases held. The cleanup owner must "
+                "verify the exact session name, port ownership, capture state and absence "
+                "of outstanding writes before authorized removal with ixia_session_cli "
+                "delete-session --expected-name. Do not repost StartCapture."
+            )
+            raise
+
+    def apply_changes_once(
+        self, timeout_seconds: float, *, on_post: t.Callable[[], None] | None = None
+    ) -> None:
+        """Apply staged changes without repost, abort, or automatic recovery.
+
+        Callers own the enclosing transaction (stage, readback and any proved
+        rollback). A failed apply leaves that session unavailable for rollback
+        until an owner can reconcile the vendor operation and remote state.
+        """
+        with self._unreplayed_operation(timeout_seconds, "ApplyOnTheFly"):
+            receipt = _ApplyReceipt(on_post)
+            self._request_deadline_state.apply_receipt = receipt
+            try:
+                self.ixnetwork.Globals.Topology.ApplyOnTheFly()
+                if not receipt.posted or not receipt.terminal_success:
+                    raise IxiaOperationStateError(
+                        "ApplyOnTheFly has no authoritative terminal SUCCESS"
+                    )
+            finally:
+                del self._request_deadline_state.apply_receipt
+
+    def finish_packet_capture_phase(
+        self,
+        phase: IxiaPacketCapturePhase,
+        *,
+        timeout_seconds: float,
+        verification_timeout_seconds: float | None = None,
+    ) -> t.Dict[str, str]:
+        """Stop once, verify stopped, then export one exact control file per vport."""
+        if self._packet_capture_phase != phase:
+            raise IxiaOperationStateError("Capture phase is not active on this session")
+        verification_timeout = (
+            timeout_seconds
+            if verification_timeout_seconds is None
+            else verification_timeout_seconds
+        )
+        if type(verification_timeout) not in {int, float} or not (
+            0 < verification_timeout < float("inf") and 0 < timeout_seconds < float("inf")
+        ):
+            raise ValueError("Capture timeout must be finite and positive")
+        reads = _CapturePhaseBudget(verification_timeout)
+        with self.request_deadline(2 * timeout_seconds + verification_timeout, "capture phase finish lifetime"), ExitStack() as worker:
+            with self._capture_phase_reads(reads, "capture phase finish preparation", retain=True):
+                worker.enter_context(self.guarded_mutation_worker())
+                if (
+                    self._packet_capture_phase != phase
+                    or self._remote_session_identity() != phase.session_identity
+                ):
+                    raise IxiaOperationStateError("Capture phase is not active on this session")
+                self._reresolve_capture_phase_vports(phase)
+            with self._unreplayed_operation(timeout_seconds, "capture phase finish"):
+                self.ixnetwork.StopCapture()
+                self._capture_stopped = True
+            with self._capture_phase_reads(reads, "capture phase stopped verification", retain=True):
+                self._require_capture_phase_idle(self._reresolve_capture_phase_vports(phase))
+            with self._capture_phase_reads(reads, "capture phase export preparation", retain=True):
+                names = {interface: vport.Name for interface, vport in self._reresolve_capture_phase_vports(phase).items()}
+            with self._unreplayed_operation(timeout_seconds, "capture phase export"):
+                try:
+                    paths = self._save_packet_captures_by_name(names, phase.export_name, software_only=True)
+                except Exception as error:
+                    raise ValueError(f"Failed to batch-save captures: {error}") from error
+            self._packet_capture_phase = None
+            return paths
+
+    @contextmanager
+    def guarded_mutation_worker(self) -> t.Iterator[None]:
+        """Hold admission and the session mutation lock through exact readback."""
+        fence = self._lifecycle_fence
+        if fence is not None and fence.worker_busy:
+            raise IxiaOperationStateError("IXIA is not idle for an exclusive worker")
+        expiry = getattr(self._request_deadline_state, "deadline", None)
+        transaction = (
+            self.mutation_transaction() if expiry is None
+            else self.mutation_transaction(expires_at_monotonic=expiry)
+        )
+        with (
+            self._sdk_admission_lock(),
+            fence.worker() if fence is not None else nullcontext(),
+            transaction,
+        ):
+            yield
+
+    def retain_lifecycle(self, reason: str) -> None:
+        """Fence immediately, without waiting for the worker or contacting IXIA."""
+        fence = self._lifecycle_fence
+        if fence is not None:
+            fence.retain(reason)
+        else:
+            with self._scenario_quarantine_guard():
+                if self._session_quarantine_reason is None:
+                    self._session_quarantine_reason = reason
+
+    def seal_lifecycle_for_teardown(self, timeout_seconds: float = 30.0) -> bool:
+        deadline = self._begin_lifecycle_teardown(timeout_seconds)
+        fence = self._lifecycle_fence
+        if fence is None:
+            return False
+        try:
+            with self._sdk_admission_lock(deadline):
+                if self.session_quarantined_nonblocking():
+                    fence.retain("cleanup encountered an unverified IXIA session")
+                    raise IxiaSessionQuarantinedError("Unverified IXIA session cannot be removed")
+                return fence.seal_for_cleanup()
+        except IxiaMutationLockTimeoutError as error:
+            fence.retain("cleanup could not quiesce IXIA statistics or transport")
+            raise IxiaSessionQuarantinedError("IXIA statistics/transport did not quiesce for cleanup") from error
+
+    def start_packet_capture_phase(
+        self,
+        hostname: str,
+        interfaces: t.Sequence[str],
+        phase_name: str,
+        *,
+        timeout_seconds: float,
+        verification_timeout_seconds: float | None = None,
+    ) -> IxiaPacketCapturePhase:
+        """Start and verify one software capture across a dedicated session."""
+        if (
+            self.force_take_port_ownership
+            or self.is_existing_session
+            or not self.teardown_session
+        ):
+            raise IxiaOperationStateError(
+                "Capture phase requires a run-owned session without forced port ownership"
+            )
+        if (
+            not interfaces
+            or not all(interfaces)
+            or len(set(interfaces)) != len(interfaces)
+        ):
+            raise ValueError("Capture phase requires distinct non-empty interfaces")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", phase_name):
+            raise ValueError("Invalid capture phase name")
+        verification_timeout = (
+            timeout_seconds
+            if verification_timeout_seconds is None
+            else verification_timeout_seconds
+        )
+        if not 0 < verification_timeout < float("inf") or not 0 < timeout_seconds < float("inf"):
+            raise ValueError("Capture timeout must be finite and positive")
+        export_name = f"{phase_name}_{uuid.uuid4().hex}"
+        reads = _CapturePhaseBudget(verification_timeout)
+        with self.request_deadline(timeout_seconds + verification_timeout, "capture phase lifetime"), ExitStack() as worker:
+            with self._capture_phase_reads(reads, "capture phase preparation"):
+                worker.enter_context(self.guarded_mutation_worker())
+                identity, vports = self._prepare_capture_phase(hostname, interfaces)
+                hrefs = tuple((interface, vport.href) for interface, vport in vports.items())
+            writes = _CapturePhaseBudget(timeout_seconds)
+            self._configure_capture_phase_vports(vports, reads, writes)
+            with self._capture_phase_writes(writes, "capture phase start"):
+                self.ixnetwork.StartCapture()
+                self._capture_stopped = False
+            phase = IxiaPacketCapturePhase(hostname, identity, hrefs, export_name)
+            self._verify_started_capture_phase(phase, phase_name, reads.remaining_seconds)
+            self._packet_capture_phase = phase
+            return phase
+
+    @property
+    def teardown_complete(self) -> bool:
+        return self._teardown_complete
+
+    def unreplayed_mutation(
+        self, timeout_seconds: float, label: str
+    ) -> AbstractContextManager[None]:
+        """Bound a transactional write batch without reconnecting or replaying it."""
+        return self._unreplayed_operation(timeout_seconds, label)
+
+    def begin_lifecycle_teardown(self, timeout_seconds: float = 30.0) -> float:
+        return self._begin_lifecycle_teardown(timeout_seconds)
+
+    def seal_lifecycle_before(self, deadline: float) -> bool:
+        return self._seal_lifecycle_before(deadline)

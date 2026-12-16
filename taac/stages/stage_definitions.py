@@ -108,6 +108,7 @@ from taac.steps.step_definitions import (
     create_route_convergence_health_check_step,
     create_rss_start_step,
     create_rss_stop_step,
+    create_run_task_step,
     create_service_convergence_step,
     create_service_interruption_step,
     create_session_churn_step,
@@ -3264,6 +3265,67 @@ def create_fauu_drain_undrain_stage(  # noqa: C901
         )
 
     return Stage(steps=steps)
+
+
+def create_ebb14_fy27_capture_steps(
+    device_name: str,
+    phase: str,
+    interfaces: Sequence[str],
+    *,
+    timeout_seconds: float,
+) -> tuple[list[Step], list[Step]]:
+    """Build the capture-only brackets for one FY27 EBB-14 phase."""
+    if phase not in {"drain", "undrain"}:
+        raise ValueError("Expected the EBB-14 drain or undrain phase")
+    if len(interfaces) != 3 or len(set(interfaces)) != 3 or not all(interfaces):
+        raise ValueError("Expected one eBGP and two distinct iBGP interfaces")
+
+    # One vport lookup and two selects per port: seven bounded 60s reads plus margin.
+    verification_timeout_seconds = 480
+
+    def task(action: str) -> Step:
+        return create_run_task_step(
+            task_name="ixia_packet_capture",
+            params_dict={
+                "hostname": device_name,
+                "phase": phase,
+                "mode": f"{action}_ebb14_phase",
+                "interfaces": list(interfaces),
+                "timeout_seconds": timeout_seconds,
+                "verification_timeout_seconds": verification_timeout_seconds,
+            },
+            description=f"{action.capitalize()} IXIA captures for plane {phase}",
+            ixia_needed=True,
+            start_traffic=False,
+        )
+
+    pcaps = {
+        role: f"bgp_plane_{phase}_{role}.pcap"
+        for role in ("ebgp", "ibgp_source_1", "ibgp_source_2")
+    }
+    return (
+        [
+            task("start"),
+            create_longevity_step(
+                duration=5,
+                description="Brief pause to ensure IXIA capture is ready (5 seconds)",
+            ),
+        ],
+        [
+            task("finish"),
+            *(
+                create_drain_convergence_verification_step(
+                    pcap_filename=pcaps[role],
+                    max_convergence_time_seconds=600,
+                    expected_as_path_asn=None,
+                    phase=f"{phase} ({role})",
+                    use_pcap_analysis=True,
+                )
+                for role in ("ibgp_source_1", "ibgp_source_2", "ebgp")
+            ),
+            create_consolidated_convergence_report_step(phase=phase, pcap_files=pcaps),
+        ],
+    )
 
 
 def create_plane_drain_undrain_stage(  # noqa: C901

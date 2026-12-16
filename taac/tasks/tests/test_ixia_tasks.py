@@ -6,14 +6,17 @@ import threading
 import typing as t
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from ixnetwork_restpy.errors import BadRequestError
 from later.unittest import TestCase
+from neteng.test_infra.dne.taac.ixia.ixia import Ixia, IxiaLifecycleFence
 from taac.tasks.ixia_tasks import (
     _resolve_prefix_slots,
     _retry_ixia_busy_operation,
     IxiaEnableDisableBgpPrefixes,
+    IxiaPacketCaptureTask,
 )
 
 _PREFIX_COUNT = 50000
@@ -53,6 +56,229 @@ def _pool(number_of_addresses: int) -> SimpleNamespace:
     """Minimal stand-in for an IxNetwork prefix-pool node (only NumberOfAddresses
     is read by the helper)."""
     return SimpleNamespace(NumberOfAddresses=number_of_addresses)
+
+
+class Ebb14PacketCaptureTaskTest(TestCase):
+    _INTERFACES = ("Ethernet3/35/1", "Ethernet3/35/2", "Ethernet3/35/3")
+
+    def setUp(self) -> None:
+        self.ixia = MagicMock(
+            force_take_port_ownership=False,
+            is_existing_session=False,
+            teardown_session=True,
+            assert_session_not_quarantined=MagicMock(),
+        )
+        self.shared = {}
+        self.paths = {}
+        self.enterContext(
+            patch.object(IxiaPacketCaptureTask, "_pcap_path_storage", self.paths)
+        )
+
+    async def _step(self, phase: str, mode: str, **overrides) -> None:
+        await IxiaPacketCaptureTask(ixia=self.ixia, shared_data=self.shared).run(
+            {
+                "hostname": "dut.example.com",
+                "mode": f"{mode}_ebb14_phase",
+                "phase": phase,
+                "interfaces": list(self._INTERFACES),
+                "timeout_seconds": 30,
+                **overrides,
+            }
+        )
+
+    def _armed_capture(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            vport_hrefs=tuple(
+                (interface, f"/vport/{i}")
+                for i, interface in enumerate(self._INTERFACES)
+            )
+        )
+
+    async def test_retained_session_keeps_prior_evidence_before_capture_dispatch(
+        self,
+    ) -> None:
+        with patch.object(Ixia, "__init__", lambda self: None):
+            ixia: Any = Ixia()
+        ixia.force_take_port_ownership = False
+        ixia.is_existing_session = False
+        ixia.teardown_session = True
+        ixia._bounded_apply_lock = threading.RLock()
+        ixia._request_deadline_state = threading.local()
+        ixia._session_quarantine_reason = None
+        ixia._scenario_quarantine_record = None
+        ixia._tracer = None
+        ixia._lifecycle_fence = IxiaLifecycleFence()
+        ixia._lifecycle_fence.retain("retained capture test")
+        ixia._packet_capture_phase = None
+        ixia.ixnetwork = MagicMock()
+        old = {"bgp_plane_drain_ebgp.pcap": "preserved-old-run.cap"}
+        paths = dict(old)
+        task = IxiaPacketCaptureTask(ixia=ixia, shared_data={})
+        with (
+            patch.object(IxiaPacketCaptureTask, "_pcap_path_storage", paths),
+            patch.object(
+                ixia,
+                "start_packet_capture_phase",
+                wraps=ixia.start_packet_capture_phase,
+            ) as start,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "retained"):
+                await task.run(
+                    {
+                        "hostname": "dut.example.com",
+                        "mode": "start_ebb14_phase",
+                        "phase": "drain",
+                        "interfaces": [
+                            "Ethernet3/35/1",
+                            "Ethernet3/35/2",
+                            "Ethernet3/35/3",
+                        ],
+                        "timeout_seconds": 30,
+                    }
+                )
+            self.assertEqual(old, paths)
+            start.assert_not_called()
+        ixia.ixnetwork.assert_not_called()
+        ixia.ixnetwork.StartCapture.assert_not_called()
+        self.assertIsNone(ixia._packet_capture_phase)
+        self.assertNotIn("ebb14_capture:dut.example.com:drain", task._data)
+        self.assertTrue(ixia.session_quarantined)
+
+    async def test_both_phases_publish_six_distinct_capture_verdict_inputs(
+        self,
+    ) -> None:
+        roles = ("ebgp", "ibgp_source_1", "ibgp_source_2")
+        expected = {}
+        for phase in ("drain", "undrain"):
+            handle = self._armed_capture()
+            filenames = [f"bgp_plane_{phase}_{role}.pcap" for role in roles]
+            for name in filenames:
+                self.paths[name] = "old-run.cap"
+            self.ixia.start_packet_capture_phase.return_value = handle
+            await self._step(phase, "start")
+            self.ixia.start_packet_capture_phase.assert_called_with(
+                "dut.example.com",
+                self._INTERFACES,
+                f"plane_{phase}",
+                timeout_seconds=30,
+            )
+            self.assertTrue(set(filenames).isdisjoint(self.paths))
+            remote = {
+                interface: f"captures/{phase}/{i}.cap"
+                for i, interface in enumerate(self._INTERFACES)
+            }
+            self.ixia.finish_packet_capture_phase.return_value = remote
+            await self._step(phase, "finish")
+            self.ixia.finish_packet_capture_phase.assert_called_with(
+                handle, timeout_seconds=30
+            )
+            expected.update(zip(filenames, remote.values(), strict=True))
+        self.assertEqual(expected, self.paths)
+        self.assertEqual(6, len(set(self.paths.values())))
+        self.assertEqual(self.ixia.start_packet_capture_phase.call_count, 2)
+        self.assertEqual(self.ixia.finish_packet_capture_phase.call_count, 2)
+
+    async def test_unowned_capture_keeps_prior_evidence_before_any_start(self) -> None:
+        old = {"bgp_plane_drain_ebgp.pcap": "preserved-old-run.cap"}
+        self.paths.update(old)
+        for flag, invalid, normal in (
+            ("force_take_port_ownership", True, False),
+            ("is_existing_session", True, False),
+            ("teardown_session", False, True),
+        ):
+            with self.subTest(flag=flag):
+                setattr(self.ixia, flag, invalid)
+                with self.assertRaisesRegex(ValueError, "run-owned"):
+                    await self._step("drain", "start")
+                self.assertEqual(old, self.paths)
+                self.ixia.start_packet_capture_phase.assert_not_called()
+                setattr(self.ixia, flag, normal)
+
+    async def test_verification_budget_is_independent_of_start_budget(self) -> None:
+        self.ixia.start_packet_capture_phase.return_value = self._armed_capture()
+        await self._step("drain", "start", verification_timeout_seconds=480)
+        self.ixia.start_packet_capture_phase.assert_called_once_with(
+            "dut.example.com",
+            self._INTERFACES,
+            "plane_drain",
+            timeout_seconds=30,
+            verification_timeout_seconds=480,
+        )
+
+    async def test_invalid_verification_budget_keeps_prior_capture_inputs(self) -> None:
+        old = {"bgp_plane_drain_ebgp.pcap": "preserved-old-run.cap"}
+        self.paths.update(old)
+        for timeout in (True, 0, -1, float("nan"), float("inf"), "480"):
+            with self.subTest(timeout=timeout):
+                with self.assertRaisesRegex(ValueError, "verification"):
+                    await self._step(
+                        "drain", "start", verification_timeout_seconds=timeout
+                    )
+                self.assertEqual(old, self.paths)
+                self.ixia.start_packet_capture_phase.assert_not_called()
+                self.ixia.assert_session_not_quarantined.assert_not_called()
+
+    async def test_finish_verification_budget_is_independent_of_write_budget(
+        self,
+    ) -> None:
+        handle = self._armed_capture()
+        self.ixia.start_packet_capture_phase.return_value = handle
+        await self._step("drain", "start")
+        remote = {
+            interface: f"captures/drain/{index}.cap"
+            for index, interface in enumerate(self._INTERFACES)
+        }
+        self.ixia.finish_packet_capture_phase.return_value = remote
+        await self._step("drain", "finish", verification_timeout_seconds=480)
+        self.ixia.finish_packet_capture_phase.assert_called_once_with(
+            handle, timeout_seconds=30, verification_timeout_seconds=480
+        )
+        self.assertEqual(set(remote.values()), set(self.paths.values()))
+
+    async def test_invalid_finish_verification_budget_preserves_armed_phase_and_evidence(
+        self,
+    ) -> None:
+        handle = self._armed_capture()
+        self.ixia.start_packet_capture_phase.return_value = handle
+        await self._step("drain", "start")
+        old = {"bgp_plane_drain_ebgp.pcap": "preserved-old-run.cap"}
+        self.paths.update(old)
+        for timeout in (True, 0, -1, float("nan"), float("inf"), "480"):
+            with self.subTest(timeout=timeout):
+                with self.assertRaisesRegex(ValueError, "verification"):
+                    await self._step(
+                        "drain", "finish", verification_timeout_seconds=timeout
+                    )
+                self.assertEqual(old, self.paths)
+                self.ixia.finish_packet_capture_phase.assert_not_called()
+        remote = {
+            interface: f"captures/drain/{index}.cap"
+            for index, interface in enumerate(self._INTERFACES)
+        }
+        self.ixia.finish_packet_capture_phase.return_value = remote
+        await self._step("drain", "finish", verification_timeout_seconds=480)
+        self.ixia.finish_packet_capture_phase.assert_called_once_with(
+            handle, timeout_seconds=30, verification_timeout_seconds=480
+        )
+
+    async def test_failed_manifest_publishes_no_partial_verdict_input(self) -> None:
+        self.ixia.start_packet_capture_phase.return_value = self._armed_capture()
+        await self._step("drain", "start")
+        self.ixia.finish_packet_capture_phase.return_value = dict.fromkeys(
+            self._INTERFACES, "same-file.cap"
+        )
+        with self.assertRaisesRegex(ValueError, "three distinct files"):
+            await self._step("drain", "finish")
+        self.assertEqual({}, self.paths)
+
+    async def test_phase_rejects_changed_interfaces_before_stop(self) -> None:
+        self.ixia.start_packet_capture_phase.return_value = self._armed_capture()
+        await self._step("drain", "start")
+        with self.assertRaisesRegex(ValueError, "not armed for these interfaces"):
+            await self._step(
+                "drain", "finish", interfaces=list(reversed(self._INTERFACES))
+            )
+        self.ixia.finish_packet_capture_phase.assert_not_called()
 
 
 class ResolvePrefixSlotsTest(unittest.TestCase):

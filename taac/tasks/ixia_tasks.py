@@ -5,6 +5,7 @@ import asyncio
 import functools
 import ipaddress
 import json
+import math
 import random
 import threading
 import time
@@ -2571,20 +2572,30 @@ class IxiaPacketCaptureTask(BaseTask):
 
     async def run(self, params: t.Dict[str, t.Any]) -> None:
         """
-        Manage IXIA packet capture lifecycle.
+        Manage legacy per-port or coordinated FY27 EBB-14 packet capture.
 
-        This task handles starting, stopping, and saving packet captures on IXIA ports.
-        It captures at the BGP monitor (IXIA side) for accurate convergence measurement.
+        Legacy start/stop/save modes track one interface by capture_id. FY27
+        start_ebb14_phase/finish_ebb14_phase modes use runner-shared phase state
+        for the eBGP interface and both iBGP interfaces. Start requires a
+        run-owned, non-quarantined session with NoForce and enabled teardown.
+        Finish publishes three distinct phase PCAP paths only after validation.
 
         Args (from params dict):
-            hostname: Device hostname (for interface lookup)
-            interface: Interface name on device
-            mode: "start", "stop", or "save"
-            capture_filter: BPF filter (default: "tcp port 179")
-            pcap_filename: Filename for saved PCAP (for save mode)
-            capture_id: Unique ID to track vport_href across steps
+            hostname: Device hostname for interface lookup.
+            mode: start, stop, save, start_ebb14_phase or finish_ebb14_phase.
+            interface: Single interface for legacy modes.
+            capture_filter: Optional legacy BPF filter; empty captures all.
+            pcap_filename: Legacy save filename.
+            capture_id: Legacy per-port identity.
+            phase: drain or undrain for FY27 phase modes.
+            interfaces: eBGP followed by both distinct iBGP interfaces.
+            timeout_seconds: Positive finite FY27 capture operation budget.
+            verification_timeout_seconds: Optional positive phase verification budget.
         """
         mode = params["mode"]
+        if mode in {"start_ebb14_phase", "finish_ebb14_phase"}:
+            self._run_ebb14_phase(mode, params)
+            return
         hostname = params["hostname"]
         interface = params["interface"]
         capture_id = params.get("capture_id", f"{hostname}:{interface}")
@@ -2655,6 +2666,103 @@ class IxiaPacketCaptureTask(BaseTask):
             raise ValueError(
                 f"Invalid mode: {mode}. Must be 'start', 'stop', or 'save'"
             )
+
+    def _run_ebb14_phase(self, mode: str, params: t.Dict[str, t.Any]) -> None:
+        hostname = params["hostname"]
+        phase = params["phase"]
+        if phase not in {"drain", "undrain"}:
+            raise ValueError("Unknown EBB-14 capture phase")
+        interfaces = tuple(params["interfaces"])
+        if (
+            len(interfaces) != 3
+            or len(set(interfaces)) != 3
+            or not all(
+                isinstance(interface, str) and interface for interface in interfaces
+            )
+        ):
+            raise ValueError(
+                "EBB-14 requires an eBGP interface and two iBGP interfaces"
+            )
+        if self._shared_data is None:
+            raise ValueError("EBB-14 phase capture requires runner-owned shared data")
+        timeout = params["timeout_seconds"]
+        if (
+            type(timeout) not in {int, float}
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("EBB-14 capture needs a finite positive timeout")
+        verification_timeout = params.get("verification_timeout_seconds")
+        if verification_timeout is not None and (
+            type(verification_timeout) not in {int, float}
+            or not math.isfinite(verification_timeout)
+            or verification_timeout <= 0
+        ):
+            raise ValueError(
+                "EBB-14 capture verification needs a finite positive timeout"
+            )
+        names = tuple(
+            f"bgp_plane_{phase}_{role}.pcap"
+            for role in ("ebgp", "ibgp_source_1", "ibgp_source_2")
+        )
+        state = self._data
+        key = f"ebb14_capture:{hostname}:{phase}"
+        previous = state[key] if key in state else None
+        ixia = self.ixia
+        if mode == "start_ebb14_phase":
+            if previous is not None:
+                raise ValueError("EBB-14 capture phase is already armed")
+            if (
+                ixia.force_take_port_ownership
+                or ixia.is_existing_session
+                or not ixia.teardown_session
+            ):
+                raise ValueError(
+                    "EBB-14 capture requires a run-owned session without forced port ownership"
+                )
+            ixia.assert_session_not_quarantined()
+            for name in names:
+                self._pcap_path_storage.pop(name, None)
+            state[key] = ixia.start_packet_capture_phase(
+                hostname,
+                interfaces,
+                f"plane_{phase}",
+                timeout_seconds=timeout,
+                **(
+                    {"verification_timeout_seconds": verification_timeout}
+                    if verification_timeout is not None
+                    else {}
+                ),
+            )
+            return
+
+        if previous is None or tuple(dict(previous.vport_hrefs)) != interfaces:
+            raise ValueError("EBB-14 capture phase is not armed for these interfaces")
+        paths = ixia.finish_packet_capture_phase(
+            previous,
+            timeout_seconds=timeout,
+            **(
+                {"verification_timeout_seconds": verification_timeout}
+                if verification_timeout is not None
+                else {}
+            ),
+        )
+        # Publish no verdict input until the complete phase export is validated.
+        if (
+            set(paths) != set(interfaces)
+            or len(set(paths.values())) != 3
+            or not all(paths.values())
+        ):
+            raise ValueError(
+                "EBB-14 capture export did not return three distinct files"
+            )
+        self._pcap_path_storage.update(
+            {
+                name: paths[interface]
+                for name, interface in zip(names, interfaces, strict=True)
+            }
+        )
+        state[key] = None
 
 
 class InvokeIxiaApiTask(BaseTask):

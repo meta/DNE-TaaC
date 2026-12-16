@@ -1300,10 +1300,40 @@ class TestSetupOrchestrator:
         )
 
     async def async_tearDown(self, strict_ixia_cleanup: bool = False) -> None:
+        try:
+            ixia_cleaned_before_release = await self._close_ixia_lifecycle()
+        except (Exception, asyncio.CancelledError) as error:
+            if not TAAC_OSS:
+                try:
+                    await asyncio.wait_for(
+                        self._async_tearDown_internal(
+                            strict_ixia_cleanup,
+                            retained_service_cleanup_only=True,
+                        ),
+                        120.0,
+                    )
+                except (Exception, asyncio.CancelledError) as cleanup_error:
+                    error.add_note(
+                        f"Independent service cleanup failed: {type(cleanup_error).__name__}: {cleanup_error}"
+                    )
+            ownership = (
+                "caller owns reservation retention and expiry; TAAC does not certify the physical reservation lifetime"
+                if self._skip_basset_reservation
+                else "TAAC did not release its reservations; Basset job-end reaping or expiry may still free these resources; manual physical containment is required"
+            )
+            error.add_note(f"IXIA lifecycle cleanup withheld: {ownership}")
+            raise
         if TAAC_OSS:
-            await self._async_tearDown_oss(strict_ixia_cleanup)
+            if not ixia_cleaned_before_release:
+                await self._async_tearDown_oss(strict_ixia_cleanup)
         else:
-            await self._async_tearDown_internal(strict_ixia_cleanup)
+            if ixia_cleaned_before_release:
+                await self._async_tearDown_internal(
+                    strict_ixia_cleanup,
+                    ixia_cleaned_before_release=True,
+                )
+            else:
+                await self._async_tearDown_internal(strict_ixia_cleanup)
 
     async def _async_tearDown_oss(self, strict_ixia_cleanup: bool) -> None:
         """
@@ -1315,7 +1345,11 @@ class TestSetupOrchestrator:
         await self.async_teardown_ixia_setup(strict=strict_ixia_cleanup)
 
     async def _async_tearDown_internal(  # noqa: C901
-        self, strict_ixia_cleanup: bool
+        self,
+        strict_ixia_cleanup: bool,
+        *,
+        ixia_cleaned_before_release: bool = False,
+        retained_service_cleanup_only: bool = False,
     ) -> None:
         """
         Internal (Meta) teardown path:
@@ -1331,7 +1365,11 @@ class TestSetupOrchestrator:
         )
 
         errors: t.List[Exception] = []
-        if not self._skip_testbed_isolation and self.test_bed_chunker is not None:
+        if (
+            not retained_service_cleanup_only
+            and not self._skip_testbed_isolation
+            and self.test_bed_chunker is not None
+        ):
             try:
                 await self.test_bed_chunker.async_restore_test_bed_connectivity()
             except Exception as error:
@@ -1341,14 +1379,19 @@ class TestSetupOrchestrator:
             await async_remove_taac_coop_patcher_copies(
                 self._coop_checked_devices, self.logger, "TEARDOWN"
             )
-            self._coop_checked_devices = []
+            if not retained_service_cleanup_only:
+                self._coop_checked_devices = []
 
         if self._chef_paused_devices:
             try:
                 await async_resume_chef(self._chef_paused_devices, self.logger)
             except Exception as error:
                 self.logger.warning(f"[CHEF] Failed to resume Chef: {error!r}")
-            self._chef_paused_devices = []
+            if not retained_service_cleanup_only:
+                self._chef_paused_devices = []
+
+        if retained_service_cleanup_only:
+            return
 
         if not self._skip_basset_reservation and self.basset_butler:
             try:
@@ -1365,10 +1408,11 @@ class TestSetupOrchestrator:
             )
             self._query_basset_resources = []
 
-        try:
-            await self.async_teardown_ixia_setup(strict=strict_ixia_cleanup)
-        except Exception as error:
-            errors.append(error)
+        if not ixia_cleaned_before_release:
+            try:
+                await self.async_teardown_ixia_setup(strict=strict_ixia_cleanup)
+            except Exception as error:
+                errors.append(error)
 
         if len(errors) == 1:
             raise errors[0]
@@ -1592,3 +1636,49 @@ class TestSetupOrchestrator:
                     hostname, intf = bpc.endpoint.split(":", 1)
                     ixia_intfs.setdefault(hostname, set()).add(intf)
         return ixia_intfs
+
+    async def _close_ixia_lifecycle(self) -> bool:
+        generator = self.traffic_generator
+        ixia = getattr(generator, "ixia", None)
+        if not isinstance(ixia, TaacIxia):
+            return False
+        deadline = ixia.begin_lifecycle_teardown()
+        try:
+            guarded = await asyncio.wait_for(
+                asyncio.to_thread(ixia.seal_lifecycle_before, deadline),
+                timeout=max(0.0, deadline - time.monotonic()),
+            )
+        except TimeoutError as error:
+            ixia.retain_lifecycle(
+                "IXIA statistics quiescing exceeded its caller deadline"
+            )
+            raise TimeoutError(
+                "IXIA statistics quiescing exceeded its caller deadline"
+            ) from error
+        except asyncio.CancelledError:
+            ixia.retain_lifecycle("IXIA statistics quiescing was cancelled")
+            raise
+        cleanup_owned = (
+            not self._skip_ixia_cleanup
+            and not getattr(generator, "session_id", None)
+            and ixia.teardown_session
+        )
+        if not guarded and not cleanup_owned:
+            return False
+        if not cleanup_owned:
+            ixia.retain_lifecycle("session cleanup is not owned by TAAC")
+            raise RuntimeError("Guarded IXIA lifecycle requires a run-owned session")
+        try:
+            await self.async_teardown_ixia_setup(strict=True)
+        except asyncio.CancelledError as error:
+            ixia.retain_lifecycle("IXIA session removal worker was cancelled")
+            error.add_note(
+                "IXIA session removal and reservation release are unverified"
+            )
+            raise
+        if not ixia.teardown_complete:
+            ixia.retain_lifecycle("IXIA session cleanup did not complete")
+            raise RuntimeError(
+                "Guarded IXIA lifecycle requires completed session removal"
+            )
+        return True

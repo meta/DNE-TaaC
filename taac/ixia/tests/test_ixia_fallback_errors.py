@@ -23,8 +23,8 @@ from taac.utils.oss_taac_constants import (
 
 class IxiaFallbackErrorTest(unittest.TestCase):
     def _make_ixia(self) -> Ixia:
-        with patch.object(Ixia, "__init__", lambda self: None):
-            ixia = Ixia()
+        with patch("neteng.test_infra.dne.taac.ixia.ixia.ConfigeratorClient"):
+            ixia = Ixia(session_id=17, chassis_ip="test-ixia.invalid")
         ixia.logger = MagicMock()
         ixia.is_uhd_chassis = False
         ixia.force_take_port_ownership = True

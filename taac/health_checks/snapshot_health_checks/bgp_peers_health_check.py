@@ -134,70 +134,40 @@ class BgpPeersHealthCheck(
 
         pre_data = pre_snapshot.data
         post_data = post_snapshot.data
-
-        self.logger.info(
-            f"Comparison for {obj.name} - Pre: {pre_data.total_paths_received} received, "
+        summary = (
+            f"Pre: {pre_data.total_paths_received} received, "
             f"{pre_data.total_paths_sent} sent, {len(pre_data.peer_data)} peers | "
             f"Post: {post_data.total_paths_received} received, "
             f"{post_data.total_paths_sent} sent, {len(post_data.peer_data)} peers"
         )
+        self.logger.info(f"Comparison for {obj.name} - {summary}")
 
         issues = []
-
-        # Compare total paths
-        if pre_data.total_paths_received != post_data.total_paths_received:
-            issues.append(
-                f"Total paths received changed from {pre_data.total_paths_received} "
-                f"to {post_data.total_paths_received}"
-            )
-
-        if pre_data.total_paths_sent != post_data.total_paths_sent:
-            issues.append(
-                f"Total paths sent changed from {pre_data.total_paths_sent} "
-                f"to {post_data.total_paths_sent}"
-            )
-
-        # Compare per-peer data
-        pre_peers = set(pre_data.peer_data.keys())
-        post_peers = set(post_data.peer_data.keys())
-
-        # Check for missing peers
-        missing_peers = pre_peers - post_peers
-        if missing_peers:
-            issues.append(f"Missing peers in post-snapshot: {missing_peers}")
-
-        # Check for new peers
-        new_peers = post_peers - pre_peers
-        if new_peers:
-            issues.append(f"New peers in post-snapshot: {new_peers}")
-
-        # Compare existing peers
-        common_peers = pre_peers & post_peers
-        for peer in common_peers:
-            pre_peer_data = pre_data.peer_data[peer]
-            post_peer_data = post_data.peer_data[peer]
-
-            if pre_peer_data.prefixes_sent != post_peer_data.prefixes_sent:
+        for peer, pre_peer_data in sorted(pre_data.peer_data.items()):
+            post_peer_data = post_data.peer_data.get(peer)
+            if post_peer_data is None:
+                issues.append(f"Peer {peer}: Established in pre-snapshot, not in post")
+                continue
+            if post_peer_data.prefixes_sent < pre_peer_data.prefixes_sent:
                 issues.append(
-                    f"Peer {peer}: Prefixes sent changed from {pre_peer_data.prefixes_sent} "
+                    f"Peer {peer}: Prefixes sent dropped from {pre_peer_data.prefixes_sent} "
                     f"to {post_peer_data.prefixes_sent}"
                 )
-
-            if pre_peer_data.prefixes_received != post_peer_data.prefixes_received:
+            if post_peer_data.prefixes_received < pre_peer_data.prefixes_received:
                 issues.append(
-                    f"Peer {peer}: Prefixes received changed from {pre_peer_data.prefixes_received} "
+                    f"Peer {peer}: Prefixes received dropped from {pre_peer_data.prefixes_received} "
                     f"to {post_peer_data.prefixes_received}"
                 )
 
         if issues:
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.FAIL,
-                message=f"BGP summary changes detected: {'\n '.join(issues)}",
+                message=f"BGP lost peers or paths since the pre-snapshot ({summary}): {'\n '.join(issues)}",
             )
 
         return hc_types.HealthCheckResult(
             status=hc_types.HealthCheckStatus.PASS,
-            message="BGP summary data is consistent between snapshots",
+            message=f"No BGP peer or path lost since the pre-snapshot ({summary})",
         )
 
     async def get_bgp_summary_data(

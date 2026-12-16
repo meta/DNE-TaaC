@@ -2454,17 +2454,17 @@ def create_bgp_peer_route_snapshot_check(
     parent_prefixes_to_ignore: t.Optional[t.List[str]] = None,
     fail_on_collection_error: bool = False,
 ) -> SnapshotHealthCheck:
-    """Create a snapshot check that BGP per-peer route counts are unchanged across the playbook.
+    """Create a snapshot check that no BGP peer or per-peer route count is lost across the playbook.
 
-    Captures advertised/received route counts per peer at pre/post checkpoints
-    and asserts no churn. Used as a blanket guard around stages that should
-    not affect peer-route exchange.
+    Captures advertised/received route counts per Established peer at pre/post
+    checkpoints. POST fails when a peer Established in PRE is gone or a count
+    dropped; peers and paths that arrive after PRE pass. Used as a blanket
+    guard around stages that should not affect peer-route exchange.
 
     Bare by default. Both ignore lists are CIDR prefixes matched by subnet
     containment, and they filter at different levels:
-        parent_peers_to_ignore: drop matching PEERS from the snapshot entirely.
-            Also suppresses the spurious "new peer" a churn peer produces when
-            it is down at one checkpoint and Established at the other.
+        parent_peers_to_ignore: drop matching PEERS from the snapshot entirely,
+            e.g. a churn peer that may be down at POST.
         parent_prefixes_to_ignore: keep every peer, but strip matching PREFIXES
             out of each peer's counts. Needed when churned routes propagate to
             otherwise-steady peers. NOTE this switches the check off the cheap

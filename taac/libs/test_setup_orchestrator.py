@@ -1,5 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # pyre-unsafe
+from __future__ import annotations
+
 import asyncio
 import dataclasses
 import json
@@ -47,6 +49,12 @@ from taac.utils.taac_log_formatter import (
 from taac.test_as_a_config import types as taac_types
 
 TAAC_OSS = os.environ.get("TAAC_OSS", "").lower() in ("1", "true", "yes")
+
+if not TAAC_OSS:
+    if t.TYPE_CHECKING:
+        from taac.internal.driver.fboss_switch_internal import (
+            FbossSwitchInternal,
+        )
 
 _JQ_ENDPOINT_ACCESS_PATTERN = re.compile(
     r'(?P<dot>\.)(?P<dot_key>"(?:\\.|[^"\\])*")'
@@ -106,6 +114,7 @@ class TestSetupOrchestrator:
         ixia_primary_chassis: t.Optional[str] = None,
         force_take_ixia_port_ownership: bool = True,
         ixia_use_tx_rx_sync: bool = True,
+        use_faas_package_update: bool = False,
     ) -> None:
         self.test_config = test_config
         self.logger = logger
@@ -147,6 +156,15 @@ class TestSetupOrchestrator:
         self._dsf_sequential_update = dsf_sequential_update
         self._allow_disruptive_configs = allow_disruptive_configs
         self._skip_package_update = skip_package_update
+        self.prepare_with_faas = (
+            use_faas_package_update
+            and not TAAC_OSS
+            and not skip_package_update
+            and not desired_pkg_versions
+        )
+        self._faas_phase5_devices: (
+            dict[str, tuple[FbossSwitchInternal, bool]] | None
+        ) = None
         self._override_ixia_traffic_items = override_ixia_traffic_items
         self._cleanup_failed_setup = cleanup_failed_setup
         self._trace_ixia_api = trace_ixia_api
@@ -165,6 +183,7 @@ class TestSetupOrchestrator:
             ixia_profile,
             explicit_ixia_override=bool(ixia_api_server or ixia_session_id),
         )
+        self._retain_faas_reservation = False
         self.selected_ixia_candidate: t.Optional[IxiaCandidate] = None
         self._traffic_generator_backend = (
             "otg"
@@ -941,6 +960,133 @@ class TestSetupOrchestrator:
         if not success:
             raise Exception("Failed to reserve test devices in Basset")
 
+    async def async_prepare_faas_stack(self) -> None:
+        if TAAC_OSS:
+            return
+
+        from taac.driver.driver_constants import FbossOsType
+        from taac.internal.basset_utils import (
+            async_require_basset_ownership,
+        )
+        from taac.internal.driver.fboss_switch_internal import (
+            FbossSwitchInternal,
+        )
+        from taac.internal.faas_preupdate import switch_fqdn
+
+        early_devices: dict[str, tuple[FbossSwitchInternal, bool]] = {}
+        phase5_devices: dict[str, tuple[FbossSwitchInternal, bool]] = {}
+        held_names = {switch_fqdn(name) for name in self._query_reserved_device_names}
+        if self.basset_butler and self.basset_butler.basset_reservation:
+            held_names.update(
+                switch_fqdn(ensemble.name)
+                for ensemble in self.basset_butler.basset_reservation.ensembles
+            )
+
+        for endpoint in self.ixia_candidates[0].endpoints:
+            hostname = endpoint.name
+            driver = await async_get_device_driver(hostname)
+            if not isinstance(driver, FbossSwitchInternal):
+                continue
+            if switch_fqdn(hostname) not in held_names:
+                await async_require_basset_ownership(
+                    hostname, self.test_config.basset_pool
+                )
+            native = await driver.async_get_fboss_os_type() is FbossOsType.NETOS_NATIVE
+            if native and not self._dsf_sequential_update:
+                early_devices[hostname] = (driver, native)
+            else:
+                phase5_devices[hostname] = (driver, native)
+
+        self._faas_phase5_devices = phase5_devices
+        await self._async_update_faas_devices(early_devices)
+
+    async def _async_update_faas_devices(
+        self, devices: dict[str, tuple[FbossSwitchInternal, bool]]
+    ) -> None:
+        for host, (driver, native) in devices.items():
+            await self._async_update_faas_device(host, driver, native=native)
+
+    async def _async_update_faas_device(
+        self, hostname: str, driver: FbossSwitchInternal, *, native: bool
+    ) -> None:
+        if TAAC_OSS:
+            return
+
+        from neteng.netcastle.utils.health_check_utils import (
+            wait_for_agent_state_convergence,
+        )
+        from taac.driver.driver_constants import (
+            DNE_REGRESSION_BASSET_POOL_NAME,
+            FbossOsType,
+        )
+        from taac.internal.faas_preupdate import (
+            async_update_stack,
+            FaasRollCancellationUnconfirmed,
+            FaasRollMayBeActiveError,
+            NATIVE_AGENT_SERVICE,
+            read_native_stack,
+        )
+
+        baseline = {}
+        if native:
+            baseline = read_native_stack(
+                await driver.async_read_netos_service_inventory(),
+                required_services=frozenset({NATIVE_AGENT_SERVICE}),
+            )
+
+        try:
+            classic_dne_lab = (
+                self.test_config.basset_pool == DNE_REGRESSION_BASSET_POOL_NAME
+                and await driver.async_get_fboss_os_type() is FbossOsType.CLASSIC
+            )
+            roll_id = await async_update_stack(
+                hostname,
+                classic_dne_lab=classic_dne_lab,
+                preserve_chef_pause=hostname in self._chef_paused_devices,
+                log_info=self.logger.info,
+            )
+        except (FaasRollMayBeActiveError, FaasRollCancellationUnconfirmed):
+            self._retain_faas_reservation = True
+            raise
+
+        if native:
+            versions = read_native_stack(
+                await driver.async_read_netos_service_inventory(),
+                required_services=frozenset(baseline),
+            )
+            self.logger.info(
+                f"FaaS roll {roll_id}: verified active native WDS on {hostname}: {versions}"
+            )
+        else:
+            await convert_to_async(wait_for_agent_state_convergence)(
+                hostname=hostname, logger=self.logger
+            )
+
+    async def _async_update_packages(self, hostnames: list[str]) -> None:
+        if TAAC_OSS:
+            return
+
+        if self.prepare_with_faas:
+            phase5_devices = none_throws(self._faas_phase5_devices)
+            await self._async_update_faas_devices(
+                {
+                    host: phase5_devices[host]
+                    for host in hostnames
+                    if host in phase5_devices
+                }
+            )
+            return
+        from taac.internal.internal_utils import (
+            update_devices_with_desired_packages,
+        )
+
+        update_devices_with_desired_packages(
+            hostnames,
+            self._desired_pkg_versions,
+            self._allow_disruptive_configs,
+            self.logger,
+        )
+
     async def async_setUp(self) -> None:
         test_device_names = [
             endpoint.name for endpoint in self.ixia_candidates[0].endpoints
@@ -1142,10 +1288,6 @@ class TestSetupOrchestrator:
         self._internal_testbed_prepared = True
 
     async def _async_setUp_internal(self, test_device_names: list[str]) -> None:
-        from taac.internal.internal_utils import (
-            update_devices_with_desired_packages,
-        )
-
         await self.async_prepare_internal_testbed()
         _log = self.logger.warning
 
@@ -1173,21 +1315,11 @@ class TestSetupOrchestrator:
                 with timed_phase("Package update (FDSW devices)", logger=self.logger):
                     for fdsw in fdsw_devices:
                         _log(f"\033[36m[SETUP]\033[0m   Updating {fdsw}")
-                        update_devices_with_desired_packages(
-                            [fdsw],
-                            self._desired_pkg_versions,
-                            self._allow_disruptive_configs,
-                            self.logger,
-                        )
+                        await self._async_update_packages([fdsw])
                         if self.test_config.ignore_down_circuits:
                             await self.async_wait_for_interfaces_to_stabilize()
                 with timed_phase("Package update (other devices)", logger=self.logger):
-                    update_devices_with_desired_packages(
-                        other_devices,
-                        self._desired_pkg_versions,
-                        self._allow_disruptive_configs,
-                        self.logger,
-                    )
+                    await self._async_update_packages(other_devices)
                     if self.test_config.ignore_down_circuits:
                         await self.async_wait_for_interfaces_to_stabilize()
             else:
@@ -1196,12 +1328,7 @@ class TestSetupOrchestrator:
                     f"\033[33m{', '.join(test_device_names)}\033[0m..."
                 )
                 with timed_phase("Package update (all devices)", logger=self.logger):
-                    update_devices_with_desired_packages(
-                        test_device_names,
-                        self._desired_pkg_versions,
-                        self._allow_disruptive_configs,
-                        self.logger,
-                    )
+                    await self._async_update_packages(test_device_names)
                     if self.test_config.ignore_down_circuits:
                         await self.async_wait_for_interfaces_to_stabilize()
         else:
@@ -1393,13 +1520,22 @@ class TestSetupOrchestrator:
         if retained_service_cleanup_only:
             return
 
-        if not self._skip_basset_reservation and self.basset_butler:
+        if self._retain_faas_reservation:
+            self.logger.error(
+                "Retaining the Basset reservation until expiry because the "
+                "NetOS update could still be active"
+            )
+        elif not self._skip_basset_reservation and self.basset_butler:
             try:
                 await async_release_devices_in_basset(self.basset_butler, self.logger)
             except Exception as error:
                 errors.append(error)
 
-        if not self._skip_basset_reservation and self._query_basset_butler:
+        if (
+            not self._retain_faas_reservation
+            and not self._skip_basset_reservation
+            and self._query_basset_butler
+        ):
             errors.extend(
                 await self._async_release_query_resources(
                     self._query_basset_butler,

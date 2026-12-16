@@ -261,8 +261,34 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
             with self.subTest(config=config.name):
                 self.assertEqual("routing.qual", config.basset_pool)
 
+    def test_stage1_default_migrates_only_nrqeb007_ug(self) -> None:
+        migrated = "NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG"
+        create = factory.create_bgp_ebb_full_scale_test_config
+
+        def previous_scale(*args: t.Any, **kwargs: t.Any) -> taac_types.TestConfig:
+            if kwargs.get("name") == migrated:
+                kwargs["scale"] = EBB_FY26_SCALE
+            return create(*args, **kwargs)
+
+        with mock.patch.object(
+            factory, "create_bgp_ebb_full_scale_test_config", side_effect=previous_scale
+        ):
+            previous = runpy.run_module(cicd_ebb_int_tc.__name__)
+        changed = {
+            name
+            for name in cicd_ebb_int_tc.__all__
+            if "_STAGE1_FULL_SCALE_" in name
+            and thrift_to_json(getattr(cicd_ebb_int_tc, name))
+            != thrift_to_json(previous[name])
+        }
+        self.assertEqual({migrated}, changed)
+        self.assertEqual(
+            ["--no-force-ixia-port-ownership"],
+            list(getattr(cicd_ebb_int_tc, migrated).netcastle_cli_args or ()),
+        )
+
     def test_stage1_rollout_boundary_is_exactly_the_named_fy27_canaries(self) -> None:
-        """Only the Stage 1 bindings in `_FY27_CANARY_NAMES` run FY27 scale.
+        """Stage 1 defaults to FY27 except the deferred EBB11 UG binding.
 
         FY27 drops the BGP monitor, splits the Tornado planes over two iBGP
         links, and forces the `ebb` BGP++ platform before the first Bgpcpp
@@ -488,7 +514,16 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
         self.assertEqual(480, fy27["stability_timeout_seconds"])
 
         fy26 = baseline_params(
-            cicd_ebb_int_tc.NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG
+            factory.create_bgp_ebb_full_scale_test_config(
+                NRQEB007_ASH6,
+                name="NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
+                playbooks_selected=EbbPlaneDualScaleFactoryTest._UG_FOUR,
+                profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+                enable_update_group=True,
+                parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+                next_hops=EBB_NEXT_HOPS_IXIA03,
+                scale=EBB_FY26_SCALE,
+            )
         )
         self.assertNotIn("require_stable_baseline", fy26)
         self.assertNotIn("expected_peer_count", fy26)
@@ -1412,6 +1447,7 @@ _FY27_CANARY_NAMES = frozenset(
         "NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
         "NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
         "NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
+        "NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
         "NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
         "NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
         "NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
@@ -3407,13 +3443,13 @@ class EbbPlaneDrainQuiescenceScaleTest(unittest.TestCase):
                 self.assertEqual(5, payload["poll_interval_seconds"])
                 self.assertEqual("per_peer_rib_version", payload["convergence_signal"])
 
-    def test_scheduled_fy26_binding_keeps_the_30s_floor(self) -> None:
+    def test_scheduled_fy27_binding_uses_the_20s_floor(self) -> None:
         config = cicd_ebb_int_tc.NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG
         playbook = next(p for p in config.playbooks or [] if p.name == self._PLAYBOOK)
         payloads = self._counter_verify_params(playbook)
         self.assertEqual(["drain", "undrain"], [p["phase"] for p in payloads])
         for payload in payloads:
-            self.assertEqual(30, payload["quiescence_window_seconds"])
+            self.assertEqual(20, payload["quiescence_window_seconds"])
             self.assertEqual(600, payload["max_convergence_time_seconds"])
             self.assertEqual(5, payload["poll_interval_seconds"])
 
@@ -3549,7 +3585,7 @@ class NrqebScopedRestoreRegistrationsTest(unittest.TestCase):
                 name = f"NRQEB{number:03d}_STAGE1_FULL_SCALE_TEST_CONFIG_{variant}"
                 config = getattr(cicd_ebb_int_tc, name)
                 with self.subTest(config=name):
-                    guarded = variant == "NO_UG" or number in (6, 9)
+                    guarded = name in _FY27_CANARY_NAMES
                     setup = [
                         _json_params(task.params) for task in config.setup_tasks or ()
                     ]
@@ -3601,7 +3637,7 @@ class StandingOpenRFullScaleTest(unittest.TestCase):
     def test_nrq_pairs_only_read_the_owned_standing_link(self) -> None:
         expected = {
             6: (7, "Ethernet3/1/1", 100306, 100, 100),
-            7: (6, "Ethernet3/2/1", 100307, 63, 100),
+            7: (6, "Ethernet3/2/1", 100307, 100, 100),
             8: (9, "Ethernet3/1/1", 100308, 63, 100),
             9: (8, "Ethernet3/2/1", 100309, 100, 100),
         }

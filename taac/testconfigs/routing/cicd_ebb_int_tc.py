@@ -11,19 +11,24 @@ Playbook list. Catalog governance lives in
 ``fbcode/neteng/test_infra/routing_qualification/catalogs/taac/bgp_ebb_catalog.yaml``.
 """
 
+import typing as t
+
 from taac.abstractions.physical_inventory import (
     NRQEB006_ASH6,
     NRQEB007_ASH6,
     NRQEB008_ASH6,
     NRQEB009_ASH6,
+    PhysicalInventory,
 )
 from taac.abstractions.topologies.bounded_ecmp import (
     BOUNDED_ECMP_PARENT_NETWORKS_IXIA03,
 )
 from taac.abstractions.topologies.ebb_full_scale import (
+    EBB_FY26_SCALE,
     EBB_FY27_SCALE,
     EBB_NEXT_HOPS_IXIA03,
     EBB_PARENT_NETWORKS_IXIA03,
+    EbbScaleProfile,
 )
 from taac.abstractions.topologies.egress_peer_scale import (
     EGRESS_PEER_SCALE_PARENT_NETWORKS_IXIA03,
@@ -57,6 +62,17 @@ from taac.test_as_a_config.types import TestConfig
 _OPENR_STANDALONE = BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R
 
 
+def _create_stage1_full_scale_test_config(
+    physical_inventory: PhysicalInventory,
+    *,
+    scale: EbbScaleProfile = EBB_FY27_SCALE,
+    **kwargs: t.Any,
+) -> TestConfig:
+    return create_bgp_ebb_full_scale_test_config(
+        physical_inventory, scale=scale, **kwargs
+    )
+
+
 def _with_testbed_isolation_bypass(config: TestConfig) -> TestConfig:
     """Skip test-bed isolation for characteristic runs on the NRQEB pairs.
 
@@ -70,13 +86,13 @@ def _with_testbed_isolation_bypass(config: TestConfig) -> TestConfig:
 # Each config lists its playbooks inline so what a Conveyor node runs is
 # readable at the node, without resolving a shared constant. A rebalanced
 # Non-UG case can have its UG coverage on a different scheduled device. Every
-# NRQEB006 and NRQEB009 binding runs EBB_FY27_SCALE; NRQEB007 and NRQEB008
-# keep their UG bindings on EBB_FY26_SCALE.
+# Stage 1 defaults to EBB_FY27_SCALE. NRQEB008 UG remains explicitly FY26
+# while its EBB11 route-storm follow-up is deferred.
 # NRQEB006 carries all 1,880 FY27 peers on one ixia03 port CPU, whose IXIA
 # bgpd otherwise runs out of memory when every session re-establishes after a
 # BGP++ restart (T301466507), so both bindings enable compact route storage.
 # CONVEYOR: dne_routing / nrqeb006_stage1_node
-NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_config(
+NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = _create_stage1_full_scale_test_config(
     NRQEB006_ASH6,
     name="NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
     playbooks_selected=[
@@ -87,12 +103,11 @@ NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_co
     enable_update_group=False,
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
-    scale=EBB_FY27_SCALE,
     precheck_convergence=STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
     ixia_bgp_high_scale_route_mode=True,
 )
 
-NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_config(
+NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_UG = _create_stage1_full_scale_test_config(
     NRQEB006_ASH6,
     name="NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
     playbooks_selected=[
@@ -106,14 +121,13 @@ NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_confi
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
     enable_daemon_restart_matrix=True,
-    scale=EBB_FY27_SCALE,
     ixia_bgp_high_scale_route_mode=True,
 )
 
 # CONVEYOR: dne_routing / nrqeb007_stage1_node
 # Reviewed overlapping or calibrating cases are omitted here while the UG
 # config below retains them.
-NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_config(
+NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = _create_stage1_full_scale_test_config(
     NRQEB007_ASH6,
     name="NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
     playbooks_selected=[
@@ -124,10 +138,9 @@ NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_co
     enable_update_group=False,
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
-    scale=EBB_FY27_SCALE,
 )
 
-NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_config(
+NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG = _create_stage1_full_scale_test_config(
     NRQEB007_ASH6,
     name="NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
     playbooks_selected=[
@@ -140,10 +153,10 @@ NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_confi
     enable_update_group=True,
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
-)
+)(netcastle_cli_args=["--no-force-ixia-port-ownership"])
 
 # CONVEYOR: dne_routing / nrqeb008_stage1_node
-NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_config(
+NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = _create_stage1_full_scale_test_config(
     NRQEB008_ASH6,
     name="NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
     playbooks_selected=[
@@ -154,12 +167,12 @@ NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_co
     enable_update_group=False,
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
-    scale=EBB_FY27_SCALE,
 )
 
-NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_config(
+NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG = _create_stage1_full_scale_test_config(
     NRQEB008_ASH6,
     name="NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
+    scale=EBB_FY26_SCALE,
     playbooks_selected=[
         "bgp_ebb_route_storm_playbook",
         "bgp_ebb_multipath_group_oscillation_playbook",
@@ -173,7 +186,7 @@ NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_confi
 )
 
 # CONVEYOR: dne_routing / nrqeb009_stage1_node
-NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_config(
+NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = _create_stage1_full_scale_test_config(
     NRQEB009_ASH6,
     name="NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
     playbooks_selected=[
@@ -193,11 +206,10 @@ NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = create_bgp_ebb_full_scale_test_co
     ),
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
-    scale=EBB_FY27_SCALE,
     precheck_convergence=STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
 )
 
-NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_config(
+NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG = _create_stage1_full_scale_test_config(
     NRQEB009_ASH6,
     name="NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
     playbooks_selected=[
@@ -213,7 +225,6 @@ NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG = create_bgp_ebb_full_scale_test_confi
     bgpcpp_logging_config_override="DBG1;default:async=true",
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
-    scale=EBB_FY27_SCALE,
 )
 
 

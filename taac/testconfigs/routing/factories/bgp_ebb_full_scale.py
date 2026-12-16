@@ -8,6 +8,7 @@ import re
 import typing as t
 import uuid
 from collections import Counter
+from dataclasses import asdict
 
 from taac.abstractions.eos_bgpcpp_setup_tasks import (
     DEFAULT_OPENR_STANDALONE_INJECTION,
@@ -57,6 +58,9 @@ from taac.constants import (
     BgpPlusPlusProfile,
     IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG,
     TESTBED_ISOLATION_BYPASS_TAG,
+)
+from taac.ixia.churn.ebb14_origin import (
+    compile_ebb14_origin_targets,
 )
 from taac.playbooks.routing.bgp_ebb_playbooks import (
     get_bgp_ebb_attribute_churn_playbook,
@@ -1229,6 +1233,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
     profile: BgpPlusPlusProfile,
     *,
     bound: BoundTopology,
+    ebb14_origin_targets: t.Sequence[t.Mapping[str, t.Any]] = (),
     ebgp_prefix_count: int,
     selected_tc7_playbooks: set[str],
     playbooks_selected: t.Sequence[str] | None = None,
@@ -1611,6 +1616,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             precheck_thresholds=full_scale_precheck_thresholds,
             tcp_dump_capture_interface_ebgp=ixia_interface_mimic_ebgp,
             **_ebb_plane_capture_kwargs(bound, scale),
+            ebb14_origin_targets=ebb14_origin_targets,
             # FY26's frozen readiness payload omits the optional range fields.
             ibgp_pnh_start_ipv4s=None
             if scale == EBB_FY26_SCALE
@@ -1623,8 +1629,12 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
             bgp_mon_parent_network=bound_bgp_mon_network,
             quiescence_window_seconds=scale.drain_convergence_quiescence_seconds,
             characterization=OBSERVE_ONLY_ON_DEVICE,
-            characterization_gates=_characterization_gates(
-                "bgp_ebb_plane_drain_undrain_playbook", enable_update_group, scale
+            characterization_gates=(
+                _UG_CHARACTERIZATION_GATES["bgp_ebb_plane_drain_undrain_playbook"]
+                if ebb14_origin_targets and enable_update_group
+                else _characterization_gates(
+                    "bgp_ebb_plane_drain_undrain_playbook", enable_update_group, scale
+                )
             ),
             precheck_convergence=precheck_convergence,
         ),
@@ -2217,6 +2227,18 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
             physical_inventory,
             profile=profile,
             bound=bound,
+            ebb14_origin_targets=(
+                tuple(
+                    asdict(target)
+                    for target in compile_ebb14_origin_targets(compiled.setup_tasks)
+                )
+                if scale != EBB_FY26_SCALE
+                and (
+                    not playbooks_selected
+                    or "bgp_ebb_plane_drain_undrain_playbook" in playbooks_selected
+                )
+                else ()
+            ),
             ebgp_prefix_count=ebgp_prefix_count,
             selected_tc7_playbooks=selected_tc7_playbooks,
             playbooks_selected=(playbooks_selected or None),

@@ -567,6 +567,38 @@ class _TeardownCleanupState:
 _PRECHECK_STAGE_DESCRIPTION = "Prechecks"
 
 
+class Ebb14SetupConfigError(ValueError):
+    """Selected FY27 EBB-14 setup options are not admissible."""
+
+
+def _uses_ebb14_fy27_transition(
+    playbooks: t.Sequence[taac_types.Playbook],
+) -> bool:
+    """Whether an enabled selected plan declares the full EBB-14 transaction."""
+    for playbook in playbooks:
+        if not playbook.enabled:
+            continue
+        steps = [*(playbook.setup_steps or ()), *(playbook.cleanup_steps or ())]
+        for stage in playbook.stages:
+            steps.extend(stage.steps)
+            for branch in stage.concurrent_steps or ():
+                steps.extend(branch.steps)
+        for step in steps:
+            if step.name != taac_types.StepName.CUSTOM_STEP or step.step_params is None:
+                continue
+            try:
+                params = json.loads(step.step_params.json_params or "{}")
+            except json.JSONDecodeError:
+                continue  # Existing step validation owns malformed non-identified payloads.
+            if (
+                isinstance(params, dict)
+                and params.get("custom_step_name") == "ebb14_fy27_transition"
+                and params.get("targets")
+            ):
+                return True
+    return False
+
+
 class TaacRunner:
     def __init__(
         self,
@@ -692,6 +724,14 @@ class TaacRunner:
         self.collect_ixia_diagnostics = collect_ixia_diagnostics
         self.setup_only = setup_only
         self._setup_only_logged = False
+        self._ebb14_setup_options = (
+            force_take_ixia_port_ownership,
+            ixia_session_id,
+            skip_ixia_cleanup,
+        )
+        self._prepared_npi_playbook_names: tuple[str, ...] | None = None
+        self._prepared_empty_non_npi = False
+        self._ebb14_preflight_failed = False
 
         # Netcastle runner specific variables
         self.is_autotester_run = is_autotester_run
@@ -1516,7 +1556,41 @@ class TaacRunner:
             with self.test_summary.tracked_section(name) as section:
                 yield section
 
-    async def async_test_setUp(self) -> None:
+    async def _preflight_ebb14_setup(
+        self, requested: t.Sequence[taac_types.Playbook]
+    ) -> None:
+        self._ebb14_preflight_failed = True
+        npi_active = bool(self.npi_name and self.npi_modules and self.npi_status)
+        selected = await self._resolve_npi_playbooks() if npi_active else requested
+        if _uses_ebb14_fy27_transition(selected):
+            force, session_id, skip_cleanup = self._ebb14_setup_options
+            if force or session_id is not None or skip_cleanup:
+                raise Ebb14SetupConfigError(
+                    "FY27 EBB-14 requires --no-force-ixia-port-ownership, no "
+                    "--ixia-session-id and enabled IXIA cleanup before setup"
+                )
+        if npi_active:
+            self._prepared_npi_playbook_names = tuple(p.name for p in selected)
+        else:
+            self._prepared_empty_non_npi = not selected
+        self._ebb14_preflight_failed = False
+
+    async def async_test_setUp(
+        self, *, playbooks: t.Sequence[taac_types.Playbook] | None = None
+    ) -> None:
+        """Set up resources after optional E14 option admission.
+
+        None preserves the legacy caller path; a supplied list is the known
+        preliminary plan. Active NPI retains precedence, even over an empty
+        requested list. Its effective names are consumed by the first run.
+        Option admission precedes setup. The late guard checks actual session
+        ownership. Setup-only skips admission and NPI selection.
+        """
+        self._prepared_npi_playbook_names = None
+        self._prepared_empty_non_npi = False
+        self._ebb14_preflight_failed = False
+        if playbooks is not None and not self.setup_only:
+            await self._preflight_ebb14_setup(playbooks)
         setup_start_time = int(time.time())
         try:
             async with self.run_monitor.step("Test config setup"):
@@ -1536,6 +1610,8 @@ class TaacRunner:
                 self._skip_test_config_teardown_tasks = False
                 await self._async_run_test_setup()
         except BaseException as error:
+            self._prepared_npi_playbook_names = None
+            self._prepared_empty_non_npi = False
             # The setup slice is the only record of what the chassis was
             # asked to do before it refused, and a setup that raises may
             # never reach `async_test_tearDown`. Publish it here so the
@@ -3194,6 +3270,12 @@ class TaacRunner:
         When --npi-modules and --npi-status are provided, playbooks are
         auto-resolved from the NPI catalog instead.
         """
+        if getattr(self, "_ebb14_preflight_failed", False):
+            raise ValueError("EBB-14 setup preflight failed; no Playbooks may run")
+        prepared_npi_names = getattr(self, "_prepared_npi_playbook_names", None)
+        prepared_empty_non_npi = getattr(self, "_prepared_empty_non_npi", False)
+        self._prepared_npi_playbook_names = None
+        self._prepared_empty_non_npi = False
         if self.setup_only:
             if not self._setup_only_logged:
                 self.logger.warning(
@@ -3204,13 +3286,22 @@ class TaacRunner:
 
         # NPI module-based playbook selection
         if self.npi_name and self.npi_modules and self.npi_status:
-            npi_playbooks = await self._resolve_npi_playbooks()
+            if prepared_npi_names is None:
+                npi_playbooks = await self._resolve_npi_playbooks()
+            elif prepared_npi_names:
+                npi_playbooks = self._resolve_selected_playbooks(
+                    list(prepared_npi_names)
+                )
+            else:
+                npi_playbooks = []
             if not npi_playbooks:
                 self.logger.warning("No playbooks to run from NPI selection.")
                 return
             resolved_playbooks = npi_playbooks
             # Fall through to normal execution with resolved playbooks
         else:
+            if prepared_empty_non_npi:
+                return
             resolved_playbooks = self._resolve_selected_playbooks(playbooks)
         duts = none_throws(duts or self.duts)
         enabled_playbooks = [p for p in resolved_playbooks if p.enabled]
@@ -5201,6 +5292,11 @@ class TaacRunner:
         self.logger.info(f"IXIA REST trace:\n {trace_table}")
 
     async def async_test_tearDown(self) -> None:  # noqa: C901
+        self._prepared_npi_playbook_names = None
+        self._prepared_empty_non_npi = False
+        if getattr(self, "_ebb14_preflight_failed", False):
+            self.test_summary.cleanup()
+            return
         teardown_start = time.time()
         teardown_section: SectionResult | None = None
         teardown_failure: BaseException | None = None

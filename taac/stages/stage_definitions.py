@@ -3328,6 +3328,26 @@ def create_ebb14_fy27_capture_steps(
     )
 
 
+def create_ebb14_fy27_phase_step(
+    device_name: str, phase: str, targets: Sequence[Mapping[str, Any]]
+) -> Step:
+    return Step(
+        name=StepName.CUSTOM_STEP,
+        description=f"FY27 EBB-14 coordinated plane {phase}",
+        step_params=Params(
+            json_params=json.dumps(
+                {
+                    "custom_step_name": "ebb14_fy27_transition",
+                    "hostname": device_name,
+                    "phase": phase,
+                    "targets": list(targets),
+                    "skip_start_traffic": True,
+                }
+            )
+        ),
+    )
+
+
 def create_plane_drain_undrain_stage(  # noqa: C901
     device_name: str,
     prefix_pool_regex: str = ".*IBGP.*PLANE_1.*",
@@ -3346,13 +3366,16 @@ def create_plane_drain_undrain_stage(  # noqa: C901
     verify_restoration: bool = True,
     restoration_settle_timeout_seconds: int = 300,
     tcp_dump_capture_interfaces_ibgp: Sequence[str] | None = None,
+    ebb14_origin_targets: Sequence[Mapping[str, Any]] = (),
 ) -> list[Stage]:
     """
     Create a test stage to verify BGP plane drain/undrain behavior.
 
-    This stage tests BGP's handling of plane-level drain/undrain operations by
-    changing BGP attributes on prefixes for a specific plane. The test captures
-    BGP updates during both drain and undrain phases to verify proper convergence.
+    Legacy stages run separate concurrent IXIA and DUT operations. Nonempty
+    ebb14_origin_targets select the FY27 eight-pool transaction: one coordinated
+    ebb14_fy27_transition per phase, with start_ebb14_phase/finish_ebb14_phase
+    capture brackets on the eBGP interface and both iBGP interfaces. FY27 phases
+    always keep the full soak_time_seconds hold and exact restoration checks.
 
     Capture strategy for the two core interfaces:
     1. iBGP Plane interface (SOURCE): Captures drain updates being SENT with modified attributes
@@ -3360,22 +3383,9 @@ def create_plane_drain_undrain_stage(  # noqa: C901
     2. eBGP interface (FA-UU): Captures when best-path changes are advertised externally
        - Measures end-to-end convergence including path selection
 
-    The test sequence:
-    0. Snapshot the pre-drain peer views, policy names and route count
-    1. Start IXIA packet capture on all configured interfaces for drain phase
-    2. Drain: Change origin attribute to incomplete for specified prefixes
-    3. Drain: Prepend AS_PATH with ASN 65099
-    4. Soak for specified duration after drain
-    5. Save IXIA packet captures for drain phase (all configured interfaces)
-    6. Verify drain convergence inline (max 10 minutes)
-    7. Start IXIA packet capture on all configured interfaces for undrain phase
-    8. Undrain: Revert origin attribute for specified prefixes
-    9. Undrain: Remove AS_PATH prepend
-    10. Soak for specified duration after undrain
-    11. Save IXIA packet captures for undrain phase (all interfaces)
-    12. Verify undrain convergence inline (max 10 minutes)
-    13. Verify the final plane policy, peer views and route count match the
-        step-0 baseline exactly
+    The sequence captures the restoration baseline and drain bracket, runs the
+    drain and its convergence/hold checks, captures the undrain bracket, then
+    runs the undrain and verifies exact final policy, peer and route state.
 
     Args:
         device_name: Name of the device under test
@@ -3405,15 +3415,16 @@ def create_plane_drain_undrain_stage(  # noqa: C901
         restoration_settle_timeout_seconds: How long the restoration check keeps
             re-reading before failing (default: 300)
         tcp_dump_capture_interfaces_ibgp: Nonempty sequence of distinct iBGP SOURCE interfaces, mutually exclusive with the singular input. One preserves legacy capture identities; multiple use ordered _1, _2, ... suffixes.
+        ebb14_origin_targets: Compiled FY27 declarations for all eight 100x1000
+            pools across four planes and both AFIs. Requires the canonical
+            .*IBGP.*PLANE_.* selector, complete pool indices and three capture
+            interfaces. Empty selects the legacy regex-driven path.
 
     Returns:
-        List of 6 Stage objects for BGP plane drain/undrain test:
-        - Stage 1: Pre-drain setup (sequential)
-        - Stage 2: Drain operations (concurrent - IXIA and DUT)
-        - Stage 3: Post-drain verification (sequential)
-        - Stage 4: Pre-undrain setup (sequential)
-        - Stage 5: Undrain operations (concurrent - IXIA and DUT)
-        - Stage 6: Post-undrain verification (sequential)
+        Six stages: pre-drain setup, drain, post-drain verification,
+        pre-undrain setup, undrain and post-undrain verification. Drain and
+        undrain contain separate concurrent branches in legacy mode, or one
+        coordinated FY27 transition when full targets are supplied.
 
     Example:
         # Drain/undrain on Plane 1 iBGP prefixes with three-interface capture
@@ -3446,11 +3457,40 @@ def create_plane_drain_undrain_stage(  # noqa: C901
         if do_pcap
         else ()
     )
-    # Same value for both the drain and the undrain soak: a short settle in
-    # counter/hybrid mode (the RIB-version poll gates the wait instead), the
-    # full fixed soak otherwise.
+    capture_brackets = {}
+    if ebb14_origin_targets:
+        if prefix_pool_regex != ".*IBGP.*PLANE_.*":
+            raise ValueError(
+                "FY27 EBB-14 requires the canonical all-plane prefix pool selector"
+            )
+        if prefix_start_index != 0 or prefix_end_index is not None:
+            raise ValueError("FY27 EBB-14 requires complete pools")
+        if (
+            not do_pcap
+            or not tcp_dump_capture_interface_ebgp
+            or len(ibgp_interfaces) != 2
+        ):
+            raise ValueError("FY27 EBB-14 needs all three capture interfaces")
+        capture_brackets = {
+            phase: create_ebb14_fy27_capture_steps(
+                device_name,
+                phase,
+                (tcp_dump_capture_interface_ebgp, *ibgp_interfaces),
+                timeout_seconds=90,
+            )
+            for phase in ("drain", "undrain")
+        }
     settle_soak_seconds = (
-        counter_convergence_soak_seconds if do_counter_poll else soak_time_seconds
+        soak_time_seconds
+        if ebb14_origin_targets or not do_counter_poll
+        else counter_convergence_soak_seconds
+    )
+    soak_description = (
+        "FY27 full qualification soak"
+        if ebb14_origin_targets
+        else "counter-mode short settle"
+        if do_counter_poll
+        else "pcap-mode full soak"
     )
 
     # Per-peer RIB-version convergence scope. The plane drain applies egress
@@ -3494,37 +3534,40 @@ def create_plane_drain_undrain_stage(  # noqa: C901
             ),
         )
 
-    # Step 1B: Start IXIA packet capture on eBGP interface for drain (if provided)
-    if do_pcap and tcp_dump_capture_interface_ebgp:
+    if capture_brackets:
+        steps_pre_drain.extend(capture_brackets["drain"][0])
+    else:
+        # Step 1B: Start IXIA packet capture on eBGP interface for drain (if provided)
+        if do_pcap and tcp_dump_capture_interface_ebgp:
+            steps_pre_drain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=tcp_dump_capture_interface_ebgp,
+                    mode="start",
+                    capture_id="plane_drain_ebgp",
+                    description="Start IXIA packet capture for drain phase (eBGP to FA-UU)",
+                ),
+            )
+
+        # Step 1C: Start IXIA packet capture on iBGP Plane interfaces for drain
+        for interface, suffix in ibgp_captures:
+            steps_pre_drain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=interface,
+                    mode="start",
+                    capture_id=f"plane_drain_ibgp_source{suffix}",
+                    description=f"Start IXIA packet capture for drain phase (iBGP Plane - SOURCE{suffix})",
+                ),
+            )
+
+        # Step 1A: Brief pause to ensure capture is ready
         steps_pre_drain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=tcp_dump_capture_interface_ebgp,
-                mode="start",
-                capture_id="plane_drain_ebgp",
-                description="Start IXIA packet capture for drain phase (eBGP to FA-UU)",
+            create_longevity_step(
+                duration=5,
+                description="Brief pause to ensure IXIA capture is ready (5 seconds)",
             ),
         )
-
-    # Step 1C: Start IXIA packet capture on iBGP Plane interfaces for drain
-    for interface, suffix in ibgp_captures:
-        steps_pre_drain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=interface,
-                mode="start",
-                capture_id=f"plane_drain_ibgp_source{suffix}",
-                description=f"Start IXIA packet capture for drain phase (iBGP Plane - SOURCE{suffix})",
-            ),
-        )
-
-    # Step 1A: Brief pause to ensure capture is ready
-    steps_pre_drain.append(
-        create_longevity_step(
-            duration=5,
-            description="Brief pause to ensure IXIA capture is ready (5 seconds)",
-        ),
-    )
 
     # Create Stage 1: All steps before drain
     stage_1_pre_drain = Stage(
@@ -3556,10 +3599,22 @@ def create_plane_drain_undrain_stage(  # noqa: C901
     # Create Stage 2: Drain operations (concurrent)
     stage_2_drain_concurrent = Stage(
         concurrent=True,
-        concurrent_steps=[
-            ConcurrentStep(steps=[ixia_drain_step]),
-            ConcurrentStep(steps=[dut_drain_step]),
-        ],
+        concurrent_steps=(
+            [
+                ConcurrentStep(
+                    steps=[
+                        create_ebb14_fy27_phase_step(
+                            device_name, "drain", ebb14_origin_targets
+                        )
+                    ]
+                )
+            ]
+            if ebb14_origin_targets
+            else [
+                ConcurrentStep(steps=[ixia_drain_step]),
+                ConcurrentStep(steps=[dut_drain_step]),
+            ]
+        ),
         description="Plane Drain - Execute IXIA and DUT drain in parallel",
     )
 
@@ -3587,101 +3642,104 @@ def create_plane_drain_undrain_stage(  # noqa: C901
         create_longevity_step(
             duration=settle_soak_seconds,
             description=f"Soak after drain for {settle_soak_seconds} seconds "
-            f"({'counter-mode short settle' if do_counter_poll else 'pcap-mode full soak'})",
+            f"({soak_description})",
         ),
     )
 
-    # Step 4B: Stop IXIA packet capture for drain phase (eBGP)
-    if do_pcap and tcp_dump_capture_interface_ebgp:
-        steps_after_drain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=tcp_dump_capture_interface_ebgp,
-                mode="stop",
-                capture_id="plane_drain_ebgp",
-                description="Stop IXIA packet capture for drain phase (eBGP)",
-            ),
-        )
+    if capture_brackets:
+        steps_after_drain.extend(capture_brackets["drain"][1])
+    else:
+        # Step 4B: Stop IXIA packet capture for drain phase (eBGP)
+        if do_pcap and tcp_dump_capture_interface_ebgp:
+            steps_after_drain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=tcp_dump_capture_interface_ebgp,
+                    mode="stop",
+                    capture_id="plane_drain_ebgp",
+                    description="Stop IXIA packet capture for drain phase (eBGP)",
+                ),
+            )
 
-    # Step 4C: Stop IXIA packet capture for drain phase (iBGP Plane)
-    for interface, suffix in ibgp_captures:
-        steps_after_drain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=interface,
-                mode="stop",
-                capture_id=f"plane_drain_ibgp_source{suffix}",
-                description=f"Stop IXIA packet capture for drain phase (iBGP Plane - SOURCE{suffix})",
-            ),
-        )
+        # Step 4C: Stop IXIA packet capture for drain phase (iBGP Plane)
+        for interface, suffix in ibgp_captures:
+            steps_after_drain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=interface,
+                    mode="stop",
+                    capture_id=f"plane_drain_ibgp_source{suffix}",
+                    description=f"Stop IXIA packet capture for drain phase (iBGP Plane - SOURCE{suffix})",
+                ),
+            )
 
-    # Step 5B: Save IXIA packet capture for drain phase (eBGP)
-    if do_pcap and tcp_dump_capture_interface_ebgp:
-        steps_after_drain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=tcp_dump_capture_interface_ebgp,
-                mode="save",
-                pcap_filename="bgp_plane_drain_ebgp.pcap",
-                capture_id="plane_drain_ebgp",
-                description="Save IXIA packet capture for drain phase (eBGP to FA-UU)",
-            ),
-        )
+        # Step 5B: Save IXIA packet capture for drain phase (eBGP)
+        if do_pcap and tcp_dump_capture_interface_ebgp:
+            steps_after_drain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=tcp_dump_capture_interface_ebgp,
+                    mode="save",
+                    pcap_filename="bgp_plane_drain_ebgp.pcap",
+                    capture_id="plane_drain_ebgp",
+                    description="Save IXIA packet capture for drain phase (eBGP to FA-UU)",
+                ),
+            )
 
-    # Step 5C: Save IXIA packet capture for drain phase (iBGP Plane - SOURCE)
-    for interface, suffix in ibgp_captures:
-        steps_after_drain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=interface,
-                mode="save",
-                pcap_filename=f"bgp_plane_drain_ibgp_source{suffix}.pcap",
-                capture_id=f"plane_drain_ibgp_source{suffix}",
-                description=f"Save IXIA packet capture for drain phase (iBGP Plane - SOURCE{suffix})",
-            ),
-        )
+        # Step 5C: Save IXIA packet capture for drain phase (iBGP Plane - SOURCE)
+        for interface, suffix in ibgp_captures:
+            steps_after_drain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=interface,
+                    mode="save",
+                    pcap_filename=f"bgp_plane_drain_ibgp_source{suffix}.pcap",
+                    capture_id=f"plane_drain_ibgp_source{suffix}",
+                    description=f"Save IXIA packet capture for drain phase (iBGP Plane - SOURCE{suffix})",
+                ),
+            )
 
-    # Step 5A: Verify drain convergence (iBGP Plane SOURCE - FIRST as reference point)
-    for _, suffix in ibgp_captures:
-        steps_after_drain.append(
-            create_drain_convergence_verification_step(
-                pcap_filename=f"bgp_plane_drain_ibgp_source{suffix}.pcap",
-                max_convergence_time_seconds=600,  # 10 minutes for Plane
-                expected_as_path_asn=None,
-                phase=f"drain (iBGP Plane SOURCE{suffix})",
-                use_pcap_analysis=True,
-            ),
-        )
+        # Step 5A: Verify drain convergence (iBGP Plane SOURCE - FIRST as reference point)
+        for _, suffix in ibgp_captures:
+            steps_after_drain.append(
+                create_drain_convergence_verification_step(
+                    pcap_filename=f"bgp_plane_drain_ibgp_source{suffix}.pcap",
+                    max_convergence_time_seconds=600,  # 10 minutes for Plane
+                    expected_as_path_asn=None,
+                    phase=f"drain (iBGP Plane SOURCE{suffix})",
+                    use_pcap_analysis=True,
+                ),
+            )
 
-    # Step 5C: Verify drain convergence (eBGP to FA-UU)
-    if do_pcap and tcp_dump_capture_interface_ebgp:
-        steps_after_drain.append(
-            create_drain_convergence_verification_step(
-                pcap_filename="bgp_plane_drain_ebgp.pcap",
-                max_convergence_time_seconds=600,  # 10 minutes for Plane
-                expected_as_path_asn=None,
-                phase="drain (eBGP to FA-UU)",
-                use_pcap_analysis=True,
-            ),
-        )
+        # Step 5C: Verify drain convergence (eBGP to FA-UU)
+        if do_pcap and tcp_dump_capture_interface_ebgp:
+            steps_after_drain.append(
+                create_drain_convergence_verification_step(
+                    pcap_filename="bgp_plane_drain_ebgp.pcap",
+                    max_convergence_time_seconds=600,  # 10 minutes for Plane
+                    expected_as_path_asn=None,
+                    phase="drain (eBGP to FA-UU)",
+                    use_pcap_analysis=True,
+                ),
+            )
 
-    # Step 5D: Generate consolidated drain convergence report
-    pcap_files_drain: dict[str, str] = {}
-    for _, suffix in ibgp_captures:
-        pcap_files_drain[f"ibgp_source{suffix}"] = (
-            f"bgp_plane_drain_ibgp_source{suffix}.pcap"
-        )
-    if tcp_dump_capture_interface_ebgp:
-        pcap_files_drain["ebgp"] = "bgp_plane_drain_ebgp.pcap"
+        # Step 5D: Generate consolidated drain convergence report
+        pcap_files_drain: dict[str, str] = {}
+        for _, suffix in ibgp_captures:
+            pcap_files_drain[f"ibgp_source{suffix}"] = (
+                f"bgp_plane_drain_ibgp_source{suffix}.pcap"
+            )
+        if tcp_dump_capture_interface_ebgp:
+            pcap_files_drain["ebgp"] = "bgp_plane_drain_ebgp.pcap"
 
-    if do_pcap:
-        steps_after_drain.append(
-            create_consolidated_convergence_report_step(
-                phase="drain",
-                pcap_files=pcap_files_drain,
-                description="Generate consolidated drain convergence report with latency analysis",
-            ),
-        )
+        if do_pcap:
+            steps_after_drain.append(
+                create_consolidated_convergence_report_step(
+                    phase="drain",
+                    pcap_files=pcap_files_drain,
+                    description="Generate consolidated drain convergence report with latency analysis",
+                ),
+            )
 
     # Step 5E: report-only sample of the same comparison the undrain gate makes.
     # Placed at the end of the drain phase, mirroring the gate's position at the
@@ -3703,37 +3761,40 @@ def create_plane_drain_undrain_stage(  # noqa: C901
     # Stage 4: Pre-undrain setup (packet captures)
     steps_pre_undrain = []
 
-    # Step 6B: Start new IXIA packet capture for undrain phase (eBGP)
-    if do_pcap and tcp_dump_capture_interface_ebgp:
+    if capture_brackets:
+        steps_pre_undrain.extend(capture_brackets["undrain"][0])
+    else:
+        # Step 6B: Start new IXIA packet capture for undrain phase (eBGP)
+        if do_pcap and tcp_dump_capture_interface_ebgp:
+            steps_pre_undrain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=tcp_dump_capture_interface_ebgp,
+                    mode="start",
+                    capture_id="plane_undrain_ebgp",
+                    description="Start IXIA packet capture for undrain phase (eBGP to FA-UU)",
+                ),
+            )
+
+        # Step 6C: Start new IXIA packet capture for undrain phase (iBGP Plane - SOURCE)
+        for interface, suffix in ibgp_captures:
+            steps_pre_undrain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=interface,
+                    mode="start",
+                    capture_id=f"plane_undrain_ibgp_source{suffix}",
+                    description=f"Start IXIA packet capture for undrain phase (iBGP Plane - SOURCE{suffix})",
+                ),
+            )
+
+        # Step 6A: Brief pause to ensure capture is ready
         steps_pre_undrain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=tcp_dump_capture_interface_ebgp,
-                mode="start",
-                capture_id="plane_undrain_ebgp",
-                description="Start IXIA packet capture for undrain phase (eBGP to FA-UU)",
+            create_longevity_step(
+                duration=5,
+                description="Brief pause to ensure IXIA capture is ready (5 seconds)",
             ),
         )
-
-    # Step 6C: Start new IXIA packet capture for undrain phase (iBGP Plane - SOURCE)
-    for interface, suffix in ibgp_captures:
-        steps_pre_undrain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=interface,
-                mode="start",
-                capture_id=f"plane_undrain_ibgp_source{suffix}",
-                description=f"Start IXIA packet capture for undrain phase (iBGP Plane - SOURCE{suffix})",
-            ),
-        )
-
-    # Step 6A: Brief pause to ensure capture is ready
-    steps_pre_undrain.append(
-        create_longevity_step(
-            duration=5,
-            description="Brief pause to ensure IXIA capture is ready (5 seconds)",
-        ),
-    )
 
     # Create Stage 4: Pre-undrain setup
     stage_4_pre_undrain = Stage(
@@ -3769,10 +3830,22 @@ def create_plane_drain_undrain_stage(  # noqa: C901
     # Create Stage 5: Undrain operations (concurrent)
     stage_5_undrain_concurrent = Stage(
         concurrent=True,
-        concurrent_steps=[
-            ConcurrentStep(steps=[ixia_undrain_step]),
-            ConcurrentStep(steps=[dut_undrain_step]),
-        ],
+        concurrent_steps=(
+            [
+                ConcurrentStep(
+                    steps=[
+                        create_ebb14_fy27_phase_step(
+                            device_name, "undrain", ebb14_origin_targets
+                        )
+                    ]
+                )
+            ]
+            if ebb14_origin_targets
+            else [
+                ConcurrentStep(steps=[ixia_undrain_step]),
+                ConcurrentStep(steps=[dut_undrain_step]),
+            ]
+        ),
         description="Plane Undrain - Execute IXIA and DUT undrain in parallel",
     )
 
@@ -3798,101 +3871,104 @@ def create_plane_drain_undrain_stage(  # noqa: C901
         create_longevity_step(
             duration=settle_soak_seconds,
             description=f"Soak after undrain for {settle_soak_seconds} seconds "
-            f"({'counter-mode short settle' if do_counter_poll else 'pcap-mode full soak'})",
+            f"({soak_description})",
         ),
     )
 
-    # Step 9B: Stop IXIA packet capture for undrain phase (eBGP)
-    if do_pcap and tcp_dump_capture_interface_ebgp:
-        steps_post_undrain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=tcp_dump_capture_interface_ebgp,
-                mode="stop",
-                capture_id="plane_undrain_ebgp",
-                description="Stop IXIA packet capture for undrain phase (eBGP)",
-            ),
-        )
+    if capture_brackets:
+        steps_post_undrain.extend(capture_brackets["undrain"][1])
+    else:
+        # Step 9B: Stop IXIA packet capture for undrain phase (eBGP)
+        if do_pcap and tcp_dump_capture_interface_ebgp:
+            steps_post_undrain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=tcp_dump_capture_interface_ebgp,
+                    mode="stop",
+                    capture_id="plane_undrain_ebgp",
+                    description="Stop IXIA packet capture for undrain phase (eBGP)",
+                ),
+            )
 
-    # Step 9C: Stop IXIA packet capture for undrain phase (iBGP Plane - SOURCE)
-    for interface, suffix in ibgp_captures:
-        steps_post_undrain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=interface,
-                mode="stop",
-                capture_id=f"plane_undrain_ibgp_source{suffix}",
-                description=f"Stop IXIA packet capture for undrain phase (iBGP Plane - SOURCE{suffix})",
-            ),
-        )
+        # Step 9C: Stop IXIA packet capture for undrain phase (iBGP Plane - SOURCE)
+        for interface, suffix in ibgp_captures:
+            steps_post_undrain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=interface,
+                    mode="stop",
+                    capture_id=f"plane_undrain_ibgp_source{suffix}",
+                    description=f"Stop IXIA packet capture for undrain phase (iBGP Plane - SOURCE{suffix})",
+                ),
+            )
 
-    # Step 10B: Save IXIA packet capture for undrain phase (eBGP)
-    if do_pcap and tcp_dump_capture_interface_ebgp:
-        steps_post_undrain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=tcp_dump_capture_interface_ebgp,
-                mode="save",
-                pcap_filename="bgp_plane_undrain_ebgp.pcap",
-                capture_id="plane_undrain_ebgp",
-                description="Save IXIA packet capture for undrain phase (eBGP to FA-UU)",
-            ),
-        )
+        # Step 10B: Save IXIA packet capture for undrain phase (eBGP)
+        if do_pcap and tcp_dump_capture_interface_ebgp:
+            steps_post_undrain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=tcp_dump_capture_interface_ebgp,
+                    mode="save",
+                    pcap_filename="bgp_plane_undrain_ebgp.pcap",
+                    capture_id="plane_undrain_ebgp",
+                    description="Save IXIA packet capture for undrain phase (eBGP to FA-UU)",
+                ),
+            )
 
-    # Step 10C: Save IXIA packet capture for undrain phase (iBGP Plane - SOURCE)
-    for interface, suffix in ibgp_captures:
-        steps_post_undrain.append(
-            create_ixia_packet_capture_step(
-                device_name=device_name,
-                interface=interface,
-                mode="save",
-                pcap_filename=f"bgp_plane_undrain_ibgp_source{suffix}.pcap",
-                capture_id=f"plane_undrain_ibgp_source{suffix}",
-                description=f"Save IXIA packet capture for undrain phase (iBGP Plane - SOURCE{suffix})",
-            ),
-        )
+        # Step 10C: Save IXIA packet capture for undrain phase (iBGP Plane - SOURCE)
+        for interface, suffix in ibgp_captures:
+            steps_post_undrain.append(
+                create_ixia_packet_capture_step(
+                    device_name=device_name,
+                    interface=interface,
+                    mode="save",
+                    pcap_filename=f"bgp_plane_undrain_ibgp_source{suffix}.pcap",
+                    capture_id=f"plane_undrain_ibgp_source{suffix}",
+                    description=f"Save IXIA packet capture for undrain phase (iBGP Plane - SOURCE{suffix})",
+                ),
+            )
 
-    # Step 10A: Verify undrain convergence (iBGP Plane SOURCE - FIRST as reference point)
-    for _, suffix in ibgp_captures:
-        steps_post_undrain.append(
-            create_drain_convergence_verification_step(
-                pcap_filename=f"bgp_plane_undrain_ibgp_source{suffix}.pcap",
-                max_convergence_time_seconds=600,  # 10 minutes for Plane
-                expected_as_path_asn=None,
-                phase=f"undrain (iBGP Plane SOURCE{suffix})",
-                use_pcap_analysis=True,
-            ),
-        )
+        # Step 10A: Verify undrain convergence (iBGP Plane SOURCE - FIRST as reference point)
+        for _, suffix in ibgp_captures:
+            steps_post_undrain.append(
+                create_drain_convergence_verification_step(
+                    pcap_filename=f"bgp_plane_undrain_ibgp_source{suffix}.pcap",
+                    max_convergence_time_seconds=600,  # 10 minutes for Plane
+                    expected_as_path_asn=None,
+                    phase=f"undrain (iBGP Plane SOURCE{suffix})",
+                    use_pcap_analysis=True,
+                ),
+            )
 
-    # Step 10C: Verify undrain convergence (eBGP to FA-UU)
-    if do_pcap and tcp_dump_capture_interface_ebgp:
-        steps_post_undrain.append(
-            create_drain_convergence_verification_step(
-                pcap_filename="bgp_plane_undrain_ebgp.pcap",
-                max_convergence_time_seconds=600,  # 10 minutes for Plane
-                expected_as_path_asn=None,
-                phase="undrain (eBGP to FA-UU)",
-                use_pcap_analysis=True,
-            ),
-        )
+        # Step 10C: Verify undrain convergence (eBGP to FA-UU)
+        if do_pcap and tcp_dump_capture_interface_ebgp:
+            steps_post_undrain.append(
+                create_drain_convergence_verification_step(
+                    pcap_filename="bgp_plane_undrain_ebgp.pcap",
+                    max_convergence_time_seconds=600,  # 10 minutes for Plane
+                    expected_as_path_asn=None,
+                    phase="undrain (eBGP to FA-UU)",
+                    use_pcap_analysis=True,
+                ),
+            )
 
-    # Step 10D: Generate consolidated undrain convergence report
-    pcap_files_undrain: dict[str, str] = {}
-    for _, suffix in ibgp_captures:
-        pcap_files_undrain[f"ibgp_source{suffix}"] = (
-            f"bgp_plane_undrain_ibgp_source{suffix}.pcap"
-        )
-    if tcp_dump_capture_interface_ebgp:
-        pcap_files_undrain["ebgp"] = "bgp_plane_undrain_ebgp.pcap"
+        # Step 10D: Generate consolidated undrain convergence report
+        pcap_files_undrain: dict[str, str] = {}
+        for _, suffix in ibgp_captures:
+            pcap_files_undrain[f"ibgp_source{suffix}"] = (
+                f"bgp_plane_undrain_ibgp_source{suffix}.pcap"
+            )
+        if tcp_dump_capture_interface_ebgp:
+            pcap_files_undrain["ebgp"] = "bgp_plane_undrain_ebgp.pcap"
 
-    if do_pcap:
-        steps_post_undrain.append(
-            create_consolidated_convergence_report_step(
-                phase="undrain",
-                pcap_files=pcap_files_undrain,
-                description="Generate consolidated undrain convergence report with latency analysis",
-            ),
-        )
+        if do_pcap:
+            steps_post_undrain.append(
+                create_consolidated_convergence_report_step(
+                    phase="undrain",
+                    pcap_files=pcap_files_undrain,
+                    description="Generate consolidated undrain convergence report with latency analysis",
+                ),
+            )
 
     # Step 11: the undrain must land back on the exact pre-drain policy and peer
     # views, not just a self-consistent state. Runs last so convergence has

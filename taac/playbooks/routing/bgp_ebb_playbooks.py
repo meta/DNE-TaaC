@@ -93,6 +93,7 @@ from taac.stages.stage_definitions import (
     create_bgp_restart_test_stage,
     create_characterization_bracket_stages,
     create_cold_start_test_stage,
+    create_ebb14_fy27_phase_step,
     create_fauu_drain_undrain_stage,
     create_longevity_churn_stage,
     create_multipath_group_oscillation_cleanup_steps,
@@ -2217,15 +2218,18 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
     ibgp_pnh_start_ipv6s: t.Sequence[str] | None = None,
     ibgp_pnh_count: int | None = None,
     ibgp_pnh_step: int | None = None,
+    ebb14_origin_targets: t.Sequence[t.Mapping[str, t.Any]] = (),
 ) -> Playbook:
     """
     Build CICD-EBB-14: Plane drain and undrain.
 
     See `fbcode/neteng/test_infra/routing_qualification/catalogs/taac/bgp_ebb_catalog.yaml` for the test contract and triage guidance.
 
-    This playbook tests BGP convergence during plane drain/undrain operations
-    with concurrent IXIA attribute changes and DUT policy changes.
-    Convergence limit is 10 minutes (hardcoded in stage definition).
+    Legacy mode runs separate concurrent IXIA and DUT branches. Nonempty
+    ebb14_origin_targets select one coordinated FY27 transition per phase over
+    all eight pools, with three-interface capture brackets and full soak holds.
+    The Playbook installs FY27 cleanup for exact policy/ORIGIN restoration.
+    Convergence gates retain their 600-second limit.
 
     Args:
         device_name: Name of the device under test
@@ -2249,9 +2253,13 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
         ibgp_pnh_start_ipv6s: Optional topology-resolved IPv6 PNH range starts.
         ibgp_pnh_count: Optional PNH count per range.
         ibgp_pnh_step: Optional PNH address stride.
+        ebb14_origin_targets: Compiled declarations for eight FY27 100x1000
+            pools. Requires the canonical all-plane selector and the eBGP plus
+            both iBGP capture interfaces. Empty retains the legacy mode.
 
     Returns:
-        Playbook configured for BGP plane drain/undrain testing
+        Plane drain/undrain Playbook with six stages, capture brackets and
+        exact restoration checks; full FY27 targets also install cleanup.
     """
     cpu_characterization, rss_delta = _characterization_profile_configs(
         PHASE_WORKLOAD, characterization, characterization_gates
@@ -2283,6 +2291,11 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
         prechecks=drain_checks.prechecks,
         postchecks=drain_checks.postchecks,
         snapshot_checks=drain_checks.snapshot_checks,
+        cleanup_steps=(
+            [create_ebb14_fy27_phase_step(device_name, "cleanup", ebb14_origin_targets)]
+            if ebb14_origin_targets
+            else None
+        ),
         periodic_tasks=create_standard_periodic_tasks(
             device_name=device_name,
             memory_threshold=memory_threshold,
@@ -2297,6 +2310,7 @@ def get_bgp_ebb_plane_drain_undrain_playbook(
                     tcp_dump_capture_interface_ebgp=tcp_dump_capture_interface_ebgp,
                     tcp_dump_capture_interface_ibgp=tcp_dump_capture_interface_ibgp,
                     tcp_dump_capture_interfaces_ibgp=tcp_dump_capture_interfaces_ibgp,
+                    ebb14_origin_targets=ebb14_origin_targets,
                     soak_time_seconds=soak_time_seconds,
                     quiescence_window_seconds=quiescence_window_seconds,
                 )

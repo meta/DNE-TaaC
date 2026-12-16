@@ -1,6 +1,7 @@
 # (c) Meta Platforms, Inc. and affiliates. Confidential and proprietary.
 """Focused coverage for EBB full-scale topology selection."""
 
+import inspect
 import json
 import runpy
 import typing as t
@@ -14,6 +15,7 @@ from taac.abstractions.compatibility.legacy_ebb_topology import (
     IBGP_PEER_SCALE_PER_PLANE,
 )
 from taac.abstractions.physical_inventory import (
+    NRQEB007_ASH6,
     NRQEB008_ASH6,
     NRQEB009_ASH6,
 )
@@ -45,6 +47,11 @@ from taac.constants import (
     BgpPlusPlusProfile,
     IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG,
     TESTBED_ISOLATION_BYPASS_TAG,
+)
+from taac.ixia.churn import ebb14_origin
+from taac.stages.stage_definitions import (
+    create_ebb14_fy27_capture_steps,
+    create_plane_drain_undrain_stage,
 )
 from taac.testconfigs.routing import (
     adhoc_fibagent_qualification_traffic,
@@ -2430,9 +2437,7 @@ class EbbPlaneDualScaleFactoryTest(unittest.TestCase):
             == "verify_drain_convergence"
             and json.loads(step.step_params.json_params)["use_pcap_analysis"]
         ]
-        # eBGP start/stop/save x2 phases (6) + two iBGP links x3 modes x2 phases
-        # (12).
-        self.assertEqual(18, len(captures))
+        self.assertEqual(4, len(captures))
         self.assertEqual(6, len(verifiers))
         reports = [
             payload
@@ -2453,16 +2458,32 @@ class EbbPlaneDualScaleFactoryTest(unittest.TestCase):
                 payload["pcap_files"],
             )
         for phase in ("drain", "undrain"):
-            for index, interface in enumerate(expected_interfaces, start=1):
-                capture_id = f"plane_{phase}_ibgp_source_{index}"
-                matching = [p for p in captures if p["capture_id"] == capture_id]
-                self.assertEqual(
-                    ["start", "stop", "save"], [p["mode"] for p in matching]
-                )
-                self.assertEqual({interface}, {p["interface"] for p in matching})
-                self.assertIn(
-                    f"bgp_{capture_id}.pcap", [p["pcap_filename"] for p in verifiers]
-                )
+            matching = [p for p in captures if p["phase"] == phase]
+            self.assertEqual(
+                ["start_ebb14_phase", "finish_ebb14_phase"],
+                [p["mode"] for p in matching],
+            )
+            self.assertTrue(
+                all(tuple(p["interfaces"][1:]) == expected_interfaces for p in matching)
+            )
+        coordinated = [
+            _json_params(step.step_params)
+            for stage in playbook.stages or []
+            for branch in stage.concurrent_steps or []
+            for step in branch.steps or []
+            if _json_params(step.step_params).get("custom_step_name")
+            == "ebb14_fy27_transition"
+        ]
+        self.assertEqual(["drain", "undrain"], [p["phase"] for p in coordinated])
+        for params in coordinated:
+            self.assertTrue(params["skip_start_traffic"])
+            self.assertEqual(8, len(params["targets"]))
+            self.assertEqual(
+                800_000,
+                sum(
+                    t["peer_count"] * t["prefixes_per_peer"] for t in params["targets"]
+                ),
+            )
         counter = [
             json.loads(step.step_params.json_params)
             for stage in playbook.stages or []
@@ -2599,6 +2620,111 @@ class EbbPlaneDualScaleFactoryTest(unittest.TestCase):
         for invalid in (("",), (interface, interface)):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 builder(**kwargs, tcp_dump_capture_interfaces_ibgp=invalid)
+
+    def _plane_prefix_scope_kwargs(self) -> dict[str, t.Any]:
+        builder = factory.get_bgp_ebb_plane_drain_undrain_playbook
+        with mock.patch.object(factory, builder.__name__, wraps=builder) as wrapped:
+            self._config(EBB_FY27_SCALE)
+        kwargs = wrapped.call_args.kwargs
+        return {
+            "soak_time_seconds": kwargs.get("soak_time_seconds", 1200),
+            **{
+                name: kwargs[name]
+                for name in (
+                    "device_name",
+                    "tcp_dump_capture_interface_ebgp",
+                    "tcp_dump_capture_interfaces_ibgp",
+                    "ebb14_origin_targets",
+                    "quiescence_window_seconds",
+                )
+            },
+        }
+
+    def _assert_plane_prefix_scope_matches_runtime_and_playbook_default(self) -> None:
+        selector = ebb14_origin._POOL_SCOPE
+        builder = factory.get_bgp_ebb_plane_drain_undrain_playbook
+        self.assertEqual(
+            selector, inspect.signature(builder).parameters["prefix_pool_regex"].default
+        )
+        stages = create_plane_drain_undrain_stage(
+            **self._plane_prefix_scope_kwargs(), prefix_pool_regex=selector
+        )
+        self.assertEqual(6, len(stages))
+        self.assertTrue(stages[1].concurrent_steps)
+        self.assertTrue(stages[4].concurrent_steps)
+
+    def test_plane_prefix_scope_matches_runtime_and_playbook_default(self) -> None:
+        self._assert_plane_prefix_scope_matches_runtime_and_playbook_default()
+
+    def test_plane_prefix_scope_parity_detects_deliberate_runtime_drift(self) -> None:
+        with mock.patch.object(ebb14_origin, "_POOL_SCOPE", ".*IBGP.*PLANE_1.*"):
+            with self.assertRaises(AssertionError):
+                self._assert_plane_prefix_scope_matches_runtime_and_playbook_default()
+
+    def test_plane_prefix_scope_rejects_narrow_or_unsupported_fy27_selector(
+        self,
+    ) -> None:
+        kwargs = self._plane_prefix_scope_kwargs()
+        for selector in (None, ".*IBGP.*PLANE_1.*", ".*IBGP.*PLANE_2.*", ".*", "("):
+            with self.subTest(selector=selector):
+                options: dict[str, t.Any] = (
+                    {} if selector is None else {"prefix_pool_regex": selector}
+                )
+                with self.assertRaisesRegex(ValueError, "canonical all-plane"):
+                    create_plane_drain_undrain_stage(**kwargs, **options)
+
+    def test_plane_prefix_scope_canonical_preserves_complete_fy27_payload(self) -> None:
+        kwargs = self._plane_prefix_scope_kwargs()
+        stages = create_plane_drain_undrain_stage(
+            **kwargs, prefix_pool_regex=".*IBGP.*PLANE_.*"
+        )
+        phases = [
+            _json_params(step.step_params)
+            for stage in stages
+            for branch in stage.concurrent_steps or ()
+            for step in branch.steps or ()
+            if _json_params(step.step_params).get("custom_step_name")
+            == "ebb14_fy27_transition"
+        ]
+        self.assertEqual(["drain", "undrain"], [p["phase"] for p in phases])
+        for params in phases:
+            self.assertEqual(list(kwargs["ebb14_origin_targets"]), params["targets"])
+            self.assertEqual(8, len(params["targets"]))
+            self.assertEqual(
+                800_000,
+                sum(
+                    target["peer_count"] * target["prefixes_per_peer"]
+                    for target in params["targets"]
+                ),
+            )
+        self.assertEqual(
+            [1200, 1200],
+            [
+                params["duration"]
+                for stage in stages
+                for step in stage.steps or ()
+                if (params := _json_params(step.step_params)).get("duration") == 1200
+            ],
+        )
+
+    def test_plane_prefix_scope_legacy_keeps_requested_regex(self) -> None:
+        for selector in (".*IBGP.*PLANE_1.*", ".*IBGP.*PLANE_2.*"):
+            with self.subTest(selector=selector):
+                options: dict[str, t.Any] = {
+                    "device_name": "dut.example.com",
+                    "prefix_pool_regex": selector,
+                    "convergence_mode": "counter",
+                }
+                omitted = create_plane_drain_undrain_stage(**options)
+                explicit = create_plane_drain_undrain_stage(
+                    **options, ebb14_origin_targets=()
+                )
+                self.assertEqual(
+                    [thrift_to_json(stage) for stage in omitted],
+                    [thrift_to_json(stage) for stage in explicit],
+                )
+                self.assertIn(selector, thrift_to_json(omitted[1]))
+                self.assertIn(selector, thrift_to_json(omitted[4]))
 
     def test_plane_rejects_dual_capture_inputs(self) -> None:
         with self.assertRaisesRegex(ValueError, "not both"):
@@ -3199,6 +3325,59 @@ class EbbPlaneDrainQuiescenceScaleTest(unittest.TestCase):
             factory.create_bgp_ebb_full_scale_test_config(NRQEB008_ASH6, **kwargs)
         return wrapped.call_args.kwargs
 
+    @staticmethod
+    def _soak_durations(playbook: taac_types.Playbook) -> list[int]:
+        return [
+            int(_json_params(step.step_params)["duration"])
+            for stage in playbook.stages or []
+            for step in stage.steps or []
+            if step.name == taac_types.StepName.LONGEVITY_STEP
+            and (step.description or "").startswith("Soak after ")
+        ]
+
+    def test_fy27_hybrid_retains_configured_full_soaks_and_convergence_gates(
+        self,
+    ) -> None:
+        kwargs = dict(self._plane_drain_kwargs(EBB_FY27_SCALE))
+        baseline = factory.get_bgp_ebb_plane_drain_undrain_playbook(**kwargs)
+        baseline_gates = self._counter_verify_params(baseline)
+        self.assertEqual(2, len(baseline_gates))
+        kwargs.pop("soak_time_seconds", None)
+        for duration in (600, 1200):
+            with self.subTest(duration=duration):
+                playbook = factory.get_bgp_ebb_plane_drain_undrain_playbook(
+                    soak_time_seconds=duration, **kwargs
+                )
+                self.assertEqual([duration, duration], self._soak_durations(playbook))
+                self.assertEqual(baseline_gates, self._counter_verify_params(playbook))
+                pcap_gates = [
+                    payload
+                    for stage in playbook.stages or []
+                    for step in stage.steps or []
+                    if (payload := _json_params(step.step_params)).get(
+                        "custom_step_name"
+                    )
+                    == "verify_drain_convergence"
+                    and payload.get("use_pcap_analysis")
+                ]
+                self.assertEqual(6, len(pcap_gates))
+
+    def test_fy26_hybrid_keeps_legacy_settle_independent_of_full_soak(
+        self,
+    ) -> None:
+        kwargs = dict(self._plane_drain_kwargs(EBB_FY26_SCALE))
+        baseline = factory.get_bgp_ebb_plane_drain_undrain_playbook(**kwargs)
+        baseline_soaks = self._soak_durations(baseline)
+        self.assertEqual(2, len(baseline_soaks))
+        kwargs.pop("soak_time_seconds", None)
+        for duration in (600, 1200):
+            with self.subTest(duration=duration):
+                playbook = factory.get_bgp_ebb_plane_drain_undrain_playbook(
+                    soak_time_seconds=duration, **kwargs
+                )
+                self.assertEqual(baseline_soaks, self._soak_durations(playbook))
+                self.assertNotEqual([duration, duration], baseline_soaks)
+
     def test_fy26_factory_threads_the_unchanged_floor(self) -> None:
         kwargs = self._plane_drain_kwargs(None)
         self.assertEqual(30, kwargs["quiescence_window_seconds"])
@@ -3230,6 +3409,61 @@ class EbbPlaneDrainQuiescenceScaleTest(unittest.TestCase):
 
     def test_scheduled_fy26_binding_keeps_the_30s_floor(self) -> None:
         config = cicd_ebb_int_tc.NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG
+        playbook = next(p for p in config.playbooks or [] if p.name == self._PLAYBOOK)
+        payloads = self._counter_verify_params(playbook)
+        self.assertEqual(["drain", "undrain"], [p["phase"] for p in payloads])
+        for payload in payloads:
+            self.assertEqual(30, payload["quiescence_window_seconds"])
+            self.assertEqual(600, payload["max_convergence_time_seconds"])
+            self.assertEqual(5, payload["poll_interval_seconds"])
+
+    def test_fy27_plane_rss_enforcement_is_only_for_update_group(self) -> None:
+        builder = factory.get_bgp_ebb_plane_drain_undrain_playbook
+        for enabled in (False, True):
+            with self.subTest(update_group=enabled):
+                with mock.patch.object(
+                    factory, builder.__name__, wraps=builder
+                ) as wrapped:
+                    factory.create_bgp_ebb_full_scale_test_config(
+                        NRQEB007_ASH6,
+                        name="EBB14_FY27_RSS_POLICY",
+                        playbooks_selected=[self._PLAYBOOK],
+                        profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+                        enable_update_group=enabled,
+                        parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+                        next_hops=EBB_NEXT_HOPS_IXIA03,
+                        scale=EBB_FY27_SCALE,
+                        guard_openr_persistent_store=True,
+                    )
+                gates = wrapped.call_args.kwargs["characterization_gates"]
+                expected = (
+                    factory._UG_CHARACTERIZATION_GATES[self._PLAYBOOK]
+                    if enabled
+                    else factory.NO_CHARACTERIZATION_GATES
+                )
+                self.assertEqual(expected, gates)
+                if enabled:
+                    self.assertEqual(30.0, gates.rss_max_growth_pct)
+                self.assertEqual(
+                    20, wrapped.call_args.kwargs["quiescence_window_seconds"]
+                )
+
+    def test_fy27_007_ug_keeps_the_fy27_floor_and_four_playbooks(self) -> None:
+        config = factory.create_bgp_ebb_full_scale_test_config(
+            NRQEB007_ASH6,
+            name="NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
+            playbooks_selected=EbbPlaneDualScaleFactoryTest._UG_FOUR,
+            profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            enable_update_group=True,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            next_hops=EBB_NEXT_HOPS_IXIA03,
+            scale=EBB_FY27_SCALE,
+            guard_openr_persistent_store=True,
+        )
+        self.assertEqual(
+            EbbPlaneDualScaleFactoryTest._UG_FOUR,
+            [playbook.name for playbook in config.playbooks or []],
+        )
         playbook = next(
             playbook
             for playbook in config.playbooks or []
@@ -3239,7 +3473,56 @@ class EbbPlaneDrainQuiescenceScaleTest(unittest.TestCase):
         self.assertEqual(["drain", "undrain"], [payload["phase"] for payload in params])
         for payload in params:
             with self.subTest(phase=payload["phase"]):
-                self.assertEqual(30, payload["quiescence_window_seconds"])
+                self.assertEqual(20, payload["quiescence_window_seconds"])
+                self.assertEqual(600, payload["max_convergence_time_seconds"])
+                self.assertEqual(5, payload["poll_interval_seconds"])
+
+    def test_ebb14_fy27_capture_brackets_keep_six_independent_pcap_checks(self) -> None:
+        bound = ebb_topology(
+            scale=EBB_FY27_SCALE, openr_mode=OpenRMode.STANDALONE
+        ).bind_to_inventory(
+            NRQEB007_ASH6,
+            port_map=factory.ebb_port_map(EBB_FY27_SCALE),
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            peer_groups=EBB_PEER_GROUPS,
+            as_numbers=EBB_AS_NUMBERS,
+        )
+        interfaces = (
+            NRQEB007_ASH6.ixia_ports[0][0],
+            *factory._ebb_ibgp_capture_interfaces(bound),
+        )
+        self.assertEqual(
+            tuple(port[0] for port in NRQEB007_ASH6.ixia_ports[:3]), interfaces
+        )
+        all_pcaps = set()
+        for phase in ("drain", "undrain"):
+            start, finish = create_ebb14_fy27_capture_steps(
+                NRQEB007_ASH6.device_name, phase, interfaces, timeout_seconds=30
+            )
+            for step, mode in ((start[0], "start"), (finish[0], "finish")):
+                task = json.loads(step.input_json or "{}")["task"]
+                self.assertEqual("ixia_packet_capture", task["task_name"])
+                params = json.loads(task["params"]["json_params"])
+                self.assertEqual(f"{mode}_ebb14_phase", params["mode"])
+                self.assertEqual(30, params["timeout_seconds"])
+                self.assertEqual(480, params["verification_timeout_seconds"])
+                self.assertEqual(list(interfaces), params["interfaces"])
+                self.assertTrue(_json_params(step.step_params)["skip_start_traffic"])
+            self.assertEqual(5, _json_params(start[1].step_params)["duration"])
+            verdicts = [_json_params(step.step_params) for step in finish[1:-1]]
+            self.assertEqual(3, len(verdicts))
+            for verdict in verdicts:
+                self.assertTrue(verdict["use_pcap_analysis"])
+                self.assertEqual(600, verdict["max_convergence_time_seconds"])
+                all_pcaps.add(verdict["pcap_filename"])
+        self.assertEqual(
+            {
+                f"bgp_plane_{phase}_{role}.pcap"
+                for phase in ("drain", "undrain")
+                for role in ("ebgp", "ibgp_source_1", "ibgp_source_2")
+            },
+            all_pcaps,
+        )
 
     def test_fy27_resolved_floor_threads_through_the_playbook(self) -> None:
         playbook = factory.get_bgp_ebb_plane_drain_undrain_playbook(

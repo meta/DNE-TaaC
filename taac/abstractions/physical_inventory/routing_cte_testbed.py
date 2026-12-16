@@ -34,3 +34,17 @@ CTE_UCMP_STAND_ALONE_PHYSICAL_INVENTORY = PhysicalInventory(
     ],
     mac_address="b6:a9:fc:34:2b:41",
 )
+
+# Stand-alone CTE UCMP on an SSW: the only dne.test device with 3 live IXIA
+# links (ixia01.netcastle.snc1 5/5, 7/4 and 8/7). No chassis IP is pinned;
+# TAAC finds the IXIA ports through the optical switch portmap.
+CTE_UCMP_SSW_STAND_ALONE_PHYSICAL_INVENTORY = PhysicalInventory(
+    device_name="ssw002.s002.f01.qzd1",
+    usage=frozenset({"adhoc"}),
+    primary_ixia_chassis_ip="",
+    ixia_ports=[
+        ("eth7/16/1", "5/5"),  # uplink (traffic source)
+        ("eth8/16/1", "7/4"),  # DC1 + DC2 advertisers
+        ("eth9/16/1", "8/7"),  # DC3 advertisers
+    ],
+)

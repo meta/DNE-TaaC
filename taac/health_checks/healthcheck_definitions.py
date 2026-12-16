@@ -3261,6 +3261,10 @@ def create_bgp_rib_weight_check(
     expected_weights: t.Dict[int, int],
     require_ucmp: bool = True,
     expected_as_weights: t.Optional[t.Dict[int, int]] = None,
+    selected_paths_only: bool = False,
+    expected_pruned_asns: t.Optional[t.List[int]] = None,
+    expected_best_asns: t.Optional[t.List[int]] = None,
+    jq_var_key: t.Optional[str] = None,
 ) -> PointInTimeHealthCheck:
     """Create a UCMP control-plane check of the BGP RIB weight distribution for a VIP.
 
@@ -3275,10 +3279,23 @@ def create_bgp_rib_weight_check(
         target_prefix: VIP prefix (typically v6) whose RIB entry is examined.
         expected_weights: Map of weight → next-hop-count expected in the RIB
             (e.g. ``{10: 4, 5: 4, 2: 4}`` for an asymmetric 3-DC VIP).
-        require_ucmp: When True (default), requires UCMP-formed weights; set
-            False to permit ECMP-fallback (weight-0) entries.
+        require_ucmp: When True (default), fails if every nexthop has weight
+            0 (ECMP fallback). Some weight-0 paths next to non-zero ones still
+            pass. Set False when ECMP fallback is expected.
         expected_as_weights: Optional per-AS weight map for cross-AS UCMP
             verification.
+        selected_paths_only: When True, check only the selected (best and
+            multipath) paths instead of every received path. Needed when
+            some paths are not selected, for example zero-weight pruning.
+        expected_pruned_asns: Optional DC ASNs whose paths must be in the
+            RIB but not selected (e.g. ``[50003]``). Implies
+            `selected_paths_only`.
+        expected_best_asns: Optional ASNs; the bestpath AS path must contain
+            one of them (e.g. ``[50002, 50003]``).
+        jq_var_key: Optional `jq_vars` key filled at runtime (e.g. by
+            `UcmpZeroBestpathDcCustomStep`). When set, `expected_weights`,
+            `expected_pruned_asns` and `expected_best_asns` are read from
+            ``jq_vars[jq_var_key]`` and the static values are ignored.
 
     Returns:
         A `PointInTimeHealthCheck` with `name=UCMP_CONTROL_PLANE_CHECK`.
@@ -3286,15 +3303,33 @@ def create_bgp_rib_weight_check(
     check_params: t.Dict[str, t.Any] = {
         "target_community": target_community,
         "target_prefix": target_prefix,
-        "expected_weights": expected_weights,
-        "require_ucmp": require_ucmp,
     }
+    if not jq_var_key:
+        check_params["expected_weights"] = expected_weights
+    check_params["require_ucmp"] = require_ucmp
     if expected_as_weights:
         check_params["expected_as_weights"] = expected_as_weights
+    if selected_paths_only or expected_pruned_asns:
+        check_params["selected_paths_only"] = True
+    jq_params = None
+    if jq_var_key:
+        jq_params = {
+            field: f".{jq_var_key}.{field}"
+            for field in (
+                "expected_weights",
+                "expected_pruned_asns",
+                "expected_best_asns",
+            )
+        }
+    else:
+        if expected_pruned_asns:
+            check_params["expected_pruned_asns"] = expected_pruned_asns
+        if expected_best_asns:
+            check_params["expected_best_asns"] = expected_best_asns
     return PointInTimeHealthCheck(
         name=hc_types.CheckName.UCMP_CONTROL_PLANE_CHECK,
         check_scope=hc_types.Scope.DEFAULT,
-        check_params=Params(json_params=json.dumps(check_params)),
+        check_params=Params(json_params=json.dumps(check_params), jq_params=jq_params),
     )
 
 
@@ -3318,7 +3353,8 @@ def create_dynamic_bgp_rib_weight_check(
         jq_var_key: Top-level key under `jq_vars` carrying the
             `expected_weights` / `expected_as_weights` sub-dicts (default
             ``"ucmp_random_weights"``, matching `UcmpRandomWeightCustomStep`).
-        require_ucmp: When True (default), requires UCMP-formed weights.
+        require_ucmp: When True (default), fails if every nexthop has weight
+            0 (ECMP fallback).
 
     Returns:
         A `PointInTimeHealthCheck` with `name=UCMP_CONTROL_PLANE_CHECK` whose
@@ -3351,6 +3387,11 @@ def create_fib_traffic_distribution_check(
     min_traffic_bps: t.Optional[int] = None,
     min_ods_query_duration: t.Optional[int] = None,
     sleep_timer: t.Optional[int] = None,
+    zero_traffic_neighbors: t.Optional[t.List[str]] = None,
+    max_zero_traffic_percent: float = 1.0,
+    zero_traffic_interfaces: t.Optional[t.List[str]] = None,
+    aggregate_by_port: bool = False,
+    jq_var_key: t.Optional[str] = None,
 ) -> PointInTimeHealthCheck:
     """Create a UCMP data-plane check of FIB-level traffic distribution for a VIP.
 
@@ -3375,10 +3416,31 @@ def create_fib_traffic_distribution_check(
             ODS sampling query.
         sleep_timer: Optional pre-measurement sleep (seconds) to let traffic
             stabilize before sampling.
+        zero_traffic_neighbors: Optional neighbor hostnames (e.g.
+            ``["ssw004.s004.f01.qzd1"]``) whose links must carry almost no
+            traffic, for example a DC whose paths were pruned. The check
+            finds those links by LLDP. Missing data or low total traffic
+            fails the check instead of skipping it.
+        max_zero_traffic_percent: Largest share of total traffic (percent)
+            allowed on the `zero_traffic_neighbors` links. Default 1%.
+        zero_traffic_interfaces: Optional local ports that must carry almost
+            no traffic. Use instead of `zero_traffic_neighbors` when the peer
+            sends no LLDP, for example IXIA.
+        aggregate_by_port: Compare traffic per physical port instead of per
+            nexthop, with each port's expected share summed from the FIB
+            weights. Needed when several nexthops share a port, for example
+            IXIA peers on one link.
+        jq_var_key: Optional `jq_vars` key filled at runtime (e.g. by
+            `UcmpZeroBestpathDcCustomStep`). When set, `expected_fib_weights`,
+            `zero_traffic_neighbors` and `zero_traffic_interfaces` are read
+            from ``jq_vars[jq_var_key]`` and the static values are ignored.
 
     Returns:
         A `PointInTimeHealthCheck` with `name=UCMP_TRAFFIC_DISTRIBUTION_CHECK`.
     """
+    if jq_var_key:
+        expected_fib_weights = {}
+        zero_traffic_neighbors = zero_traffic_interfaces = None
     check_params: t.Dict[str, t.Any] = {
         "target_prefix": target_prefix,
         "expected_fib_weights": expected_fib_weights,
@@ -3392,10 +3454,28 @@ def create_fib_traffic_distribution_check(
         check_params["min_ods_query_duration"] = min_ods_query_duration
     if sleep_timer is not None:
         check_params["sleep_timer"] = sleep_timer
+    if zero_traffic_neighbors:
+        check_params["zero_traffic_neighbors"] = zero_traffic_neighbors
+    if zero_traffic_interfaces:
+        check_params["zero_traffic_interfaces"] = zero_traffic_interfaces
+    if zero_traffic_neighbors or zero_traffic_interfaces or jq_var_key:
+        check_params["max_zero_traffic_percent"] = max_zero_traffic_percent
+    if aggregate_by_port:
+        check_params["aggregate_by_port"] = True
+    jq_params = None
+    if jq_var_key:
+        jq_params = {
+            field: f".{jq_var_key}.{field}"
+            for field in (
+                "expected_fib_weights",
+                "zero_traffic_neighbors",
+                "zero_traffic_interfaces",
+            )
+        }
     return PointInTimeHealthCheck(
         name=hc_types.CheckName.UCMP_TRAFFIC_DISTRIBUTION_CHECK,
         check_scope=hc_types.Scope.DEFAULT,
-        check_params=Params(json_params=json.dumps(check_params)),
+        check_params=Params(json_params=json.dumps(check_params), jq_params=jq_params),
     )
 
 

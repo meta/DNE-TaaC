@@ -38,6 +38,8 @@ from taac.playbooks.playbook_definitions import (
     create_test_case_9_playbooks,
     create_test_case_fallback_to_ecmp_playbooks,
     create_ucmp_iteration_playbook,
+    create_zero_weight_no_flag_playbooks,
+    create_zero_weight_playbooks,
 )
 from taac.task_definitions import (
     create_configure_parallel_bgp_peers_task,
@@ -64,6 +66,7 @@ from taac.test_as_a_config.types import (
 
 __all__ = [
     "create_cte_ucmp_qzd_test_config",
+    "create_cte_ucmp_ssw_stand_alone_test_config",
     "create_cte_ucmp_stand_alone_test_config",
 ]
 
@@ -134,7 +137,9 @@ _QZD_SPINE_IXIA_PORT = "eth8/16/1"
 
 
 def create_cte_ucmp_qzd_test_config(
-    physical_inventory: PhysicalInventory, *, name: str
+    physical_inventory: PhysicalInventory,
+    *,
+    name: str,
 ) -> TestConfig:
     """CTE UCMP QZD Lab TestConfig for Inter-DC VIP Traffic Balancing.
 
@@ -146,6 +151,9 @@ def create_cte_ucmp_qzd_test_config(
 
     See legacy ``test_config_cte_ucmp.py`` docstring for the full spec
     (Test Cases 1/3/4/6/7/8/9/10/12/13/14 + fallback-to-ECMP + extra-weights).
+
+    Also adds ``zw_dc3_zero_no_flag`` (DC3 weight 0 without
+    ``allow_zero_weight_pruning``), which must match production bgpd.
     """
     assert physical_inventory.device_name == "fa001-du004.qzd1", (
         f"create_cte_ucmp_qzd_test_config Wave 2C is hardcoded to "
@@ -153,7 +161,7 @@ def create_cte_ucmp_qzd_test_config(
     )
     dut_name = physical_inventory.device_name
 
-    return TestConfig(
+    config = TestConfig(
         name=name,
         skip_ixia_protocol_verification=True,
         basset_pool="dne.test",
@@ -629,6 +637,17 @@ def create_cte_ucmp_qzd_test_config(
             )
         ),
     )
+    return config(
+        playbooks=list(config.playbooks)
+        + _add_checks_to_playbooks(
+            create_zero_weight_no_flag_playbooks(
+                vip_community=_QZD_VIP_COMMUNITY,
+                vip_v6=_QZD_VIP_V6,
+                dc_asns=[_QZD_DC1_ASN, _QZD_DC2_ASN, _QZD_DC3_ASN],
+                dc_weights=[_QZD_DC1_WEIGHT, _QZD_DC2_WEIGHT, _QZD_DC3_WEIGHT],
+            )
+        )
+    )
 
 
 # =============================================================================
@@ -917,6 +936,7 @@ def create_cte_ucmp_stand_alone_test_config(
             create_coop_apply_patchers_task(hostnames=[device_name]),
             create_wait_for_agent_convergence_task([device_name]),
         ],
+        teardown_tasks=[create_coop_unregister_patchers_task(device_name)],
         # ================================================================
         # IXIA Port Configs
         # ================================================================
@@ -1011,4 +1031,395 @@ def create_cte_ucmp_stand_alone_test_config(
             create_baseline_ecmp_playbook(),
             create_ucmp_iteration_playbook(),
         ],
+    )
+
+
+# =============================================================================
+# CTE UCMP SSW STAND ALONE — stand-alone topology on an SSW with 3 IXIA ports
+# =============================================================================
+#
+# Same IXIA roles as CTE UCMP STAND ALONE, on an SSW (no confederation): an
+# uplink traffic source, DC1 + DC2 advertisers on one port and DC3 on its own
+# port, so a pruned DC3 must leave its port idle. The DUT's own BGP peers are
+# removed; the test peers sit in dedicated permit-all peer groups.
+
+_SSW_PEERGROUP_UPLINK_V6 = "PEERGROUP_CTE_ZW_UPLINK_V6"
+_SSW_PEERGROUP_DOWNLINK_V6 = "PEERGROUP_CTE_ZW_DOWNLINK_V6"
+_SSW_BGP_CONFIG_NAMES = ["bgpcpp", "bgpcpp_drain", "bgpcpp_softdrain"]
+_SSW_PERMIT_ALL_POLICY_TERM = {
+    "name": "PERMIT_ALL",
+    "description": "",
+    "action": {"type": 1},
+    "match": {
+        "name": "ALWAYS",
+        "description": "",
+        "match_logic_type": 1,
+        "match_entries": [{"type": 20, "match_logic_type": 0}],
+    },
+}
+
+# Interconnect networks, one per IXIA port (/127 per BGP session).
+_SSW_UPLINK_NETWORK_V6 = "2401:db00:e50d:111:7"
+_SSW_DC12_NETWORK_V6 = "2401:db00:e50d:111:8"
+_SSW_DC3_NETWORK_V6 = "2401:db00:e50d:111:9"
+
+_SSW_TRAFFIC_ITEM = "UCMP_STAND_ALONE_TRAFFIC"
+_SSW_DC_WEIGHTS = [10, 5, 2]
+
+
+def _ssw_peer_group_tasks(
+    device_name: str, peer_group: str, description: str
+) -> list[taac_types.Task]:
+    """Create `peer_group` with permit-all ingress and egress policies.
+
+    The policies are registered before the peer group: COOP regenerates the
+    bgpd config after every registration, and a peer group that names a
+    missing policy makes bgpd abort on reload.
+    """
+    policy = f"PROPAGATE_EVERYTHING_{peer_group}"
+    policy_tasks = [
+        create_coop_register_patcher_task(
+            hostname=device_name,
+            config_names=_SSW_BGP_CONFIG_NAMES,
+            patcher_name=f"a_add_bgp_policy_statement_{policy}_{direction}",
+            task_name="coop_register_patcher",
+            patcher_args={
+                "name": f"{policy}_{direction}",
+                "description": f"CTE zero-weight IXIA {direction}",
+                "policy_entries": json.dumps([_SSW_PERMIT_ALL_POLICY_TERM]),
+            },
+            py_func_name="add_bgp_policy_statement",
+        )
+        for direction in ("IN", "OUT")
+    ]
+    return policy_tasks + [
+        create_coop_register_patcher_task(
+            hostname=device_name,
+            config_names=_SSW_BGP_CONFIG_NAMES,
+            patcher_name=f"add_peer_group_patcher_{peer_group}",
+            task_name="add_peer_group_patcher",
+            patcher_args={
+                "name": peer_group,
+                "description": description,
+                "disable_ipv4_afi": "True",
+                "disable_ipv6_afi": "False",
+                "ingress_policy_name": f"{policy}_IN",
+                "egress_policy_name": f"{policy}_OUT",
+                "bgp_peer_timers_hold_time_seconds": "30",
+                "bgp_peer_timers_keep_alive_seconds": "10",
+                "bgp_peer_timers_out_delay_seconds": "0",
+                "bgp_peer_timers_withdraw_unprog_delay_seconds": "0",
+                "peer_tag": "IXIA",
+                "max_routes": _STAND_PER_PEER_MAX_ROUTE_LIMIT,
+                "warning_only": "True",
+                "warning_limit": "0",
+                "next_hop_self": "False",
+                "is_confed_peer": "False",
+                "is_passive": "False",
+                "v4_over_v6_nexthop": "False",
+                "link_bandwidth_bps": "auto",
+            },
+            py_func_name="add_peer_group_patcher",
+        ),
+    ]
+
+
+def _ssw_peers_task(
+    device_name: str,
+    interface: str,
+    network: str,
+    peer_group: str,
+    num_sessions: int,
+    remote_as: int,
+    description: str,
+    patcher_suffix: str,
+) -> taac_types.Task:
+    """Configure `num_sessions` eBGP peers on /127s of `network`.
+
+    The DUT takes the even address of each /127 from `<network>::10`, the
+    IXIA peer the odd one from `::11`. Peer ASNs count up from `remote_as`.
+    """
+    return create_configure_parallel_bgp_peers_task(
+        hostname=device_name,
+        configure_vlans_patcher_name=f"configure_vlans_patcher_{patcher_suffix}",
+        add_bgp_peers_patcher_name=f"add_bgp_peers_patcher_{patcher_suffix}",
+        config_json=json.dumps(
+            {
+                interface: [
+                    {
+                        "starting_ip": f"{network}::10",
+                        "increment_ip": "0:0:0:0::2",
+                        "prefix_length": 127,
+                        "description": description,
+                        "peer_group_name": peer_group,
+                        "num_sessions": num_sessions,
+                        "remote_as_4_byte": remote_as,
+                        "remote_as_4_byte_step": 1,
+                        "gateway_starting_ip": f"{network}::11",
+                        "gateway_increment_ip": "0:0:0:0::2",
+                    },
+                ],
+            }
+        ),
+    )
+
+
+def _ssw_dc_device_group(
+    index: int, dc: int, network: str, ixia_offset: int
+) -> DeviceGroupConfig:
+    """Return the IXIA device group for DC `dc` (1-based): 4 peers, one DC ASN.
+
+    `ixia_offset` is the peer's position among the sessions on its port.
+    """
+    ixia_start = 0x11 + ixia_offset * 2
+    return DeviceGroupConfig(
+        device_group_index=index,
+        device_group_name=f"IXIA_DC{dc}_ADVERTISER",
+        multiplier=_STAND_PEERS_PER_DC,
+        v6_addresses_config=IpAddressesConfig(
+            starting_ip=f"{network}::{ixia_start:x}",
+            increment_ip="0:0:0:0::2",
+            gateway_starting_ip=f"{network}::{ixia_start - 1:x}",
+            gateway_increment_ip="0:0:0:0::2",
+            mask=127,
+        ),
+        v6_bgp_config=BgpConfig(
+            local_as_4_bytes=_STAND_REMOTE_DOWNLINK_AS + (dc - 1) * _STAND_PEERS_PER_DC,
+            local_as_increment=1,
+            enable_4_byte_local_as=True,
+            is_confed=False,
+            bgp_capabilities=[ixia_types.BgpCapability.IpV6Unicast],
+            route_scales=[
+                RouteScaleSpec(
+                    network_group_index=0,
+                    multiplier=1,
+                    v6_route_scale=RouteScale(
+                        prefix_name=f"VIP_V6_DC{dc}",
+                        starting_prefixes=f"{_STAND_VIP_V6_PREFIX}::",
+                        prefix_length=64,
+                        multiplier=1,
+                        prefix_count=_STAND_PREFIX_COUNT_V6,
+                        prefix_step="0:0:0:0::",
+                        ip_address_family=ixia_types.IpAddressFamily.IPV6,
+                        bgp_communities=_STAND_IXIA_DOWNLINK_COMMUNITIES,
+                        as_path_prepend_numbers=[[_STAND_DC_ASNS[dc - 1]]],
+                    ),
+                ),
+            ],
+        ),
+    )
+
+
+def create_cte_ucmp_ssw_stand_alone_test_config(
+    physical_inventory: PhysicalInventory,
+    *,
+    name: str,
+) -> TestConfig:
+    """CTE UCMP stand-alone TestConfig on an SSW with 3 IXIA ports.
+
+    ``physical_inventory.ixia_ports`` lists, in order, the uplink (1 eBGP
+    traffic source), the DC1 + DC2 port (8 eBGP peers) and the DC3 port
+    (4 eBGP peers). Every DC advertises the same VIP pool.
+
+    Args:
+        physical_inventory: DUT and its 3 IXIA-facing interfaces.
+        name: TestConfig name.
+    """
+    assert len(physical_inventory.ixia_ports) == 3, (
+        "PhysicalInventory must list 3 IXIA ports: uplink, DC1+DC2, DC3"
+    )
+    device_name = physical_inventory.device_name
+    uplink_iface, dc12_iface, dc3_iface = (
+        iface for iface, _ in physical_inventory.ixia_ports
+    )
+    peers_per_dc = _STAND_PEERS_PER_DC
+
+    config = TestConfig(
+        name=name,
+        skip_ixia_protocol_verification=True,
+        basset_pool=physical_inventory.basset_pool,
+        basset_reservation_time_hr=4,
+        log_collection_timeout=180,
+        endpoints=[
+            Endpoint(
+                name=device_name,
+                ixia_ports=[uplink_iface, dc12_iface, dc3_iface],
+                dut=True,
+            ),
+        ],
+        setup_tasks=[
+            create_coop_unregister_patchers_task(device_name),
+            create_coop_apply_patchers_task(hostnames=[device_name]),
+            create_wait_for_agent_convergence_task([device_name]),
+            create_coop_register_patcher_task(
+                hostname=device_name,
+                config_name="bgpcpp",
+                patcher_name="a_remove_bgp_peers",
+                task_name="coop_register_patcher",
+                patcher_args={"delete_all": "True"},
+                py_func_name="remove_bgp_peers",
+            ),
+            create_coop_register_patcher_task(
+                hostname=device_name,
+                config_name="agent",
+                patcher_name="enable_port_all_ixia_ports",
+                task_name="coop_register_patcher",
+                patcher_args={
+                    uplink_iface: "enable",
+                    dc12_iface: "enable",
+                    dc3_iface: "enable",
+                },
+                py_func_name="change_port_admin_state",
+            ),
+            *_ssw_peer_group_tasks(
+                device_name, _SSW_PEERGROUP_UPLINK_V6, "CTE zero-weight IXIA uplink"
+            ),
+            *_ssw_peer_group_tasks(
+                device_name,
+                _SSW_PEERGROUP_DOWNLINK_V6,
+                "CTE zero-weight IXIA DC advertisers",
+            ),
+            _ssw_peers_task(
+                device_name,
+                uplink_iface,
+                _SSW_UPLINK_NETWORK_V6,
+                _SSW_PEERGROUP_UPLINK_V6,
+                num_sessions=1,
+                remote_as=_STAND_REMOTE_UPLINK_AS,
+                description="Uplink IPv6 peer (traffic source)",
+                patcher_suffix="uplink",
+            ),
+            _ssw_peers_task(
+                device_name,
+                dc12_iface,
+                _SSW_DC12_NETWORK_V6,
+                _SSW_PEERGROUP_DOWNLINK_V6,
+                num_sessions=2 * peers_per_dc,
+                remote_as=_STAND_REMOTE_DOWNLINK_AS,
+                description="DC1 and DC2 IPv6 peers",
+                patcher_suffix="dc12",
+            ),
+            _ssw_peers_task(
+                device_name,
+                dc3_iface,
+                _SSW_DC3_NETWORK_V6,
+                _SSW_PEERGROUP_DOWNLINK_V6,
+                num_sessions=peers_per_dc,
+                remote_as=_STAND_REMOTE_DOWNLINK_AS + 2 * peers_per_dc,
+                description="DC3 IPv6 peers",
+                patcher_suffix="dc3",
+            ),
+            create_coop_apply_patchers_task(hostnames=[device_name]),
+            create_wait_for_agent_convergence_task([device_name]),
+        ],
+        teardown_tasks=[create_coop_unregister_patchers_task(device_name)],
+        basic_port_configs=[
+            BasicPortConfig(
+                endpoint=f"{device_name}:{uplink_iface}",
+                device_group_configs=[
+                    DeviceGroupConfig(
+                        device_group_index=0,
+                        multiplier=1,
+                        v6_addresses_config=IpAddressesConfig(
+                            starting_ip=f"{_SSW_UPLINK_NETWORK_V6}::11",
+                            increment_ip="0:0:0:0::2",
+                            gateway_starting_ip=f"{_SSW_UPLINK_NETWORK_V6}::10",
+                            gateway_increment_ip="0:0:0:0::2",
+                            mask=127,
+                        ),
+                        v6_bgp_config=BgpConfig(
+                            local_as_4_bytes=_STAND_REMOTE_UPLINK_AS,
+                            local_as_increment=1,
+                            enable_4_byte_local_as=True,
+                            is_confed=False,
+                            bgp_capabilities=[ixia_types.BgpCapability.IpV6Unicast],
+                            route_scales=[
+                                RouteScaleSpec(
+                                    network_group_index=0,
+                                    multiplier=1,
+                                    v6_route_scale=RouteScale(
+                                        prefix_name="SOURCE_V6_UPLINK",
+                                        starting_prefixes="2402:db00:1200::",
+                                        prefix_length=64,
+                                        multiplier=1,
+                                        prefix_count=_STAND_PREFIX_COUNT_V6,
+                                        ip_address_family=ixia_types.IpAddressFamily.IPV6,
+                                        bgp_communities=_STAND_IXIA_UPLINK_COMMUNITIES,
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+            BasicPortConfig(
+                endpoint=f"{device_name}:{dc12_iface}",
+                device_group_configs=[
+                    _ssw_dc_device_group(0, 1, _SSW_DC12_NETWORK_V6, 0),
+                    _ssw_dc_device_group(1, 2, _SSW_DC12_NETWORK_V6, peers_per_dc),
+                ],
+            ),
+            BasicPortConfig(
+                endpoint=f"{device_name}:{dc3_iface}",
+                device_group_configs=[
+                    _ssw_dc_device_group(0, 3, _SSW_DC3_NETWORK_V6, 0),
+                ],
+            ),
+        ],
+        basic_traffic_item_configs=[
+            BasicTrafficItemConfig(
+                name=_SSW_TRAFFIC_ITEM,
+                bidirectional=False,
+                merge_destinations=True,
+                line_rate=10,
+                src_dest_mesh=ixia_types.SrcDestMeshType.MANY_TO_MANY,
+                src_endpoints=[
+                    TrafficEndpoint(
+                        name=f"{device_name}:{uplink_iface}",
+                        device_group_index=0,
+                        network_group_index=0,
+                    ),
+                ],
+                dest_endpoints=[
+                    TrafficEndpoint(
+                        name=f"{device_name}:{iface}",
+                        device_group_index=index,
+                        network_group_index=0,
+                    )
+                    for iface, index in (
+                        (dc12_iface, 0),
+                        (dc12_iface, 1),
+                        (dc3_iface, 0),
+                    )
+                ],
+                traffic_type=ixia_types.TrafficType.IPV6,
+                tracking_types=[ixia_types.TrafficStatsTrackingType.TRAFFIC_ITEM],
+            ),
+        ],
+        playbooks=[
+            create_baseline_ecmp_playbook(),
+            create_ucmp_iteration_playbook(),
+        ],
+    )
+    dc_interfaces = [[dc12_iface], [dc12_iface], [dc3_iface]]
+    return config(
+        playbooks=list(config.playbooks)
+        + _add_checks_to_playbooks(
+            create_zero_weight_no_flag_playbooks(
+                vip_community=_QZD_VIP_COMMUNITY,
+                vip_v6=_QZD_VIP_V6,
+                dc_asns=_STAND_DC_ASNS,
+                dc_weights=_SSW_DC_WEIGHTS,
+                aggregate_by_port=True,
+                traffic_item=_SSW_TRAFFIC_ITEM,
+            )
+            + create_zero_weight_playbooks(
+                vip_community=_QZD_VIP_COMMUNITY,
+                vip_v6=_QZD_VIP_V6,
+                dc_asns=_STAND_DC_ASNS,
+                dc_weights=_SSW_DC_WEIGHTS,
+                dc_interfaces=dc_interfaces,
+                traffic_item=_SSW_TRAFFIC_ITEM,
+            )
+        )
     )

@@ -28,6 +28,7 @@ from taac.abstractions.physical_inventory.routing_bbf_testbed import (
 )
 from taac.abstractions.physical_inventory.routing_cte_testbed import (
     CTE_UCMP_QZD_PHYSICAL_INVENTORY,
+    CTE_UCMP_SSW_STAND_ALONE_PHYSICAL_INVENTORY,
     CTE_UCMP_STAND_ALONE_PHYSICAL_INVENTORY,
 )
 from taac.abstractions.physical_inventory.routing_dcn_testbed import (
@@ -63,6 +64,7 @@ from taac.abstractions.topology.model import OpenRStandaloneLink
 __all__ = (
     "BAG002_SNC1",
     "CTE_UCMP_QZD_PHYSICAL_INVENTORY",
+    "CTE_UCMP_SSW_STAND_ALONE_PHYSICAL_INVENTORY",
     "CTE_UCMP_STAND_ALONE_PHYSICAL_INVENTORY",
     "EB_TEST_DEVICE",
     "EB01_LAB_ASH6",

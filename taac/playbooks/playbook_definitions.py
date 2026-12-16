@@ -18669,6 +18669,7 @@ from taac.steps.step_definitions import (
     create_traffic_duration_step,
     create_ucmp_policy_config_step,
     create_ucmp_validation_step,
+    create_ucmp_zero_bestpath_dc_step,
     packetloss_validation_step,
     system_health_validation_step,
 )
@@ -21056,6 +21057,478 @@ def create_test_case_fallback_to_ecmp_playbooks(
         )
     )
     return playbooks
+
+
+# Production CTE multiplies DC weights by this before it sends them to bgpd
+# (`kVipWeightMultiplier` in fbcode/centralium/apps/cte/ServiceHandler.h), so
+# dividing by the path count stays exact.
+CTE_UCMP_VIP_WEIGHT_MULTIPLIER = 5040
+
+# Time to run traffic after a policy change. Longer than the 300 s ODS window of
+# the traffic check, so the window holds only post-change traffic.
+_ZW_TRAFFIC_SECONDS = 360
+
+# jq_vars key where the zw_bestpath_dc_zero step stores what its checks expect.
+_ZW_BESTPATH_JQ_KEY = "ucmp_zero_bestpath_dc"
+
+
+def _zw_per_path_weight(dc_weight: int, paths_per_dc: int) -> int:
+    """Return bgpd's per-path weight for a DC under the production policy.
+
+    bgpd divides the scaled weight by the DC's path count and keeps at least 1.
+    For example, weight 10 with 4 paths gives 10 * 5040 // 4 = 12600.
+    """
+    return max(dc_weight * CTE_UCMP_VIP_WEIGHT_MULTIPLIER // paths_per_dc, 1)
+
+
+def _zw_expected_weights(
+    dc_weights: t.Sequence[int], selected_dcs: t.Sequence[int], paths_per_dc: int
+) -> t.Tuple[t.Dict[int, int], t.Dict[int, int]]:
+    """Return the expected RIB and FIB weight histograms for the selected DCs.
+
+    Args:
+        dc_weights: Configured weight per DC (index 0 is DC1).
+        selected_dcs: DC numbers (1-based) whose paths stay selected.
+        paths_per_dc: Paths each DC advertises to the DUT.
+
+    Returns:
+        (RIB {per-path weight: path count}, FIB {GCD-normalized weight: count}).
+        For example, weights [10, 5, 2] with DC1 and DC2 selected and 4 paths
+        give ({12600: 4, 6300: 4}, {2: 4, 1: 4}).
+    """
+    rib: t.Dict[int, int] = {}
+    for dc in selected_dcs:
+        weight = _zw_per_path_weight(dc_weights[dc - 1], paths_per_dc)
+        rib[weight] = rib.get(weight, 0) + paths_per_dc
+    divisor = math.gcd(*rib)
+    fib = {weight // divisor: count for weight, count in rib.items()}
+    return rib, fib
+
+
+def _zw_policy_step(
+    vip_community: str,
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+    allow_zero_weight_pruning: t.Optional[bool] = True,
+) -> Step:
+    """Return a policy step shaped like the one production CTE sends.
+
+    The weights are scaled by `CTE_UCMP_VIP_WEIGHT_MULTIPLIER`, divided by the
+    path count, and `apply_all_actions_or_fallback_to_ecmp` is false.
+    """
+    scaled = [weight * CTE_UCMP_VIP_WEIGHT_MULTIPLIER for weight in dc_weights]
+    return create_ucmp_policy_config_step(
+        vip_community=vip_community,
+        dc1_asn=dc_asns[0],
+        dc2_asn=dc_asns[1],
+        dc3_asn=dc_asns[2],
+        dc1_weight=scaled[0],
+        dc2_weight=scaled[1],
+        dc3_weight=scaled[2],
+        fallback_to_ecmp=False,
+        allow_zero_weight_pruning=allow_zero_weight_pruning,
+        divide_weights_by_matching_path_count=True,
+    )
+
+
+def _zw_idle_links(
+    pruned_dcs: t.Sequence[int],
+    dc_spines: t.Optional[t.Sequence[str]],
+    dc_interfaces: t.Optional[t.Sequence[t.Sequence[str]]],
+) -> t.Tuple[t.List[str], t.List[str]]:
+    """Return (neighbors, local ports) whose links must carry under 1%.
+
+    With `dc_spines`, the pruned DCs' spines are returned and their links are
+    found by LLDP. With `dc_interfaces`, only ports no selected DC uses are
+    returned.
+    """
+    if dc_interfaces is None:
+        return [(dc_spines or [])[dc - 1] for dc in pruned_dcs], []
+    used_ports = {
+        port
+        for dc in (1, 2, 3)
+        if dc not in pruned_dcs
+        for port in dc_interfaces[dc - 1]
+    }
+    idle_ports = sorted(
+        {port for dc in pruned_dcs for port in dc_interfaces[dc - 1]} - used_ports
+    )
+    return [], idle_ports
+
+
+def _zw_expectations(
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+    paths_per_dc: int,
+    best_dcs: t.Optional[t.Sequence[int]],
+    dc_spines: t.Optional[t.Sequence[str]],
+    dc_interfaces: t.Optional[t.Sequence[t.Sequence[str]]],
+) -> t.Dict[str, t.Any]:
+    """Return what the RIB and traffic checks expect for `dc_weights`.
+
+    DCs with weight 0 are pruned. If every DC has weight 0, nothing is pruned
+    and all paths stay selected as ECMP. Keys match the check parameters.
+    """
+    zero_dcs = [dc for dc in (1, 2, 3) if dc_weights[dc - 1] == 0]
+    if len(zero_dcs) == 3:
+        rib_weights, fib_weights = {0: 3 * paths_per_dc}, {1: 3 * paths_per_dc}
+        pruned_dcs: t.List[int] = []
+    else:
+        selected_dcs = [dc for dc in (1, 2, 3) if dc not in zero_dcs]
+        rib_weights, fib_weights = _zw_expected_weights(
+            dc_weights, selected_dcs, paths_per_dc
+        )
+        pruned_dcs = zero_dcs
+    neighbors, idle_ports = _zw_idle_links(pruned_dcs, dc_spines, dc_interfaces)
+    return {
+        "expected_weights": rib_weights,
+        "expected_pruned_asns": [dc_asns[dc - 1] for dc in pruned_dcs],
+        "expected_best_asns": [dc_asns[dc - 1] for dc in best_dcs or []],
+        "expected_fib_weights": fib_weights,
+        "zero_traffic_neighbors": neighbors,
+        "zero_traffic_interfaces": idle_ports,
+    }
+
+
+def _zw_measure_steps(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+    dc_spines: t.Optional[t.Sequence[str]],
+    paths_per_dc: int,
+    dc_interfaces: t.Optional[t.Sequence[t.Sequence[str]]] = None,
+    jq_var_key: t.Optional[str] = None,
+) -> t.List[Step]:
+    """Run traffic, then check loss, RIB, FIB and traffic share for `dc_weights`.
+
+    DCs with weight 0 must be received but not selected, and their links must
+    carry under 1% of the traffic. If every DC has weight 0, all paths must
+    stay selected as ECMP. With `jq_var_key`, the checks read the expected
+    values an earlier step stored there, and `dc_weights` only sets
+    `require_ucmp`.
+    """
+    expected = _zw_expectations(
+        dc_asns, dc_weights, paths_per_dc, None, dc_spines, dc_interfaces
+    )
+    return [
+        create_traffic_duration_step(duration_seconds=_ZW_TRAFFIC_SECONDS),
+        packetloss_validation_step(),
+        create_validation_step(
+            point_in_time_checks=[
+                create_bgp_rib_weight_check(
+                    target_community=vip_community,
+                    target_prefix=vip_v6,
+                    expected_weights=expected["expected_weights"],
+                    require_ucmp=any(dc_weights),
+                    selected_paths_only=True,
+                    expected_pruned_asns=expected["expected_pruned_asns"],
+                    expected_best_asns=expected["expected_best_asns"],
+                    jq_var_key=jq_var_key,
+                ),
+                create_fib_traffic_distribution_check(
+                    target_prefix=vip_v6,
+                    expected_fib_weights=expected["expected_fib_weights"],
+                    tolerance_percent=5,
+                    zero_traffic_neighbors=expected["zero_traffic_neighbors"],
+                    zero_traffic_interfaces=expected["zero_traffic_interfaces"],
+                    aggregate_by_port=dc_interfaces is not None,
+                    jq_var_key=jq_var_key,
+                ),
+            ],
+        ),
+    ]
+
+
+def _zw_setup_steps(
+    vip_community: str,
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+) -> t.List[Step]:
+    """Install the baseline production-shape policy and bring all DCs up."""
+    return [
+        _zw_policy_step(vip_community, dc_asns, dc_weights),
+        create_enable_dc_vip_step(dc_number=1),
+        create_enable_dc_vip_step(dc_number=2),
+        create_enable_dc_vip_step(dc_number=3),
+        create_bgp_convergence_wait_step(wait_seconds=60),
+    ]
+
+
+def _zw_change_stage(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+    dc_spines: t.Optional[t.Sequence[str]],
+    paths_per_dc: int,
+    dc_interfaces: t.Optional[t.Sequence[t.Sequence[str]]] = None,
+) -> Stage:
+    """Push `dc_weights` while routes and traffic are present, then measure.
+
+    Traffic stats are cleared before the change, so the loss check covers the
+    transition. No DC is withdrawn: bgpd must re-evaluate the existing routes.
+    """
+    return create_steps_stage(
+        steps=[
+            create_clear_traffic_stats_step(),
+            _zw_policy_step(vip_community, dc_asns, dc_weights),
+            *_zw_measure_steps(
+                vip_community,
+                vip_v6,
+                dc_asns,
+                dc_weights,
+                dc_spines,
+                paths_per_dc,
+                dc_interfaces,
+            ),
+        ],
+    )
+
+
+def _zw_bestpath_zero_stage(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+    dc_spines: t.Optional[t.Sequence[str]],
+    paths_per_dc: int,
+    dc_interfaces: t.Optional[t.Sequence[t.Sequence[str]]] = None,
+) -> Stage:
+    """Set the DC holding the bestpath to weight 0, then measure.
+
+    Equal paths are tie-broken, so the bestpath DC is only known at runtime.
+    The policy and the expected values are precomputed for each DC; the step
+    picks the one matching the bestpath and the checks read its values. The
+    bestpath must move to one of the other two DCs.
+    """
+    options = {}
+    for dc in (1, 2, 3):
+        weights = [0 if other == dc else dc_weights[other - 1] for other in (1, 2, 3)]
+        options[dc_asns[dc - 1]] = (
+            [
+                {"asn": asn, "weight": weight * CTE_UCMP_VIP_WEIGHT_MULTIPLIER}
+                for asn, weight in zip(dc_asns, weights)
+            ],
+            _zw_expectations(
+                dc_asns,
+                weights,
+                paths_per_dc,
+                [other for other in (1, 2, 3) if other != dc],
+                dc_spines,
+                dc_interfaces,
+            ),
+        )
+    return create_steps_stage(
+        steps=[
+            create_clear_traffic_stats_step(),
+            create_ucmp_zero_bestpath_dc_step(
+                target_prefix=vip_v6,
+                target_community=vip_community,
+                options=options,
+                jq_var_key=_ZW_BESTPATH_JQ_KEY,
+            ),
+            *_zw_measure_steps(
+                vip_community,
+                vip_v6,
+                dc_asns,
+                dc_weights,
+                dc_spines,
+                paths_per_dc,
+                dc_interfaces,
+                jq_var_key=_ZW_BESTPATH_JQ_KEY,
+            ),
+        ],
+    )
+
+
+def create_zero_weight_playbooks(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+    dc_spines: t.Optional[t.Sequence[str]] = None,
+    paths_per_dc: int = 4,
+    dc_interfaces: t.Optional[t.Sequence[t.Sequence[str]]] = None,
+    traffic_item: str = "UCMP_TEST_TRAFFIC",
+) -> list[Playbook]:
+    """
+    Create the CTE UCMP zero-weight pruning playbooks.
+
+    Every policy has the production CTE shape (`allow_zero_weight_pruning`
+    true, `divide_weights_by_matching_path_count` true, no strict match) and
+    every change happens while routes and traffic are present.
+
+    1. zw_dc3_zero: DC3 weight 0. DC3 paths are received but not selected;
+       DC1 and DC2 split the traffic and DC3 links carry under 1%.
+    2. zw_dc3_restore: DC3 weight 2 -> 0 -> 2. Traffic returns to the baseline.
+    3. zw_bestpath_dc_zero: the DC holding the bestpath, found at runtime
+       because equal paths are tie-broken, goes to weight 0. The bestpath
+       moves to a remaining DC.
+    4. zw_all_dcs_zero: every DC weight 0. Nothing is pruned; all paths stay
+       selected as ECMP.
+
+    Args:
+        vip_community: VIP community (e.g. "65441:260").
+        vip_v6: VIP prefix (e.g. "2402:db00:1100::/64").
+        dc_asns: DC1..DC3 ASNs (e.g. [50001, 50002, 50003]).
+        dc_weights: DC1..DC3 baseline weights before scaling (e.g. [10, 5, 2]).
+        dc_spines: DC1..DC3 neighbor hostnames of the DUT, used to find each
+            DC's links by LLDP. Give this or `dc_interfaces`.
+        paths_per_dc: Paths each DC advertises to the DUT.
+        dc_interfaces: DC1..DC3 local ports of the DUT, for peers that send
+            no LLDP (IXIA). DCs may share a port.
+        traffic_item: IXIA traffic item to run.
+
+    Returns:
+        The 4 playbooks above.
+    """
+    if (dc_spines is None) == (dc_interfaces is None):
+        raise ValueError("Give exactly one of dc_spines and dc_interfaces")
+    args = (vip_community, vip_v6, dc_asns)
+    baseline = list(dc_weights)
+    dc3_zero = [baseline[0], baseline[1], 0]
+    baseline_stage = create_steps_stage(
+        steps=[
+            create_clear_traffic_stats_step(),
+            *_zw_measure_steps(
+                *args, baseline, dc_spines, paths_per_dc, dc_interfaces
+            ),
+        ],
+    )
+
+    def playbook(name: str, description: str, stages: t.List[Stage]) -> Playbook:
+        return Playbook(
+            name=name,
+            description=description,
+            prechecks=[],
+            setup_steps=_zw_setup_steps(vip_community, dc_asns, baseline),
+            stages=[baseline_stage, *stages],
+            traffic_items_to_start=[traffic_item],
+        )
+
+    def change(weights: t.Sequence[int]) -> Stage:
+        return _zw_change_stage(
+            *args, weights, dc_spines, paths_per_dc, dc_interfaces
+        )
+
+    return [
+        playbook(
+            "zw_dc3_zero",
+            "CTE UCMP zero weight: set DC3 to 0 with routes present",
+            [change(dc3_zero)],
+        ),
+        playbook(
+            "zw_dc3_restore",
+            "CTE UCMP zero weight: DC3 weight 2 -> 0 -> 2",
+            [change(dc3_zero), change(baseline)],
+        ),
+        playbook(
+            "zw_bestpath_dc_zero",
+            "CTE UCMP zero weight: set the bestpath DC to 0",
+            [
+                _zw_bestpath_zero_stage(
+                    *args, baseline, dc_spines, paths_per_dc, dc_interfaces
+                )
+            ],
+        ),
+        playbook(
+            "zw_all_dcs_zero",
+            "CTE UCMP zero weight: set every DC to 0; all paths stay as ECMP",
+            [change([0, 0, 0])],
+        ),
+    ]
+
+
+def create_zero_weight_no_flag_playbooks(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+    paths_per_dc: int = 4,
+    aggregate_by_port: bool = False,
+    traffic_item: str = "UCMP_TEST_TRAFFIC",
+) -> list[Playbook]:
+    """
+    Create zw_dc3_zero_no_flag: DC3 weight 0 without `allow_zero_weight_pruning`.
+
+    The policy has the same shape as the older CTE UCMP playbooks and leaves
+    the new field unset, so bgpd must not prune. DC3 paths stay selected with
+    weight 0. Run it on production bgpd and on the new bgpd; the results
+    must match.
+
+    Args:
+        vip_community: VIP community (e.g. "65441:260").
+        vip_v6: VIP prefix (e.g. "2402:db00:1100::/64").
+        dc_asns: DC1..DC3 ASNs (e.g. [50001, 50002, 50003]).
+        dc_weights: DC1..DC3 baseline weights (e.g. [10, 5, 2]).
+        paths_per_dc: Paths each DC advertises to the DUT.
+        aggregate_by_port: Compare traffic per port, for DCs sharing a port.
+        traffic_item: IXIA traffic item to run.
+
+    Returns:
+        A list with the one playbook.
+    """
+
+    def policy_step(weights: t.Sequence[int]) -> Step:
+        return create_ucmp_policy_config_step(
+            vip_community=vip_community,
+            dc1_asn=dc_asns[0],
+            dc2_asn=dc_asns[1],
+            dc3_asn=dc_asns[2],
+            dc1_weight=weights[0],
+            dc2_weight=weights[1],
+            dc3_weight=weights[2],
+        )
+
+    rib_weights: t.Dict[int, int] = {}
+    for weight in (dc_weights[0], dc_weights[1], 0):
+        rib_weights[weight] = rib_weights.get(weight, 0) + paths_per_dc
+    return [
+        Playbook(
+            name="zw_dc3_zero_no_flag",
+            description="CTE UCMP zero weight: DC3 set to 0 without the pruning field",
+            prechecks=[],
+            setup_steps=[
+                policy_step(dc_weights),
+                create_enable_dc_vip_step(dc_number=1),
+                create_enable_dc_vip_step(dc_number=2),
+                create_enable_dc_vip_step(dc_number=3),
+                create_bgp_convergence_wait_step(wait_seconds=60),
+            ],
+            stages=[
+                create_steps_stage(
+                    steps=[
+                        create_clear_traffic_stats_step(),
+                        policy_step([dc_weights[0], dc_weights[1], 0]),
+                        create_traffic_duration_step(
+                            duration_seconds=_ZW_TRAFFIC_SECONDS
+                        ),
+                        packetloss_validation_step(),
+                        create_validation_step(
+                            point_in_time_checks=[
+                                create_bgp_rib_weight_check(
+                                    target_community=vip_community,
+                                    target_prefix=vip_v6,
+                                    expected_weights=rib_weights,
+                                    selected_paths_only=True,
+                                ),
+                                # No expected FIB weights: this records what
+                                # the FIB does with weight 0.
+                                create_fib_traffic_distribution_check(
+                                    target_prefix=vip_v6,
+                                    expected_fib_weights={},
+                                    tolerance_percent=5,
+                                    aggregate_by_port=aggregate_by_port,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+            traffic_items_to_start=[traffic_item],
+        )
+    ]
 
 
 # ----- Migrated from playbooks/helpers/ai_bb/dsf_snc1_c084_playbooks.py -----

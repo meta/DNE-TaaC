@@ -10780,12 +10780,14 @@ def create_ucmp_policy_config_step(
     action: str = "set",
     fallback_to_ecmp: bool = False,
     auto_verify: bool = True,
+    allow_zero_weight_pruning: t.Optional[bool] = None,
+    divide_weights_by_matching_path_count: t.Optional[bool] = None,
 ) -> Step:
     """Install or remove a CTE UCMP routing policy on the DUT.
 
     Pushes an AS_PATH-based UCMP policy that assigns each DC's ASN a
     relative weight, applied only to routes carrying the target VIP
-    community. When `action="set"`, weights are written; when `"unset"`,
+    community. When `action="set"`, weights are written; when `"clear"`,
     the policy is cleared. Optionally falls back to ECMP (equal weights)
     if any DC ASN is missing, and can auto-verify the policy was
     installed correctly. CTE UCMP-specific.
@@ -10796,12 +10798,16 @@ def create_ucmp_policy_config_step(
         dc1_asn, dc2_asn, dc3_asn: ASNs for DC1/DC2/DC3.
         dc1_weight, dc2_weight, dc3_weight: Per-DC UCMP weights (only
             used when `action="set"`).
-        action: `"set"` to install, anything else (typically `"unset"`)
-            to remove.
+        action: `"set"` to install, `"clear"` to remove.
         fallback_to_ecmp: If True, missing DC ASNs fall back to equal
             ECMP weights instead of failing.
         auto_verify: If True, the step verifies the policy is in place
             after writing it.
+        allow_zero_weight_pruning: If not None, written to the policy.
+            True lets bgpd remove weight-0 DC paths before path selection.
+        divide_weights_by_matching_path_count: If not None, written to the
+            policy. True divides each DC weight by its path count, as
+            production CTE does.
 
     Returns:
         A `Step` with `step_name=StepName.CUSTOM_STEP` dispatching to
@@ -10822,6 +10828,14 @@ def create_ucmp_policy_config_step(
             {"asn": dc2_asn, "weight": dc2_weight},
             {"asn": dc3_asn, "weight": dc3_weight},
         ]
+        if allow_zero_weight_pruning is not None:
+            params_dict["step_params"][
+                "allow_zero_weight_pruning"
+            ] = allow_zero_weight_pruning
+        if divide_weights_by_matching_path_count is not None:
+            params_dict["step_params"][
+                "divide_weights_by_matching_path_count"
+            ] = divide_weights_by_matching_path_count
     return create_custom_step(
         params_dict=params_dict,
         description=f"{'Configure' if action == 'set' else 'Remove'} UCMP policy for VIP community {vip_community}",
@@ -14563,6 +14577,58 @@ def create_cte_ucmp_custom_step(
             },
         },
         description=f"UCMP stand-alone: {action}",
+    )
+
+
+def create_ucmp_zero_bestpath_dc_step(
+    target_prefix: str,
+    target_community: str,
+    options: t.Dict[int, t.Tuple[t.List[t.Dict[str, int]], t.Dict[str, t.Any]]],
+    jq_var_key: str,
+    allow_zero_weight_pruning: bool = True,
+    divide_weights_by_matching_path_count: bool = True,
+) -> Step:
+    """Set the weight of the DC holding the VIP bestpath to 0.
+
+    Dispatches to the `UcmpZeroBestpathDcCustomStep` custom step, which
+    reads the bestpath of `target_prefix` from the BGP RIB, pushes the
+    policy of the matching option, and stores that option's expected values
+    in `jq_vars[jq_var_key]` for checks built with the same `jq_var_key`.
+    Used when BGP tie-breaking decides which DC holds the bestpath.
+
+    Args:
+        target_prefix: VIP prefix, e.g. "2402:db00:1100::/64".
+        target_community: VIP community, e.g. "65441:260".
+        options: Per DC ASN, the `as_path_weights` to push (that DC at 0)
+            and the expected values to store.
+        jq_var_key: jq_vars key the checks read the expected values from.
+        allow_zero_weight_pruning: Written to the policy (default True).
+        divide_weights_by_matching_path_count: Written to the policy
+            (default True).
+
+    Returns:
+        A `Step` with `step_name=StepName.CUSTOM_STEP` dispatching to
+        `UcmpZeroBestpathDcCustomStep`.
+    """
+    return create_custom_step(
+        params_dict={
+            "custom_step_name": "UcmpZeroBestpathDcCustomStep",
+            "step_params": {
+                "target_prefix": target_prefix,
+                "target_community": target_community,
+                "options": {
+                    str(asn): {"as_path_weights": weights, "expected": expected}
+                    for asn, (weights, expected) in options.items()
+                },
+                "jq_var_key": jq_var_key,
+                "fallback_to_ecmp": False,
+                "allow_zero_weight_pruning": allow_zero_weight_pruning,
+                "divide_weights_by_matching_path_count": (
+                    divide_weights_by_matching_path_count
+                ),
+            },
+        },
+        description="UCMP: set the bestpath DC to weight 0",
     )
 
 

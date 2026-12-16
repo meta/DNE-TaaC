@@ -60,6 +60,24 @@ async def _build_vlan_to_port_map(driver) -> t.Dict[int, str]:
     return vlan_to_port
 
 
+def _expected_share_by_port(
+    nexthops: t.List[t.Dict[str, t.Any]],
+) -> t.Dict[str, float]:
+    """Return the expected traffic percentage per physical port.
+
+    Nexthops on one port often share an interface name, so the shares are
+    summed from the FIB weights rather than from the per-interface map.
+    """
+    total_weight = sum(nh["weight"] for nh in nexthops)
+    if total_weight == 0:
+        return {}
+    per_port: t.Dict[str, float] = {}
+    for nh in nexthops:
+        port = nh["physical_interface"]
+        per_port[port] = per_port.get(port, 0.0) + nh["weight"] * 100 / total_weight
+    return per_port
+
+
 def _convert_vlan_to_physical_interface(
     vlan_interface: str, vlan_to_port_map: t.Dict[int, str]
 ) -> t.Optional[str]:
@@ -102,6 +120,16 @@ class UcmpTrafficDistributionHealthCheck(
                         "start_time": time.time(),  # Optional: ODS query start time
                         "end_time": time.time(),  # Optional: ODS query end time
                         "sleep_timer": 120,  # Optional: Wait before querying ODS
+                        # Optional: links to these neighbors must carry at most
+                        # max_zero_traffic_percent of the total traffic.
+                        "zero_traffic_neighbors": ["ssw004.s004.f01.qzd1"],
+                        "max_zero_traffic_percent": 1.0,
+                        # Optional: local ports to hold to the same limit, for
+                        # peers that send no LLDP (IXIA).
+                        "zero_traffic_interfaces": ["eth9/16/1"],
+                        # Optional: compare traffic per physical port, from the
+                        # FIB weights, when several nexthops share a port.
+                        "aggregate_by_port": False,
                     }
                 })
             ),
@@ -279,6 +307,86 @@ class UcmpTrafficDistributionHealthCheck(
 
         return expected_dist
 
+    async def _check_zero_traffic_links(
+        self,
+        hostname: str,
+        neighbors: t.List[str],
+        max_percent: float,
+        fib_traffic_bps: float,
+        start_time: int,
+        end_time: int,
+        interfaces: t.Optional[t.List[str]] = None,
+    ) -> t.Tuple[t.Optional[hc_types.HealthCheckResult], str]:
+        """
+        Verify the links to some neighbors carry almost no traffic.
+
+        Used after a DC is pruned: its links are not FIB nexthops anymore, so
+        the FIB-based checks cannot see traffic that still goes there.
+
+        Args:
+            hostname: Device hostname
+            neighbors: Neighbor hostnames (e.g. ["ssw004.s004.f01.qzd1"])
+            max_percent: Largest allowed share of total traffic, in percent
+            fib_traffic_bps: Traffic measured on the FIB nexthop links
+            start_time: ODS query start (Unix timestamp)
+            end_time: ODS query end (Unix timestamp)
+            interfaces: Local ports to check instead of finding the links to
+                `neighbors` by LLDP, for peers such as IXIA that send no LLDP
+
+        Returns:
+            (FAIL result or None, summary for the PASS message)
+        """
+        if interfaces:
+            local_ports = sorted(interfaces)
+            neighbors = local_ports
+        else:
+            lldp_neighbors = await self.driver.async_get_lldp_neighbors()
+            local_ports = sorted(
+                port
+                for port, lldp in lldp_neighbors.items()
+                if any(lldp.remote_device_name.startswith(n) for n in neighbors)
+            )
+        if not local_ports:
+            return (
+                hc_types.HealthCheckResult(
+                    status=hc_types.HealthCheckStatus.FAIL,
+                    message=f"No LLDP links found to {neighbors}",
+                ),
+                "",
+            )
+
+        zero_traffic: t.Dict[str, float] = {}
+        for port in local_ports:
+            bps = await self._query_interface_traffic(
+                hostname, port, start_time, end_time
+            )
+            if bps is None:
+                return (
+                    hc_types.HealthCheckResult(
+                        status=hc_types.HealthCheckStatus.FAIL,
+                        message=f"No traffic data for {port} (link to {neighbors})",
+                    ),
+                    "",
+                )
+            zero_traffic[port] = bps
+
+        zero_bps = sum(zero_traffic.values())
+        total_bps = fib_traffic_bps + zero_bps
+        zero_pct = (zero_bps / total_bps) * 100 if total_bps else 0.0
+        summary = (
+            f"Links to {neighbors} ({', '.join(local_ports)}): "
+            f"{zero_bps:.2f} BPS = {zero_pct:.2f}% of total (max {max_percent}%)"
+        )
+        if zero_pct > max_percent:
+            return (
+                hc_types.HealthCheckResult(
+                    status=hc_types.HealthCheckStatus.FAIL,
+                    message=f"Traffic still flows to pruned neighbors. {summary}",
+                ),
+                summary,
+            )
+        return None, summary
+
     def _calculate_actual_distribution(
         self, traffic_data: t.Dict[str, float]
     ) -> t.Dict[str, float]:
@@ -333,6 +441,16 @@ class UcmpTrafficDistributionHealthCheck(
         tolerance_pct = float(check_params.get("tolerance_percent", 10))
         min_traffic_bps = float(check_params.get("min_traffic_bps", 1000000))
         min_ods_query_duration = int(check_params.get("min_ods_query_duration", 300))
+        zero_traffic_neighbors = check_params.get("zero_traffic_neighbors", [])
+        zero_traffic_interfaces = check_params.get("zero_traffic_interfaces", [])
+        max_zero_traffic_pct = float(check_params.get("max_zero_traffic_percent", 1.0))
+        aggregate_by_port = bool(check_params.get("aggregate_by_port", False))
+        # A zero-traffic check must not pass silently on missing data.
+        no_data_status = (
+            hc_types.HealthCheckStatus.FAIL
+            if zero_traffic_neighbors or zero_traffic_interfaces
+            else hc_types.HealthCheckStatus.SKIP
+        )
 
         # ODS time parameters - following GenericOdsHealthCheck pattern
         start_time = int(check_params.get("start_time", time.time()))
@@ -406,7 +524,7 @@ class UcmpTrafficDistributionHealthCheck(
         # Convert VLAN interfaces to physical interfaces
         mapped_interfaces = []
         unmapped_interfaces = []
-        vlan_to_physical = {}  # Mapping for output display
+        vlan_to_physical: t.Dict[str, str] = {}  # Mapping for output display
         for nh in nexthops:
             vlan_interface = nh["interface"]
             physical_interface = _convert_vlan_to_physical_interface(
@@ -497,30 +615,34 @@ class UcmpTrafficDistributionHealthCheck(
             f"Querying ODS for traffic data (start={start_time}, end={end_time}, duration={query_duration}s)"
         )
 
-        traffic_data = {}
-        for nh in nexthops:
-            vlan_interface = nh["interface"]
-            physical_interface = nh["physical_interface"]
+        # Keys of expected_dist and traffic_data: VLAN interfaces by default,
+        # physical ports when several nexthops share a port.
+        physical_of = {nh["interface"]: nh["physical_interface"] for nh in nexthops}
+        if aggregate_by_port:
+            expected_dist = _expected_share_by_port(nexthops)
+            physical_of = {port: port for port in expected_dist}
+            vlan_to_physical = dict(physical_of)
 
+        traffic_data = {}
+        for key, physical_interface in physical_of.items():
             bps = await self._query_interface_traffic(
                 obj.name, physical_interface, start_time, end_time
             )
             if bps is not None:
-                # Store traffic data using VLAN interface as key (for consistency with expected_dist)
-                traffic_data[vlan_interface] = bps
+                traffic_data[key] = bps
                 self.logger.debug(
-                    f"Interface {vlan_interface} ({physical_interface}): {bps:.2f} BPS (avg)"
+                    f"Interface {key} ({physical_interface}): {bps:.2f} BPS (avg)"
                 )
             else:
                 self.logger.warning(
-                    f"No traffic data available for {vlan_interface} ({physical_interface})"
+                    f"No traffic data available for {key} ({physical_interface})"
                 )
 
         # Check if we got traffic data for all interfaces
-        if len(traffic_data) != len(nexthops):
-            missing = {nh["interface"] for nh in nexthops} - set(traffic_data.keys())
+        if len(traffic_data) != len(physical_of):
+            missing = set(physical_of) - set(traffic_data.keys())
             return hc_types.HealthCheckResult(
-                status=hc_types.HealthCheckStatus.SKIP,
+                status=no_data_status,
                 message=f"Missing traffic data for interfaces: {missing}. "
                 f"Cannot verify traffic distribution.",
             )
@@ -529,16 +651,30 @@ class UcmpTrafficDistributionHealthCheck(
         total_traffic = sum(traffic_data.values())
         if total_traffic < min_traffic_bps:
             return hc_types.HealthCheckResult(
-                status=hc_types.HealthCheckStatus.SKIP,
+                status=no_data_status,
                 message=f"Total traffic ({total_traffic:.2f} BPS) is below minimum threshold "
                 f"({min_traffic_bps} BPS). Cannot accurately verify distribution.",
             )
+
+        zero_traffic_summary = ""
+        if zero_traffic_neighbors or zero_traffic_interfaces:
+            error_result, zero_traffic_summary = await self._check_zero_traffic_links(
+                obj.name,
+                zero_traffic_neighbors,
+                max_zero_traffic_pct,
+                total_traffic,
+                start_time,
+                end_time,
+                interfaces=zero_traffic_interfaces,
+            )
+            if error_result:
+                return error_result
 
         # Step 5: Calculate actual distribution and compare
         actual_dist = self._calculate_actual_distribution(traffic_data)
 
         # Verify distribution is within tolerance
-        violations = []
+        violations: t.List[t.Dict[str, t.Any]] = []
         for interface in expected_dist:
             expected_pct = expected_dist[interface]
             actual_pct = actual_dist.get(interface, 0)
@@ -560,8 +696,7 @@ class UcmpTrafficDistributionHealthCheck(
         # UCMP check — re-run per oscillation iteration across a wide nexthop
         # fanout (8-64 nexthops) — makes zero fburl calls.
         ods_links = []
-        for nh in nexthops:
-            physical_interface = nh["physical_interface"]
+        for key, physical_interface in physical_of.items():
             # Use the same format as async_query_fbnet_interface_metric
             entity_desc = f"{obj.name}:{physical_interface}.FBNet"
             key_desc = "FBNet:interface.output_bps"
@@ -576,7 +711,7 @@ class UcmpTrafficDistributionHealthCheck(
                     ods_query_url = await async_get_fburl(ods_query_url)
                 except Exception:
                     pass
-            ods_links.append(f"{vlan_to_physical[nh['interface']]}: {ods_query_url}")
+            ods_links.append(f"{vlan_to_physical[key]}: {ods_query_url}")
 
         ods_links_text = "\n".join(ods_links)
 
@@ -584,7 +719,6 @@ class UcmpTrafficDistributionHealthCheck(
             # Build detailed error message with physical interface names
             error_details = "\n".join(
                 [
-                    # pyrefly: ignore [bad-argument-type]
                     f"  {vlan_to_physical[v['interface']]}: expected {v['expected']:.2f}%, "
                     f"got {v['actual']:.2f}% (deviation: {v['deviation']:.2f}%)"
                     for v in violations
@@ -608,6 +742,7 @@ class UcmpTrafficDistributionHealthCheck(
             status=hc_types.HealthCheckStatus.PASS,
             message=f"UCMP traffic distribution verified for {target_prefix} with "
             f"{len(nexthops)} nexthops. Total traffic: {total_traffic:.2f} BPS. "
-            f"Distribution within {tolerance_pct}% tolerance: {dist_summary}\n\n"
+            f"Distribution within {tolerance_pct}% tolerance: {dist_summary}\n"
+            f"{zero_traffic_summary}\n\n"
             f"ODS Links:\n{ods_links_text}",
         )

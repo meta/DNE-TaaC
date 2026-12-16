@@ -1244,6 +1244,10 @@ _IPV4_PHB_FIELD = {
 class IxiaLifecycleClosedError(IxiaOperationStateError):
     pass
 
+
+class IxiaLifecycleBusyError(IxiaOperationStateError):
+    pass
+
 @dataclass(frozen=True)
 class _AsyncStatisticsReceipt:
     request_url: str
@@ -1547,6 +1551,12 @@ class IxiaLifecycleFence:
                 f"IXIA session retained for owner reconciliation: {self._hold}"
             )
 
+    def assert_worker_available(self) -> None:
+        with self._lock:
+            self._require_not_retained()
+            if self._worker not in (None, threading.get_ident()):
+                raise IxiaLifecycleBusyError("IXIA mutation worker is still active")
+
     @property
     def worker_busy(self) -> bool:
         with self._lock:
@@ -1571,7 +1581,7 @@ class IxiaLifecycleFence:
         with self._lock:
             self._require_not_retained()
             if self._worker not in (None, thread):
-                raise IxiaOperationStateError("IXIA mutation worker is still active")
+                raise IxiaLifecycleBusyError("IXIA mutation worker is still active")
             if self._cleanup not in (None, thread) or (
                 (self._sealed or self._closing)
                 and self._cleanup != thread
@@ -2565,7 +2575,15 @@ class Ixia:
 
     def assert_session_not_quarantined(self) -> None:
         fence = self._lifecycle_fence
-        with fence.access() if fence is not None else nullcontext(), self._scenario_quarantine_guard():
+        try:
+            with fence.access() if fence is not None else nullcontext():
+                self._assert_native_session_not_quarantined()
+        except IxiaLifecycleBusyError:
+            self._assert_native_session_not_quarantined()
+            raise
+
+    def _assert_native_session_not_quarantined(self) -> None:
+        with self._scenario_quarantine_guard():
             reason = self._session_quarantine_reason
             record = self._scenario_quarantine_record
             pending = self._scenario_quarantine_pending
@@ -15343,10 +15361,14 @@ class Ixia:
     @contextmanager
     def _lifecycle_access(self) -> t.Iterator[None]:
         fence = self._lifecycle_fence
-        if fence is not None and fence.worker_busy:
-            raise IxiaOperationStateError("IXIA mutation worker is still active")
-        with self._sdk_admission_lock(), fence.access() if fence is not None else nullcontext():
-            yield
+        try:
+            if fence is not None:
+                fence.assert_worker_available()
+            with self._sdk_admission_lock(), fence.access() if fence is not None else nullcontext():
+                yield
+        except IxiaLifecycleBusyError:
+            self._assert_native_session_not_quarantined()
+            raise
 
     def _prepare_capture_phase(
         self, hostname: str, interfaces: t.Sequence[str],
@@ -15457,8 +15479,9 @@ class Ixia:
             capture.SoftwareEnabled = False
         capture.SliceSize = 65535
         try:
-            if hasattr(vport, "ClearStats"):
-                vport.ClearStats()  # type: ignore
+            clear_stats = getattr(vport, "ClearStats", None)
+            if callable(clear_stats):
+                clear_stats()
         except Exception as clear_error:
             if getattr(self._request_deadline_state, "no_replay", False):
                 raise

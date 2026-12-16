@@ -27,6 +27,7 @@ from taac.ixia.abstract_traffic_generator import (
 )
 from taac.ixia.ixia import (  # oss-rewrite (force ShipIt re-export to taac.* root)
     Ixia,
+    IxiaLifecycleBusyError,
     IxiaLifecycleClosedError,
     IxiaOperationTimeoutError,
     IxiaSetupError,
@@ -258,6 +259,8 @@ class TaacIxia(Ixia, Thread, AbstractTrafficGenerator):
                         self._capture_ptp_drill_down_stats(
                             self.ptp_drill_down_view_assistant, uuid, timestamp
                         )
+            except IxiaLifecycleBusyError:
+                pass
             except IxiaLifecycleClosedError:
                 self.capturing = False
                 self._sampler_stop.set()

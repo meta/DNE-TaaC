@@ -132,6 +132,7 @@ class TrafficGenerator:
         force_take_port_ownership: bool = True,
         use_tx_rx_sync: bool = True,
         ixia_bgp_high_scale_route_mode: bool = False,
+        reserved_hostnames: t.AbstractSet[str] = frozenset(),
         *args,
         **kwargs,
     ) -> None:
@@ -143,6 +144,7 @@ class TrafficGenerator:
         self.force_take_port_ownership = force_take_port_ownership
         self.use_tx_rx_sync = use_tx_rx_sync
         self.ixia_bgp_high_scale_route_mode = ixia_bgp_high_scale_route_mode
+        self.reserved_hostnames = reserved_hostnames
         self.cleanup_config: bool = cleanup_config
         self.session_id = session_id
         self.tear_down_session = tear_down_session
@@ -307,6 +309,7 @@ class TrafficGenerator:
                 trace_api_calls=self.trace_api_calls,
                 ixia_primary_chassis=self.ixia_primary_chassis,
                 bgp_high_scale_route_mode=self.ixia_bgp_high_scale_route_mode,
+                reserved_hostnames=self.reserved_hostnames,
             )
 
             # Topology cache is only for newly-created sessions. An explicit

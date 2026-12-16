@@ -20,6 +20,7 @@ from taac.constants import (  # oss-rewrite (force ShipIt re-export to taac.* ro
 from taac.ixia.abstract_traffic_generator import (
     AbstractTrafficGenerator,
 )
+from taac.ixia.ixia import IxiaSessionQuarantinedError
 from taac.ixia.taac_ixia import TaacIxia
 from taac.libs.ixia_candidate import (
     IxiaCandidate,
@@ -1670,6 +1671,11 @@ class TestSetupOrchestrator:
                 IXIA_BGP_HIGH_SCALE_ROUTE_MODE_TAG in (self.test_config.tags or ())
             ),
             session_id=ixia_session_id,
+            reserved_hostnames=(
+                self.basset_butler.reserved_device_names()
+                if self.basset_butler is not None
+                else frozenset()
+            ),
             user_defined_traffic_items=candidate.user_defined_traffic_items,
             basic_traffic_item_configs=candidate.basic_traffic_item_configs,
             basic_port_configs=candidate.basic_port_configs,
@@ -1773,12 +1779,17 @@ class TestSetupOrchestrator:
                     ixia_intfs.setdefault(hostname, set()).add(intf)
         return ixia_intfs
 
-    async def _close_ixia_lifecycle(self) -> bool:
+    async def _close_ixia_lifecycle(self) -> bool:  # noqa: C901
         generator = self.traffic_generator
         ixia = getattr(generator, "ixia", None)
         if not isinstance(ixia, TaacIxia):
             return False
-        deadline = ixia.begin_lifecycle_teardown()
+        try:
+            deadline = ixia.begin_lifecycle_teardown()
+        except IxiaSessionQuarantinedError:
+            if await asyncio.to_thread(ixia.remove_statistics_retained_session):
+                return True
+            raise
         try:
             guarded = await asyncio.wait_for(
                 asyncio.to_thread(ixia.seal_lifecycle_before, deadline),

@@ -60,6 +60,7 @@ from ixnetwork_restpy.assistants.statistics.statviewassistant import (
 )
 from ixnetwork_restpy.errors import IxNetworkError as IxnIxNetworkError
 from ixnetwork_restpy.files import Files
+from ixnetwork_restpy.testplatform.testplatform import TestPlatform as IxnTestPlatform
 from taac.abstractions.ixia_semantics import (
     validate_ixia_bgp_tcp_window_size_bytes,
 )
@@ -797,6 +798,10 @@ class IxiaSessionQuarantinedError(RuntimeError):
     pass
 
 
+class IxiaSessionRemovalError(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class IxiaScenarioQuarantineRecord:
     generation: int
@@ -1127,6 +1132,35 @@ def _same_host(left: str, right: str) -> bool:
         return ipaddress.ip_address(left) == ipaddress.ip_address(right)
     except ValueError:
         return left.lower() == right.lower()
+
+
+def _port_location(chassis: str, card: int | str, port: int | str) -> tuple[str, int, int]:
+    try:
+        host = ipaddress.ip_address(chassis).compressed
+    except ValueError:
+        host = chassis.lower()
+    return host, int(card), int(port)
+
+
+def remove_session(
+    test_platform: "TestPlatform", session_id: int, expected_name: str
+) -> None:
+    """Remove one session only when both its ID and exact name match."""
+    sessions = list(test_platform.Sessions.find(Id=session_id))
+    if len(sessions) != 1:
+        raise IxiaSessionRemovalError(
+            f"Expected exactly one session with ID {session_id}; found {len(sessions)}"
+        )
+    session = sessions[0]
+    actual_name = str(session.Name)
+    if actual_name != expected_name:
+        raise IxiaSessionRemovalError(
+            f"Refusing to delete session {session_id}: expected name "
+            f"{expected_name!r}, found {actual_name!r}"
+        )
+    session.remove()
+    if len(test_platform.Sessions.find(Id=session_id)):
+        raise IxiaSessionRemovalError(f"Session {session_id} still exists after removal")
 
 
 def _ixia_value_equals(current: t.Any, desired: t.Any) -> bool:
@@ -1531,16 +1565,30 @@ class IxiaLifecycleFence:
         self._sealed = False
         self._closing = False
         self._hold: str | None = None
+        self._statistics_hold = False
 
     @property
     def retained(self) -> bool:
         with self._lock:
             return self._hold is not None
 
-    def retain(self, reason: str) -> None:
+    def retain(self, reason: str, *, statistics_only: bool = False) -> None:
         with self._lock:
             if self._hold is None:
                 self._hold = reason
+                self._statistics_hold = statistics_only
+            elif not statistics_only:
+                self._statistics_hold = False
+
+    def retained_idle_by_statistics(self) -> bool:
+        """Only a settled statistics read retains the session; nothing is in flight."""
+        with self._lock:
+            return (
+                self._statistics_hold
+                and self._worker is None
+                and not self._calls
+                and self._cleanup is None
+            )
 
     def _require_not_retained(self) -> None:
         if self._hold is not None:
@@ -1678,6 +1726,7 @@ class Ixia:
     ixia_primary_chassis: t.Optional[str] = None
     use_tx_rx_sync: bool = True
     bgp_high_scale_route_mode: bool = False
+    reserved_hostnames: frozenset[str] = frozenset()
 
     def __init__(
         self,
@@ -1703,6 +1752,7 @@ class Ixia:
         ixia_primary_chassis: t.Optional[str] = None,
         use_tx_rx_sync: bool = True,
         bgp_high_scale_route_mode: bool = False,
+        reserved_hostnames: t.AbstractSet[str] = frozenset(),
     ) -> None:
         """Instantiates the object of class Ixia
 
@@ -1796,6 +1846,11 @@ class Ixia:
                 `HighScaleRouteMode` (compact IPv4/IPv6 unicast route-range
                 storage) before protocols start. See
                 `_apply_bgp_high_scale_route_mode`.
+
+            reserved_hostnames: DUTs this run holds through its own Basset
+                reservation. Before assigning ports, a session an earlier run
+                of this test left on their IXIA ports is removed. See
+                `_remove_stale_sessions`.
         """
 
         self.logger = logger if logger else get_logger()
@@ -1826,6 +1881,7 @@ class Ixia:
         self.auto_nrz_100g_rs_fec = auto_nrz_100g_rs_fec
         self.use_tx_rx_sync = use_tx_rx_sync
         self.bgp_high_scale_route_mode = bgp_high_scale_route_mode
+        self.reserved_hostnames = frozenset(name.lower() for name in reserved_hostnames)
         self.cleanup_config: bool = cleanup_config
         self.teardown_session: bool = teardown_session
 
@@ -2997,6 +3053,13 @@ class Ixia:
         already exist and must not be recreated.
         """
 
+        try:
+            self._remove_stale_sessions(port_configs)
+        except (IxnIxNetworkError, IxiaSessionRemovalError) as error:
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} Stale session cleanup failed; assigning "
+                f"ports without it: {error}"
+            )
         portmap_obj = self.session.PortMapAssistant()
 
         start_time = time.time()
@@ -3082,6 +3145,89 @@ class Ixia:
             f"{_GREEN}{_BOLD}[IXIA]{_RESET} All ports reserved in "
             f"{_YELLOW}{elapsed_time:.1f}s{_RESET}"
         )
+
+    def _remove_stale_sessions(
+        self, port_configs: t.Sequence[ixia_types.PortConfig]
+    ) -> None:
+        """Remove sessions that earlier runs of this test left on this run's ports.
+
+        TAAC names a session `<unixname>:<test config>:<group prefix>`. One
+        with another group prefix that holds ports of DUTs this run has
+        reserved in Basset belongs to a run whose reservation is gone.
+        """
+        if not self.reserved_hostnames or self.is_uhd_chassis:
+            return
+        family, _, group = (self.session_name or "").rpartition(":")
+        if not re.fullmatch("[0-9a-f]{1,8}", group):
+            return
+        earlier_run_name = re.compile(
+            rf"{re.escape(family)}:[0-9a-f]{{{len(group)}}}"
+        )
+        port_hosts = {
+            _port_location(
+                port_config.phy_port_config.chassis_ip,
+                port_config.phy_port_config.slot_number,
+                port_config.phy_port_config.port_number,
+            ): port_config.port_name.partition(":")[0].lower()
+            for port_config in port_configs
+        }
+        test_platform = self._independent_test_platform()
+        for session in test_platform.Sessions.find():
+            name = str(session.Name)
+            if (
+                session.Id == self.session_id
+                or name == self.session_name
+                or not earlier_run_name.fullmatch(name)
+            ):
+                continue
+            locations = self._session_port_locations(session)
+            if not locations & port_hosts.keys():
+                continue
+            hosts = {port_hosts.get(location, "") for location in locations}
+            if not hosts <= self.reserved_hostnames:
+                self.logger.warning(
+                    f"{_YELLOW}[IXIA]{_RESET} Leaving session {session.Id} ({name}): "
+                    "it also holds IXIA ports outside the DUTs this run has "
+                    "reserved in Basset"
+                )
+                continue
+            remove_session(test_platform, session.Id, name)
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} Removed session {session.Id} ({name}), "
+                f"which an earlier run left on the IXIA ports of {sorted(hosts)}; "
+                "this run holds them in Basset"
+            )
+
+    def _session_port_locations(
+        self, session: "Sessions"
+    ) -> set[tuple[str, int, int]]:
+        try:
+            vports = list(session.Ixnetwork.Vport.find())
+        except IxnIxNetworkError as error:
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} Cannot read the ports of session "
+                f"{session.Id}: {error}"
+            )
+            return set()
+        locations = set()
+        for vport in vports:
+            parts = vport.Location.split(";")
+            if len(parts) != 3:
+                parts = vport.AssignedTo.rsplit(":", 2)
+            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                locations.add(_port_location(*parts))
+        return locations
+
+    def _independent_test_platform(self) -> "TestPlatform":
+        """Reach the API server outside this run's session transport and fence."""
+        test_platform = IxnTestPlatform(
+            Ixia.get_formatted_ip_address(none_throws(self.primary_chassis_ip))
+        )
+        if self.ApiKey is not None:
+            test_platform.ApiKey = self.ApiKey
+        else:
+            test_platform.Authenticate(self.username, self.password)
+        return test_platform
 
     def _push_rs_fec_and_verify_link(
         self,
@@ -8731,14 +8877,47 @@ class Ixia:
             self.logger.error(f"Error clearing BGP statistics: {str(e)}")
 
     def tear_down(self) -> None:
-        """Remove a known, run-owned session; never remove a retained session."""
+        """Remove a known, run-owned session; never remove a retained session
+        unless only a statistics read retains it."""
         if self._teardown_complete:
             return
         fence = self._lifecycle_fence
         if self.teardown_session:
-            self.seal_lifecycle_for_teardown()
+            try:
+                self.seal_lifecycle_for_teardown()
+            except IxiaSessionQuarantinedError:
+                if self.remove_statistics_retained_session():
+                    return
+                raise
         with self._sdk_admission_lock(), fence.cleanup() if fence is not None else nullcontext():
             self._tear_down_session()
+
+    def remove_statistics_retained_session(self) -> bool:
+        """Remove the run-owned session that only a statistics read retains.
+
+        Statistics reads change no traffic or protocol state, so removing the
+        session this run created contains it and frees its IXIA ports. Returns
+        whether that session is gone.
+        """
+        fence = self._lifecycle_fence
+        if (
+            fence is None
+            or not fence.retained_idle_by_statistics()
+            or self.session_quarantined_nonblocking()
+            or self.is_existing_session
+            or not self.teardown_session
+            or self.is_uhd_chassis
+        ):
+            return False
+        if not self._teardown_complete:
+            session = self.session.Session
+            remove_session(self._independent_test_platform(), session.Id, session.Name)
+            self._teardown_complete = True
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} Removed session {session.Id} "
+                f"({session.Name}), which only a statistics read retained"
+            )
+        return True
 
     @staticmethod
     def fetch_ixia_credentials(secret_name: str, secret_group: str) -> t.Optional[str]:
@@ -11205,13 +11384,15 @@ class Ixia:
                 if operation.epoch.first_error is None:
                     operation.epoch.first_error = error
                 fence = self._lifecycle_fence
+                in_mutation = (
+                    fence is not None and fence.worker_is_current
+                ) or self._mutation_transaction_active.is_set()
                 if operation.dispatched and (
-                    operation.epoch.has_unfinished_work()
-                    or (fence is not None and fence.worker_is_current)
-                    or self._mutation_transaction_active.is_set()
+                    operation.epoch.has_unfinished_work() or in_mutation
                 ):
                     self.retain_lifecycle(
-                        f"IXIA statistics left an unfinished mutation ({type(error).__name__})"
+                        f"IXIA statistics left an unfinished mutation ({type(error).__name__})",
+                        statistics_only=not in_mutation,
                     )
                 raise
         finally:
@@ -15664,11 +15845,11 @@ class Ixia:
         ):
             yield
 
-    def retain_lifecycle(self, reason: str) -> None:
+    def retain_lifecycle(self, reason: str, *, statistics_only: bool = False) -> None:
         """Fence immediately, without waiting for the worker or contacting IXIA."""
         fence = self._lifecycle_fence
         if fence is not None:
-            fence.retain(reason)
+            fence.retain(reason, statistics_only=statistics_only)
         else:
             with self._scenario_quarantine_guard():
                 if self._session_quarantine_reason is None:

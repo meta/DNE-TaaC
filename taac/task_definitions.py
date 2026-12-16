@@ -4078,6 +4078,7 @@ def create_nexthop_group_poll_periodic_task(
     min_bgp_multiway_consecutive_samples: t.Optional[int] = None,
     min_programmed_groups: t.Optional[int] = None,
     max_programmed_groups: t.Optional[int] = None,
+    max_programmed_groups_hardware_check: bool = False,
     max_converged_unprogrammed: t.Optional[int] = None,
 ) -> PeriodicTask:
     """Periodic task to poll nexthop-group count against a threshold.
@@ -4187,6 +4188,10 @@ def create_nexthop_group_poll_periodic_task(
             nexthop-group row whose group-level `programmed` state is true.
             Every detailed sample must remain at or below this value. Omitted
             = not asserted.
+        max_programmed_groups_hardware_check: When true, a sample above
+            `max_programmed_groups` reads `show hardware capacity` and breaches
+            only if ECMP or EcmpLevel2 `used` is also above the ceiling, or
+            cannot be read.
         min_programmed_groups: Optional floor for the peak direct EOS count of
             nexthop-group rows whose group-level `programmed` state is true.
             Pair it with an equal `max_programmed_groups` to prove that the
@@ -4246,6 +4251,8 @@ def create_nexthop_group_poll_periodic_task(
     ):
         if value is not None:
             json_payload[key] = value
+    if max_programmed_groups_hardware_check:
+        json_payload["max_programmed_groups_hardware_check"] = True
 
     return PeriodicTask(
         name="nexthop_group_check",

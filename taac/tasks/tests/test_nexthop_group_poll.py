@@ -40,6 +40,9 @@ from taac.utils.arista_utils import (
     NexthopGroupSummary,
     parse_bgp_nexthop_group_sizes,
 )
+from taac.utils.hardware_capacity_utils import (
+    HardwareCapacityData,
+)
 from taac.utils.tests.local_nhg_shell import LocalNhgShellDriver
 from taac.health_check.health_check import types as hc_types
 
@@ -50,6 +53,7 @@ _SUMMARY = "neteng.test_infra.dne.taac.tasks.periodic_tasks.get_nexthop_group_su
 _DETAILED_READ = (
     "neteng.test_infra.dne.taac.tasks.periodic_tasks.get_compressed_nexthop_group_data"
 )
+_HARDWARE = "neteng.test_infra.dne.taac.tasks.periodic_tasks.get_hardware_capacity_data"
 
 
 def _summary(configured: int, unprogrammed: int = 0) -> NexthopGroupSummary:
@@ -2080,6 +2084,256 @@ class BgpNexthopGroupHighWatermarkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
         self.assertIn("programmed EOS NHG ceiling BREACH: peak 1001", result.message)
 
+    def _hardware_checked_series(
+        self, samples: t.Sequence[tuple[int, int | None]], check: bool = True
+    ) -> None:
+        self.task._params.update(
+            {
+                "hostname": "nrqeb009.ash6",
+                "threshold": 8192,
+                "max_programmed_groups": 1000,
+                **({"max_programmed_groups_hardware_check": True} if check else {}),
+            }
+        )
+        for index, (programmed, hardware) in enumerate(samples):
+            self.task.add_data(
+                _NexthopGroupPollSample(
+                    _summary(2000),
+                    {},
+                    programmed_groups=programmed,
+                    hardware_ecmp_used=hardware,
+                ),
+                timestamp=1000 + 60 * index,
+            )
+
+    async def test_hardware_check_passes_an_eos_only_overshoot(self) -> None:
+        """R343.1 nrqeb009 UG: EOS counted 1,552 programmed groups in one sample
+        while hardware ECMP usage stayed at 1,000."""
+        self._hardware_checked_series([(1000, None), (1552, 1000), (202, None)])
+
+        result = await self._final_check()
+
+        self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status, result.message)
+        self.assertIn(
+            "programmed EOS NHG ceiling OK: peak 1552 programmed EOS nexthop groups "
+            "across all widths at timestamp 1060; exceeded inclusive ceiling 1000 in "
+            "EOS state only, 1 sample(s); hardware ECMP used peak 1000, above the "
+            "ceiling in 0, unread in 0",
+            result.message,
+        )
+
+    async def test_hardware_check_breaches_when_hardware_exceeds_ceiling(
+        self,
+    ) -> None:
+        self._hardware_checked_series([(1000, None), (1552, 1001), (1200, 990)])
+
+        result = await self._final_check()
+
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn(
+            "programmed EOS NHG ceiling BREACH: peak 1552 programmed EOS nexthop "
+            "groups across all widths at timestamp 1060; exceeded inclusive ceiling "
+            "1000 in 2 sample(s); hardware ECMP used peak 1001, above the ceiling in "
+            "1, unread in 0",
+            result.message,
+        )
+
+    async def test_hardware_check_breaches_when_hardware_is_unread(self) -> None:
+        self._hardware_checked_series([(1000, None), (1552, None)])
+
+        result = await self._final_check()
+
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn(
+            "1 sample(s); hardware ECMP used peak unread, above the ceiling in 0, "
+            "unread in 1",
+            result.message,
+        )
+
+    async def test_eos_overshoot_breaches_without_hardware_check(self) -> None:
+        self._hardware_checked_series([(1000, None), (1552, 1000)], check=False)
+
+        result = await self._final_check()
+
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn(
+            "programmed EOS NHG ceiling BREACH: peak 1552 programmed EOS nexthop "
+            "groups across all widths at timestamp 1060; exceeded inclusive ceiling "
+            "1000",
+            result.message,
+        )
+        self.assertNotIn("hardware ECMP", result.message)
+
+    async def test_hardware_check_without_ceiling_is_a_config_breach(self) -> None:
+        self.task._params.update(
+            {
+                "hostname": "nrqeb009.ash6",
+                "threshold": 8192,
+                "max_programmed_groups_hardware_check": True,
+            }
+        )
+        self.task.add_data(_summary(2), timestamp=1000)
+
+        result = await self._final_check()
+
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status)
+        self.assertIn(
+            "max_programmed_groups_hardware_check was set without "
+            "max_programmed_groups",
+            result.message,
+        )
+
+    @patch(_HARDWARE, new_callable=AsyncMock)
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_sample_above_ceiling_records_hardware_ecmp_usage(
+        self,
+        mock_get_driver: AsyncMock,
+        mock_get_summary: AsyncMock,
+        mock_hardware: AsyncMock,
+    ) -> None:
+        mock_get_summary.return_value = _summary_with_drops(2000, 563, drops=0)
+        mock_hardware.return_value = HardwareCapacityData(
+            ecmp_used=990, ecmp_level2_used=1000
+        )
+
+        await self.task._run(
+            {
+                "hostname": "nrqeb009.ash6",
+                "threshold": 8192,
+                "max_programmed_groups": 1000,
+                "max_programmed_groups_hardware_check": True,
+            }
+        )
+
+        mock_hardware.assert_awaited_once_with(mock_get_driver.return_value)
+        sample = next(iter(self.task._data.values()))
+        self.assertEqual(1437, sample.programmed_groups)
+        self.assertEqual(1000, sample.hardware_ecmp_used)
+        info_log = t.cast(MagicMock, self.task.logger.info)
+        self.assertIn(
+            "Programmed EOS nexthop groups 1437 above ceiling 1000; hardware ECMP "
+            "used 1000",
+            str(info_log.call_args_list),
+        )
+
+    @patch(_HARDWARE, new_callable=AsyncMock)
+    @patch(_DETAILED_READ, new_callable=AsyncMock)
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_drop_group_fallback_reads_hardware_after_the_full_read(
+        self,
+        mock_get_driver: AsyncMock,
+        mock_get_summary: AsyncMock,
+        mock_detailed_read: AsyncMock,
+        mock_hardware: AsyncMock,
+    ) -> None:
+        """R343.1 nrqeb009 UG: one drop group sent the poll to the full table,
+        which counted 1,552 programmed rows."""
+        reads: list[str] = []
+        groups = {
+            str(index): {
+                "nexthopGroupName": f"bgpgrp_{index}",
+                "size": 25,
+                "programmed": index < 1552,
+                "numProgrammedTunnels": 25 if index < 1552 else 0,
+            }
+            for index in range(2000)
+        }
+
+        async def full_read(driver: object) -> dict[str, object]:
+            reads.append("full table")
+            return {"nexthopGroups": groups}
+
+        async def hardware(driver: object) -> HardwareCapacityData:
+            reads.append("hardware")
+            return HardwareCapacityData(ecmp_used=1000, ecmp_level2_used=1000)
+
+        mock_get_summary.return_value = _summary_with_drops(2000, 563, drops=1)
+        mock_detailed_read.side_effect = full_read
+        mock_hardware.side_effect = hardware
+
+        await self.task._run(
+            {
+                "hostname": "nrqeb009.ash6",
+                "threshold": 8192,
+                "max_programmed_groups": 1000,
+                "max_programmed_groups_hardware_check": True,
+            }
+        )
+
+        self.assertEqual(["full table", "hardware"], reads)
+        sample = next(iter(self.task._data.values()))
+        self.assertEqual(1552, sample.programmed_groups)
+        self.assertEqual(1000, sample.hardware_ecmp_used)
+        info_log = t.cast(MagicMock, self.task.logger.info)
+        self.assertIn(
+            "Programmed EOS nexthop groups 1552 above ceiling 1000; hardware ECMP "
+            "used 1000",
+            str(info_log.call_args_list),
+        )
+        result = await self._final_check()
+        self.assertEqual(hc_types.HealthCheckStatus.PASS, result.status, result.message)
+        self.assertIn("peak width distribution {25: 1552}", result.message)
+
+    @patch(_HARDWARE, new_callable=AsyncMock)
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_unreadable_hardware_keeps_the_sample_without_usage(
+        self,
+        mock_get_driver: AsyncMock,
+        mock_get_summary: AsyncMock,
+        mock_hardware: AsyncMock,
+    ) -> None:
+        mock_get_summary.return_value = _summary_with_drops(2000, 563, drops=0)
+        mock_hardware.side_effect = Exception(
+            "No hardware capacity data returned from command"
+        )
+
+        await self.task._run(
+            {
+                "hostname": "nrqeb009.ash6",
+                "threshold": 8192,
+                "max_programmed_groups": 1000,
+                "max_programmed_groups_hardware_check": True,
+            }
+        )
+
+        sample = next(iter(self.task._data.values()))
+        self.assertEqual(1437, sample.programmed_groups)
+        self.assertIsNone(sample.hardware_ecmp_used)
+        warning_log = t.cast(MagicMock, self.task.logger.warning)
+        self.assertIn("No hardware capacity data", str(warning_log.call_args))
+
+    @patch(_HARDWARE, new_callable=AsyncMock)
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_hardware_is_read_only_for_opted_in_samples_above_ceiling(
+        self,
+        mock_get_driver: AsyncMock,
+        mock_get_summary: AsyncMock,
+        mock_hardware: AsyncMock,
+    ) -> None:
+        mock_get_summary.return_value = _summary_with_drops(2000, 1000, drops=0)
+        await self.task._run(
+            {
+                "hostname": "nrqeb009.ash6",
+                "threshold": 8192,
+                "max_programmed_groups": 1000,
+                "max_programmed_groups_hardware_check": True,
+            }
+        )
+        mock_get_summary.return_value = _summary_with_drops(2000, 563, drops=0)
+        await self.task._run(
+            {
+                "hostname": "nrqeb009.ash6",
+                "threshold": 8192,
+                "max_programmed_groups": 1000,
+            }
+        )
+
+        mock_hardware.assert_not_awaited()
+
     @patch(_SUMMARY, new_callable=AsyncMock)
     @patch(_DRIVER, new_callable=AsyncMock)
     async def test_aggregate_trigger_does_not_request_detailed_collection(
@@ -2178,6 +2432,18 @@ class NexthopGroupTaskDefinitionTest(unittest.TestCase):
         self.assertEqual(1000, json.loads(json_params)["max_programmed_groups"])
         self.assertEqual(1000, json.loads(json_params)["min_programmed_groups"])
 
+    def test_serializes_opt_in_programmed_ceiling_hardware_check(self) -> None:
+        task = create_nexthop_group_poll_periodic_task(
+            device_name="nrqeb009.ash6",
+            max_programmed_groups=1000,
+            max_programmed_groups_hardware_check=True,
+        )
+        params_list = task.params_list or []
+        json_params = params_list[0].json_params
+        assert json_params is not None
+
+        self.assertTrue(json.loads(json_params)["max_programmed_groups_hardware_check"])
+
     def test_omits_global_eos_ceiling_by_default(self) -> None:
         task = create_nexthop_group_poll_periodic_task(device_name="bag010.ash6")
         params_list = task.params_list or []
@@ -2187,3 +2453,6 @@ class NexthopGroupTaskDefinitionTest(unittest.TestCase):
         self.assertNotIn("max_programmed_groups", json.loads(json_params))
         self.assertNotIn("min_programmed_groups", json.loads(json_params))
         self.assertNotIn("max_converged_unprogrammed", json.loads(json_params))
+        self.assertNotIn(
+            "max_programmed_groups_hardware_check", json.loads(json_params)
+        )

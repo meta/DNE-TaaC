@@ -27,6 +27,9 @@ from taac.utils.common import (
     format_everpaste_url,
 )
 from taac.utils.driver_factory import async_get_device_driver
+from taac.utils.hardware_capacity_utils import (
+    get_hardware_capacity_data,
+)
 from taac.health_check.health_check import types as hc_types
 from thrift.python.exceptions import TransportError
 
@@ -605,6 +608,18 @@ class _NexthopGroupPollSample(t.NamedTuple):
     bgp_group_sizes: t.Dict[str, int]
     programmed_group_sizes: t.Optional[t.Dict[str, int]] = None
     programmed_groups: t.Optional[int] = None
+    hardware_ecmp_used: t.Optional[int] = None
+
+
+async def _read_hardware_ecmp_used(driver, logger) -> t.Optional[int]:
+    """The larger ECMP / EcmpLevel2 `used` count; None when unreadable."""
+    try:
+        capacity = await get_hardware_capacity_data(driver)
+    # `get_hardware_capacity_data` raises bare Exception; None fails the verdict.
+    except Exception as error:
+        logger.warning(f"Hardware ECMP usage could not be read: {error}")
+        return None
+    return max(capacity.ecmp_used, capacity.ecmp_level2_used)
 
 
 def _summary_programmed_groups(summary: NexthopGroupSummary) -> t.Optional[int]:
@@ -679,8 +694,13 @@ def _programmed_group_ceiling_verdict(
     series: t.Mapping[t.Any, int],
     group_sizes: t.Mapping[t.Any, t.Mapping[str, int]],
     maximum_groups: int,
+    hardware_used: t.Optional[t.Mapping[t.Any, t.Optional[int]]] = None,
 ) -> t.Tuple[bool, str]:
-    """Require every sampled programmed EOS NHG count to stay under a ceiling."""
+    """Require every sampled programmed EOS NHG count to stay under a ceiling.
+
+    With ``hardware_used``, a sample above the ceiling breaches only when the
+    hardware ECMP usage read with it is also above the ceiling or is missing.
+    """
     if not series:
         return True, (
             "programmed EOS NHG ceiling NOT EVALUATED: no detailed programmed "
@@ -705,10 +725,31 @@ def _programmed_group_ceiling_verdict(
             f"programmed EOS NHG ceiling OK: {detail}; did not exceed inclusive "
             f"ceiling {maximum_groups}",
         )
+    if hardware_used is None:
+        return (
+            True,
+            f"programmed EOS NHG ceiling BREACH: {detail}; exceeded inclusive "
+            f"ceiling {maximum_groups}",
+        )
+    hardware = [hardware_used.get(ts) for ts in series if series[ts] > maximum_groups]
+    read = [used for used in hardware if used is not None]
+    unread = len(hardware) - len(read)
+    above = sum(1 for used in read if used > maximum_groups)
+    hardware_detail = (
+        f"{len(hardware)} sample(s); hardware ECMP used peak "
+        f"{max(read) if read else 'unread'}, above the ceiling in {above}, "
+        f"unread in {unread}"
+    )
+    if unread or above:
+        return (
+            True,
+            f"programmed EOS NHG ceiling BREACH: {detail}; exceeded inclusive "
+            f"ceiling {maximum_groups} in {hardware_detail}",
+        )
     return (
-        True,
-        f"programmed EOS NHG ceiling BREACH: {detail}; exceeded inclusive "
-        f"ceiling {maximum_groups}",
+        False,
+        f"programmed EOS NHG ceiling OK: {detail}; exceeded inclusive ceiling "
+        f"{maximum_groups} in EOS state only, {hardware_detail}",
     )
 
 
@@ -859,6 +900,13 @@ def _misconfigured_params(params: t.Dict[str, t.Any]) -> t.List[str]:  # noqa: C
     max_programmed_groups = _checked_int(
         params, "max_programmed_groups", problems, minimum=0
     )
+    if (
+        params.get("max_programmed_groups_hardware_check")
+        and max_programmed_groups is None
+    ):
+        problems.append(
+            "max_programmed_groups_hardware_check was set without max_programmed_groups"
+        )
     if (
         min_programmed_groups is not None
         and max_programmed_groups is not None
@@ -1378,6 +1426,21 @@ class NexthopGroupPoll(PeriodicTask):
                         f"{dict(sorted(_width_histogram(programmed_group_sizes).items()))}"
                     )
 
+            ceiling = params.get("max_programmed_groups")
+            if (
+                params.get("max_programmed_groups_hardware_check")
+                and ceiling is not None
+                and isinstance(sample, _NexthopGroupPollSample)
+                and sample.programmed_groups is not None
+                and sample.programmed_groups > int(ceiling)
+            ):
+                hardware_used = await _read_hardware_ecmp_used(driver, self.logger)
+                self.logger.info(
+                    f"Programmed EOS nexthop groups {sample.programmed_groups} above "
+                    f"ceiling {ceiling}; hardware ECMP used {hardware_used}"
+                )
+                sample = sample._replace(hardware_ecmp_used=hardware_used)
+
             self.add_data(sample)
 
             # Display max num_groups_configured across all collected data
@@ -1427,7 +1490,9 @@ class NexthopGroupPoll(PeriodicTask):
         12. a floor on the peak sampled EOS programmed-group count
             (``min_programmed_groups``).
         13. an inclusive ceiling on every sampled EOS nexthop group whose
-            group-level programmed state is true (``max_programmed_groups``).
+            group-level programmed state is true (``max_programmed_groups``),
+            optionally counted only when hardware ECMP usage is also above it
+            (``max_programmed_groups_hardware_check``).
 
         Collecting no data is a FAILURE, not a SKIP. ``run`` swallows every
         collection exception, so an empty series means every single poll failed
@@ -1474,12 +1539,14 @@ class NexthopGroupPoll(PeriodicTask):
         bgp_group_sizes_data: t.Dict[float, t.Dict[str, int]] = {}
         programmed_group_sizes_data: t.Dict[float, t.Dict[str, int]] = {}
         programmed_group_counts: t.Dict[float, int] = {}
+        hardware_ecmp_used_data: t.Dict[float, t.Optional[int]] = {}
 
         for timestamp, value in self._data.items():
             summary = value
             if isinstance(value, _NexthopGroupPollSample):
                 summary = value.summary
                 bgp_group_sizes_data[timestamp] = value.bgp_group_sizes
+                hardware_ecmp_used_data[timestamp] = value.hardware_ecmp_used
                 if value.programmed_groups is not None:
                     programmed_group_counts[timestamp] = value.programmed_groups
                 if value.programmed_group_sizes is not None:
@@ -1722,6 +1789,13 @@ class NexthopGroupPoll(PeriodicTask):
                             programmed_group_series,
                             programmed_group_sizes_data,
                             int(max_programmed_groups),
+                            (
+                                hardware_ecmp_used_data
+                                if self._params.get(
+                                    "max_programmed_groups_hardware_check"
+                                )
+                                else None
+                            ),
                         )
                         (failures if failed else verdicts).append(text)
                     programmed_raw_evidence = [

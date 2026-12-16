@@ -190,6 +190,19 @@ class BgpEbbTrafficPlaybookTest(unittest.TestCase):
             json_params["allowed_recovered_resource_mnemonics"],
         )
 
+    def test_nhg_poll_ceiling_requires_hardware_confirmation(self) -> None:
+        polls = [
+            task
+            for task in _control_plane_playbook().periodic_tasks or []
+            if task.name == "nexthop_group_check"
+        ]
+        self.assertEqual(1, len(polls))
+        params_list = polls[0].params_list or []
+        json_params = json.loads(params_list[0].json_params or "{}")
+
+        self.assertEqual(1000, json_params["max_programmed_groups"])
+        self.assertTrue(json_params["max_programmed_groups_hardware_check"])
+
     def test_control_plane_other_postchecks_keep_their_parameters(self) -> None:
         control_plane = _control_plane_playbook()
 

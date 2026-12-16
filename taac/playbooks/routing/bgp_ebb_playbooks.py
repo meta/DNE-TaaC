@@ -3307,6 +3307,7 @@ def get_bgp_ebb_nexthop_group_count_threshold_playbook(
                 # unreferenced groups out of hardware, so that count stays below
                 # the high watermark. min_observed_groups checks EOS reached it.
                 max_programmed_groups=fibagent_nhg_watermark_high,
+                max_programmed_groups_hardware_check=True,
                 min_observed_groups_consecutive_samples=(
                     nexthop_group_min_consecutive_samples
                 ),

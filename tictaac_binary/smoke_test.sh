@@ -31,7 +31,7 @@ echo "PASS: --version"
 
 run_isolated run --test-config-json "$SETUP_ONLY_CONFIG" --setup-only \
     --skip-ixia-setup --skip-testbed-isolation --skip-fboss-rsyslog \
-    --skip-package-update > "$sandbox/setup_only.out" 2> "$sandbox/setup_only.err"
+    > "$sandbox/setup_only.out" 2> "$sandbox/setup_only.err"
 if ! grep -qxF "$EXPECTED_SUMMARY" "$sandbox/setup_only.out"; then
     echo "FAIL: setup-only run did not print '$EXPECTED_SUMMARY'" >&2
     tail -20 "$sandbox/setup_only.err" >&2
@@ -52,7 +52,7 @@ infra_rc=0
 run_isolated run --test-config-json "$UNREACHABLE_DUT_CONFIG" \
     --device-info-csv "$UNREACHABLE_DEVICE_INFO" \
     --skip-ixia-setup --skip-testbed-isolation --skip-fboss-rsyslog \
-    --skip-package-update > /dev/null 2>&1 || infra_rc=$?
+    > /dev/null 2>&1 || infra_rc=$?
 if [[ "$infra_rc" -ne "$INFRA_FAILURE_EXIT_CODE" ]]; then
     echo "FAIL: unreachable DUT exited $infra_rc, expected $INFRA_FAILURE_EXIT_CODE" >&2
     exit 1

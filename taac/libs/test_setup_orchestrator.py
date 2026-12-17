@@ -106,7 +106,6 @@ class TestSetupOrchestrator:
         desired_pkg_versions: t.Optional[t.Dict[FbossPackage, str]] = None,
         dsf_sequential_update: bool = False,
         allow_disruptive_configs: bool = False,
-        skip_package_update: bool = False,
         override_ixia_traffic_items: bool = False,
         cleanup_failed_setup: bool = True,
         eos_image_id: t.Optional[str] = None,
@@ -157,7 +156,7 @@ class TestSetupOrchestrator:
         self._desired_pkg_versions = desired_pkg_versions or {}
         self._dsf_sequential_update = dsf_sequential_update
         self._allow_disruptive_configs = allow_disruptive_configs
-        self._skip_package_update = skip_package_update
+        self._install_packages = any(self._desired_pkg_versions.values())
         self.fboss_stacks: list[trr_types.FbossStackRecord] = []
         self._pins: tuple[FbpkgPin, ...] | None = None
         self._override_ixia_traffic_items = override_ixia_traffic_items
@@ -969,15 +968,6 @@ class TestSetupOrchestrator:
                 drivers.append(driver)
         return drivers
 
-    def _record_skipped_stacks(self, hostnames: t.Sequence[str]) -> None:
-        self.fboss_stacks.extend(
-            trr_types.FbossStackRecord(
-                hostname=hostname,
-                summary="--skip-package-update: setup did not touch the stack.",
-            )
-            for hostname in hostnames
-        )
-
     def _held_device_fqdns(self) -> set[str]:
         from taac.internal.faas_preupdate import switch_fqdn
 
@@ -1256,7 +1246,7 @@ class TestSetupOrchestrator:
         else:
             _log("\033[2m[SETUP] Phase 4: No EOS image deployment needed\033[0m")
 
-        if not self._skip_package_update:
+        if self._install_packages:
             if self._dsf_sequential_update:
                 _log(
                     "\033[36m[SETUP]\033[0m Phase 5: Updating packages (DSF sequential)..."
@@ -1287,8 +1277,8 @@ class TestSetupOrchestrator:
                     if self.test_config.ignore_down_circuits:
                         await self.async_wait_for_interfaces_to_stabilize()
         else:
-            _log("\033[2m[SETUP] Phase 5: Skipping package update\033[0m")
-            self._record_skipped_stacks(test_device_names)
+            _log("\033[2m[SETUP] Phase 5: No fbpkg ids requested\033[0m")
+            await self._async_update_packages(test_device_names)
 
         # Step 5: IXIA setup
         if not self._skip_ixia_setup:
@@ -1659,7 +1649,8 @@ class TestSetupOrchestrator:
             ixia_config_cache=ixia_config_cache,
             ixia_recovery=ixia_recovery,
             trace_api_calls=self._trace_ixia_api,
-            wait_for_lldp_reconvergence=not self._skip_package_update,
+            wait_for_lldp_reconvergence=self._install_packages
+            or bool(self._eos_image_id),
             # v3 IXIA topology-cache key folds in setup_tasks so cache
             # auto-invalidates when an engineer edits a setup task during
             # testconfig development. See

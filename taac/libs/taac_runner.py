@@ -615,7 +615,6 @@ class TaacRunner:
         desired_pkg_versions: t.Optional[t.Dict[FbossPackage, str]] = None,
         dsf_sequential_update: bool = False,
         allow_disruptive_configs: bool = False,
-        skip_package_update: bool = False,
         override_ixia_traffic_items: bool = False,
         cleanup_failed_setup: bool = True,
         skip_setup_tasks: bool = False,
@@ -688,7 +687,6 @@ class TaacRunner:
         self.duts: t.List[str] = [
             endpoint.name for endpoint in self.test_config.endpoints if endpoint.dut
         ]
-        self.skip_package_update = skip_package_update
         self.dsf_sequential_update = dsf_sequential_update
         self.skip_setup_tasks = skip_setup_tasks
         self.skip_oss_setup_tasks = skip_oss_setup_tasks
@@ -765,7 +763,6 @@ class TaacRunner:
             desired_pkg_versions=desired_pkg_versions,
             dsf_sequential_update=dsf_sequential_update,
             allow_disruptive_configs=allow_disruptive_configs,
-            skip_package_update=skip_package_update,
             override_ixia_traffic_items=override_ixia_traffic_items,
             cleanup_failed_setup=cleanup_failed_setup,
             eos_image_id=eos_image_id,

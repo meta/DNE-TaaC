@@ -189,7 +189,6 @@ class EarlyTestbedIsolationTest(unittest.IsolatedAsyncioTestCase):
             MagicMock(),
             skip_testbed_isolation=False,
             skip_ixia_setup=True,
-            skip_package_update=True,
         )
         calls = MagicMock()
         calls.reserve = AsyncMock(return_value=(True, MagicMock()))
@@ -202,6 +201,7 @@ class EarlyTestbedIsolationTest(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 orchestrator, "async_restart_coop_if_tmp_unusable", calls.heal
             ),
+            patch.object(orchestrator, "_async_update_packages", AsyncMock()),
             patch(f"{_MODULE}.TestBedChunker", return_value=chunker),
             patch.multiple(
                 _INTERNAL_UTILS_MODULE,

@@ -150,7 +150,6 @@ class _RunOptions:
     skip_testbed_isolation: bool
     skip_ixia_setup: bool
     skip_fboss_rsyslog: bool
-    skip_package_update: bool
     continue_on_precheck_failure: bool
     setup_only: bool
     ixia_api_server: str | None
@@ -196,7 +195,6 @@ def _build_runner(
             skip_ixia_setup=options.skip_ixia_setup,
             skip_ixia_cleanup=False,
             skip_fboss_rsyslog=options.skip_fboss_rsyslog,
-            skip_package_update=options.skip_package_update,
             desired_pkg_versions={},
             dsf_sequential_update=False,
             continue_on_precheck_failure=options.continue_on_precheck_failure,
@@ -404,7 +402,6 @@ async def _run(
         skip_testbed_isolation=args.skip_testbed_isolation,
         skip_ixia_setup=args.skip_ixia_setup,
         skip_fboss_rsyslog=args.skip_fboss_rsyslog,
-        skip_package_update=args.skip_package_update,
         continue_on_precheck_failure=args.continue_on_precheck_failure,
         setup_only=args.setup_only,
         ixia_api_server=args.ixia_api_server,
@@ -462,12 +459,6 @@ def _add_run_arguments(run: argparse.ArgumentParser) -> None:
         action="store_true",
         default=False,
         help="Skip FBOSS rsyslog configuration setup and teardown.",
-    )
-    run.add_argument(
-        "--skip-package-update",
-        action="store_true",
-        default=False,
-        help="Skip the FBOSS package update during testbed setup.",
     )
     run.add_argument(
         "--continue-on-precheck-failure",

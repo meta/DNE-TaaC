@@ -39,10 +39,12 @@ it admin-down ("first subsumable port up, second down"), on the same cage.
 The admin-down is set over thrift, so the 800G cold boot and the re-created
 ``/5`` drop it: after going back, ``/5`` is expected up in both runs.
 SPDF_041 runs 400G -> 800G (plan text: 200G -> 400G, but no port is subsumed
-below 800G, so it would not test subsumption). Its sequence: patcher 1 (cages
-1-3 to 800G), admin-down F (cage 3 ``/5``), patcher 2 (cages 2-3 to 800G),
-then 3 rounds of remove 1, remove 2, reapply 1, reapply 2, remove 2 (rounds 2
-and 3 first reapply patcher 2 so each round starts with both applied).
+below 800G, so it would not test subsumption). Its sequence: admin-down F
+(cage 3 ``/5``), patcher 1 (cages 1-3 to 800G), patcher 2 (cages 2-3 to
+800G), then 3 rounds of remove 1, remove 2, reapply 1, reapply 2, remove 2
+(rounds 2 and 3 first reapply patcher 2 so each round starts with both
+applied). The patchers set only each cage's ``/1``. F is disabled again over
+thrift after every cold boot that brings cage 3 back to 400G.
 
 No IXIA is used, so there is no traffic, no IXIA loss / port-stats check and
 no BGP setup. Each case is judged on:
@@ -780,15 +782,18 @@ def _churn_state_stage(
 def _churn_playbook(bed: SpeedFlipBed) -> Playbook:
     """SPDF_041: two overlapping 800G patchers, applied and removed in turn.
 
-    Patcher 1 covers cages 1-3 (A-F), patcher 2 cages 2-3 (C-F). Every
-    apply / remove cold boots the agents on both switches and is followed by a
-    check of all six links.
+    Patcher 1 covers cages 1-3 (A-F), patcher 2 cages 2-3 (C-F); each patches
+    only the cage's /1, the /5 is subsumed. Every apply / remove cold boots the
+    agents on both switches and is followed by a check of all six links. F
+    (cage 3 /5) stays admin-down from before patcher 1 until the end: a cold
+    boot that brings cage 3 back to 400G re-creates F admin-up from config, so
+    F is disabled again before the check.
     """
     churn = bed.churn_endpoints
 
     def cages(*indexes: int) -> dict[str, list[str]]:
         return {
-            hostname: [ports[2 * i + s] for i in indexes for s in (0, 1)]
+            hostname: [ports[2 * i] for i in indexes]
             for hostname, ports in churn.items()
         }
 
@@ -811,7 +816,7 @@ def _churn_playbook(bed: SpeedFlipBed) -> Playbook:
             patcher_name=spec.name,
             endpoints=spec.endpoints,
             speed_in_gbps=spec.speed_in_gbps,
-            target_port_cage_count=len(spec.endpoints[bed.dut]) // 2,
+            target_port_cage_count=len(spec.endpoints[bed.dut]),
             coldboot=True,
         )
 
@@ -826,10 +831,10 @@ def _churn_playbook(bed: SpeedFlipBed) -> Playbook:
             applied.add(spec.name)
         else:
             applied.discard(spec.name)
-        return [
-            create_steps_stage(steps=[patcher_step(spec, register)]),
-            state(f_down=True),
-        ]
+        stages = [create_steps_stage(steps=[patcher_step(spec, register)])]
+        if not applied:
+            stages.append(create_steps_stage(steps=set_f(False)))
+        return [*stages, state(f_down=True)]
 
     def set_f(enable: bool) -> list[taac_types.Step]:
         return [
@@ -845,11 +850,8 @@ def _churn_playbook(bed: SpeedFlipBed) -> Playbook:
             for hostname, ports in f_ports.items()
         ]
 
-    stages = [state(f_down=False)]
-    stages += [create_steps_stage(steps=[patcher_step(patcher_1, True)])]
-    applied.add(patcher_1.name)
-    stages += [state(f_down=False), create_steps_stage(steps=set_f(False))]
-    stages += [state(f_down=True), *flip(patcher_2, True)]
+    stages = [state(f_down=False), create_steps_stage(steps=set_f(False))]
+    stages += [state(f_down=True), *flip(patcher_1, True), *flip(patcher_2, True)]
     for round_index in range(_UTP_CYCLES):
         if round_index:
             stages += flip(patcher_2, True)

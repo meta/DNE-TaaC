@@ -822,13 +822,17 @@ class GenericSpeedFlipChurnTest(unittest.TestCase):
             + [(False, p1)],
         )
         registrations = {r["patcher_name"]: r for r in _registrations(self.playbook)}
+        # Only each cage's /1: Coop has no 800G profile on a /5.
         self.assertEqual(
             registrations[p1]["endpoints"],
-            {"dut.test": list(_CHURN_DUT), "peer.test": list(_CHURN_PEER)},
+            {"dut.test": list(_CHURN_DUT[::2]), "peer.test": list(_CHURN_PEER[::2])},
         )
         self.assertEqual(
             registrations[p2]["endpoints"],
-            {"dut.test": list(_CHURN_DUT[2:]), "peer.test": list(_CHURN_PEER[2:])},
+            {
+                "dut.test": list(_CHURN_DUT[2::2]),
+                "peer.test": list(_CHURN_PEER[2::2]),
+            },
         )
         self.assertEqual(registrations[p1]["target_port_cage_count"], 3)
         self.assertEqual(registrations[p2]["target_port_cage_count"], 2)
@@ -850,8 +854,8 @@ class GenericSpeedFlipChurnTest(unittest.TestCase):
             _churn_states(self.playbook),
             [
                 ((400, 400, 400), ()),  # start: all six links up at 400G
-                ((800, 800, 800), (b, d, f)),  # p1: B, D, F subsumed
-                all_800g,  # F admin-down
+                all_400g_f_down,  # F admin-down
+                all_800g,  # p1: B, D, F subsumed
                 all_800g,  # p2
                 *plan_round,
                 all_800g,  # reapply p2 before round 2
@@ -861,6 +865,33 @@ class GenericSpeedFlipChurnTest(unittest.TestCase):
                 all_400g_f_down,  # remove p1
                 ((400, 400, 400), ()),  # F admin-up: back to the start
             ],
+        )
+
+    def test_f_is_disabled_again_after_each_cold_boot_to_400g(self) -> None:
+        # The cold boot re-creates F admin-up whenever cage 3 returns to 400G.
+        events = []
+        for stage in self.playbook.stages:
+            for step in stage.steps:
+                params = _json(step.step_params)
+                if "patcher_name" in params:
+                    sign = "+" if params["register_patcher"] else "-"
+                    events.append(
+                        sign + params["patcher_name"].split("_spd_041_")[1][:2]
+                    )
+                elif step.name == taac_types.StepName.INTERFACE_FLAP_STEP:
+                    label = "F up" if params["enable"] else "F down"
+                    if not events or events[-1] != label:
+                        events.append(label)
+        plan_round = ["-p1", "-p2", "F down", "+p1", "+p2", "-p2"]
+        self.assertEqual(
+            events,
+            ["F down", "+p1", "+p2"]
+            + plan_round
+            + ["+p2"]
+            + plan_round
+            + ["+p2"]
+            + plan_round
+            + ["-p1", "F down", "F up"],
         )
 
     def test_only_subsumed_ports_may_be_removed(self) -> None:
@@ -885,7 +916,8 @@ class GenericSpeedFlipChurnTest(unittest.TestCase):
             (False, "peer.test", ["eth1/5/5"]),
         ]
         f_up = [(True, "dut.test", ["eth1/12/5"]), (True, "peer.test", ["eth1/5/5"])]
-        self.assertEqual(_admin_changes(self.playbook), f_down + f_up)
+        # Once at the start, then after each of the 4 cold boots back to 400G.
+        self.assertEqual(_admin_changes(self.playbook), f_down * 5 + f_up)
         cleanup = list(self.playbook.cleanup_steps or [])
         self.assertEqual(
             [_json(s.step_params).get("register_patcher") for s in cleanup[:2]],

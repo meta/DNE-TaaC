@@ -1657,6 +1657,11 @@ class TestSetupOrchestrator:
             if self._traffic_generator_backend == "otg"
             else TrafficGenerator
         )
+        group_reservation_ended: t.Callable[[str, str], bool] | None = None
+        if not TAAC_OSS:
+            from taac.internal import basset_utils
+
+            group_reservation_ended = basset_utils.group_reservation_ended
         self.traffic_generator = tgen_cls(
             ixia_endpoints,
             basset_pool=self.test_config.basset_pool,
@@ -1677,6 +1682,7 @@ class TestSetupOrchestrator:
                 if self.basset_butler is not None
                 else frozenset()
             ),
+            group_reservation_ended=group_reservation_ended,
             user_defined_traffic_items=candidate.user_defined_traffic_items,
             basic_traffic_item_configs=candidate.basic_traffic_item_configs,
             basic_port_configs=candidate.basic_port_configs,

@@ -6,11 +6,11 @@ import unittest
 from collections.abc import Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import NoReturn
 from unittest.mock import patch
 
 from ixia.ixia import types as ixia_types
 from ixnetwork_restpy.assistants.sessions.sessionassistant import SessionAssistant
+from ixnetwork_restpy.errors import IxNetworkError
 from ixnetwork_restpy.testplatform.sessions.sessions import Sessions
 from ixnetwork_restpy.testplatform.testplatform import TestPlatform
 from taac.ixia.ixia import (
@@ -19,10 +19,14 @@ from taac.ixia.ixia import (
     IxiaSessionRemovalError,
     remove_session,
 )
+from taac.utils.oss_taac_constants import (
+    IxiaSessionUnavailableError,
+)
 
 DUT = "gtsw007.l1001.c085.ash6"
 CHASSIS = "2401:db00:2066:31fb::3023"
 DUT_PORT = f"{CHASSIS};1;37"
+ABNORMALLY_STOPPED = "ABNORMALLY STOPPED"
 
 
 @dataclass
@@ -30,6 +34,9 @@ class _Session:
     Id: int
     Name: str
     locations: tuple[str, ...] = ()
+    State: str = "ACTIVE"
+    stuck: bool = False
+    remove_raises: bool = False
 
     @property
     def Ixnetwork(self) -> SimpleNamespace:
@@ -38,7 +45,8 @@ class _Session:
 
 
 class _Sessions(Sessions):
-    """Sessions of an API server kept in memory."""
+    """Sessions of an API server kept in memory. Like IxNetwork, stopping
+    removes only an active session and DELETE only a stopped one."""
 
     def __init__(self, live: list[_Session], found: list[_Session]) -> None:
         self.live = live
@@ -53,6 +61,10 @@ class _Sessions(Sessions):
     @property
     def Id(self) -> int:
         return self.found[0].Id
+
+    @property
+    def State(self) -> str:
+        return self.found[0].State
 
     @property
     def Ixnetwork(self) -> SimpleNamespace:
@@ -71,7 +83,15 @@ class _Sessions(Sessions):
 
     def remove(self) -> None:
         for session in self.found:
-            self.live.remove(session)
+            if session.State == "ACTIVE" and not session.stuck:
+                self.live.remove(session)
+            if session.remove_raises:
+                raise TypeError("exceptions must derive from BaseException")
+
+    def _delete(self) -> None:
+        for session in self.found:
+            if session.State != "ACTIVE" and not session.stuck:
+                self.live.remove(session)
 
 
 class _TestPlatform(TestPlatform):
@@ -92,26 +112,35 @@ class _SessionAssistant(SessionAssistant):
         return self._session
 
 
-class _PortMapReached(Exception):
+class _SessionCreated(Exception):
     pass
 
 
-class _PortMapSessionAssistant(SessionAssistant):
-    def __init__(self) -> None:
-        pass
+class _EndedGroups:
+    """Basset as the sweep sees it: groups whose reservations all ended."""
 
-    def PortMapAssistant(self) -> NoReturn:
-        raise _PortMapReached
+    def __init__(self, ended: set[str]) -> None:
+        self.ended = ended
+        self.asked: list[tuple[str, str]] = []
+
+    def __call__(self, unixname: str, group_prefix: str) -> bool:
+        self.asked.append((unixname, group_prefix))
+        return group_prefix in self.ended
 
 
-def _ixia(session_name: str, reserved: frozenset[str]) -> Ixia:
+def _ixia(
+    reserved: frozenset[str] = frozenset({DUT}),
+    ended_groups: _EndedGroups | None = None,
+) -> Ixia:
     with patch.object(Ixia, "__init__", lambda self: None):
         ixia = Ixia()
     ixia.logger = logging.getLogger(__name__)
     ixia.is_uhd_chassis = False
-    ixia.session_id = 10
-    ixia.session_name = session_name
+    ixia.session_id = None
+    ixia.session_name = "root:GTSW_CONFIG:4c"
     ixia.reserved_hostnames = reserved
+    ixia.group_reservation_ended = ended_groups or _EndedGroups(set())
+    ixia.ixia_config = ixia_types.IxiaConfig(port_configs=_port_configs())
     return ixia
 
 
@@ -132,9 +161,9 @@ class RemoveStaleSessionsTest(unittest.TestCase):
         with patch.object(
             ixia, "_independent_test_platform", return_value=test_platform
         ):
-            ixia._remove_stale_sessions(_port_configs())
+            ixia._remove_stale_sessions()
 
-    def test_removes_only_an_earlier_run_of_this_test_on_reserved_ports(self) -> None:
+    def test_removes_an_earlier_run_of_this_test_on_reserved_ports(self) -> None:
         own = _Session(10, "root:GTSW_CONFIG:4c", (DUT_PORT,))
         expanded = "2401:db00:2066:31fb:0:0:0:3023;1;39"
         stale = _Session(2777, "root:GTSW_CONFIG:7a", (expanded,))
@@ -143,15 +172,25 @@ class RemoveStaleSessionsTest(unittest.TestCase):
         other_ports = _Session(2780, "root:GTSW_CONFIG:9b", (f"{CHASSIS};1;5",))
         test_platform = _TestPlatform([own, stale, other_test, human, other_ports])
 
-        self._run(_ixia("root:GTSW_CONFIG:4c", frozenset({DUT})), test_platform)
+        self._run(_ixia(), test_platform)
 
         self.assertEqual(test_platform.live, [own, other_test, human, other_ports])
+
+    def test_a_run_that_keeps_its_session_removes_an_earlier_run(self) -> None:
+        ixia = _ixia()
+        ixia.session_name = "root:GTSW_CONFIG:4c:kept"
+        stale = _Session(2777, "root:GTSW_CONFIG:7a", (DUT_PORT,))
+        test_platform = _TestPlatform([stale])
+
+        self._run(ixia, test_platform)
+
+        self.assertEqual(test_platform.live, [])
 
     def test_leaves_a_session_on_ports_of_an_unreserved_dut(self) -> None:
         stale = _Session(2777, "root:GTSW_CONFIG:7a", (DUT_PORT,))
         test_platform = _TestPlatform([stale])
 
-        self._run(_ixia("root:GTSW_CONFIG:4c", frozenset({"other"})), test_platform)
+        self._run(_ixia(reserved=frozenset({"other"})), test_platform)
 
         self.assertEqual(test_platform.live, [stale])
 
@@ -159,26 +198,116 @@ class RemoveStaleSessionsTest(unittest.TestCase):
         stale = _Session(2777, "root:GTSW_CONFIG:7a", (DUT_PORT, f"{CHASSIS};1;5"))
         test_platform = _TestPlatform([stale])
 
-        self._run(_ixia("root:GTSW_CONFIG:4c", frozenset({DUT})), test_platform)
+        self._run(_ixia(), test_platform)
 
         self.assertEqual(test_platform.live, [stale])
 
-    def test_cleanup_failure_does_not_stop_port_assignment(self) -> None:
-        ixia = _ixia("root:GTSW_CONFIG:4c", frozenset({DUT}))
-        ixia.session = _PortMapSessionAssistant()
-        with patch.object(
-            ixia,
-            "_remove_stale_sessions",
-            side_effect=IxiaSessionRemovalError("still exists"),
-        ):
-            with self.assertRaises(_PortMapReached):
-                ixia.assign_ports(_port_configs())
+    def test_removes_taac_sessions_whose_group_reservation_ended(self) -> None:
+        ended = _Session(2801, "root:FSW_QOS_CONFIG:5b237e6b")
+        live = _Session(2802, "root:FSW_QOS_CONFIG:bcdf32be")
+        unknown = _Session(2803, "alice:debugging:12345678")
+        truncated = _Session(
+            2804, "root:A_TEST_CONFIG_NAME_LONG_ENOUGH_TO_CUT_THE_GROUP:4c"
+        )
+        person = _Session(2805, "IxNetwork Test 2805")
+        ended_groups = _EndedGroups({"5b237e6b"})
+        test_platform = _TestPlatform([ended, live, unknown, truncated, person])
 
-    def test_does_nothing_when_the_name_carries_no_group_prefix(self) -> None:
-        ixia = _ixia("root:CONFIG_NAME_TRUNCATED_AT_SIXTY_FOUR", frozenset({DUT}))
-        with patch.object(ixia, "_independent_test_platform") as test_platform:
-            ixia._remove_stale_sessions(_port_configs())
-        test_platform.assert_not_called()
+        self._run(_ixia(ended_groups=ended_groups), test_platform)
+
+        self.assertEqual(test_platform.live, [live, unknown, truncated, person])
+        self.assertEqual(
+            ended_groups.asked,
+            [("root", "5b237e6b"), ("root", "bcdf32be"), ("alice", "12345678")],
+        )
+
+    def test_removes_abnormally_stopped_sessions(self) -> None:
+        own = _Session(10, "root:GTSW_CONFIG:4c", State=ABNORMALLY_STOPPED)
+        dead = _Session(2901, "IxNetwork Test 2901", State=ABNORMALLY_STOPPED)
+        stopped = _Session(2902, "IxNetwork Test 2902", State="STOPPED")
+        running = _Session(2903, "IxNetwork Test 2903")
+        test_platform = _TestPlatform([own, dead, stopped, running])
+
+        self._run(_ixia(), test_platform)
+
+        self.assertEqual(test_platform.live, [own, stopped, running])
+
+    def test_leaves_a_session_a_run_kept_on_purpose(self) -> None:
+        kept = _Session(2801, "root:FSW_QOS_CONFIG:5b237e6b:kept")
+        ended_groups = _EndedGroups({"5b237e6b"})
+        test_platform = _TestPlatform([kept])
+
+        self._run(_ixia(ended_groups=ended_groups), test_platform)
+
+        self.assertEqual(test_platform.live, [kept])
+        self.assertEqual(ended_groups.asked, [])
+
+    def test_a_failed_removal_does_not_stop_the_others(self) -> None:
+        stuck = _Session(
+            2901, "IxNetwork Test 2901", State=ABNORMALLY_STOPPED, stuck=True
+        )
+        dead = _Session(2902, "IxNetwork Test 2902", State=ABNORMALLY_STOPPED)
+        test_platform = _TestPlatform([stuck, dead])
+
+        with self.assertLogs(__name__, logging.WARNING) as logs:
+            self._run(_ixia(), test_platform)
+
+        self.assertEqual(test_platform.live, [stuck])
+        self.assertIn("Could not remove session 2901", logs.output[0])
+        self.assertIn("Removed session 2902", logs.output[1])
+
+
+class ConnectTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ixia = _ixia()
+        self.ixia.primary_chassis_ip = CHASSIS
+        self.ixia.cleanup_config = True
+        self.ixia.is_existing_session = False
+        self.ixia.username = "admin"
+        self.ixia.password = "password"
+        self.ixia.ApiKey = None
+        self.ixia.ixia_recovery = None
+        self.ixia._ixia_recovery_attempts_remaining = 0
+        self.create_session = self.enterContext(
+            patch(
+                "neteng.test_infra.dne.taac.ixia.ixia.IxnSessionAssistant",
+                side_effect=_SessionCreated,
+            )
+        )
+
+    def test_cleanup_failure_does_not_stop_session_creation(self) -> None:
+        with (
+            patch.object(
+                self.ixia,
+                "_remove_stale_sessions",
+                side_effect=IxNetworkError("Cannot list sessions"),
+            ),
+            self.assertRaises(IxiaSessionUnavailableError) as raised,
+        ):
+            self.ixia._connect()
+
+        self.assertIsInstance(raised.exception.__cause__, _SessionCreated)
+        self.create_session.assert_called_once()
+
+    def test_oss_removes_nothing(self) -> None:
+        with (
+            patch("neteng.test_infra.dne.taac.ixia.ixia.TAAC_OSS", True),
+            patch.object(self.ixia, "_remove_stale_sessions") as remove_stale,
+            self.assertRaises(IxiaSessionUnavailableError),
+        ):
+            self.ixia._connect()
+
+        remove_stale.assert_not_called()
+
+    def test_reconnecting_to_its_session_removes_nothing(self) -> None:
+        self.ixia.session_id = 2795
+        with (
+            patch.object(self.ixia, "_remove_stale_sessions") as remove_stale,
+            self.assertRaises(IxiaSessionUnavailableError),
+        ):
+            self.ixia._connect()
+
+        remove_stale.assert_not_called()
 
 
 class RemoveSessionTest(unittest.TestCase):
@@ -188,6 +317,29 @@ class RemoveSessionTest(unittest.TestCase):
         with self.assertRaisesRegex(IxiaSessionRemovalError, "Refusing"):
             remove_session(test_platform, 2777, "root:GTSW_CONFIG:4c")
         self.assertEqual(test_platform.live, [session])
+
+    def test_checks_the_server_when_restpy_raises_on_stop(self) -> None:
+        session = _Session(2777, "root:GTSW_CONFIG:7a", remove_raises=True)
+        test_platform = _TestPlatform([session])
+
+        remove_session(test_platform, 2777, "root:GTSW_CONFIG:7a")
+
+        self.assertEqual(test_platform.live, [])
+
+    def test_reports_a_session_restpy_failed_to_stop(self) -> None:
+        session = _Session(2777, "root:GTSW_CONFIG:7a", stuck=True, remove_raises=True)
+        test_platform = _TestPlatform([session])
+
+        with self.assertRaisesRegex(IxiaSessionRemovalError, "still exists"):
+            remove_session(test_platform, 2777, "root:GTSW_CONFIG:7a")
+
+    def test_deletes_a_stopped_session_that_stopping_leaves(self) -> None:
+        session = _Session(2901, "IxNetwork Test 2901", State=ABNORMALLY_STOPPED)
+        test_platform = _TestPlatform([session])
+
+        remove_session(test_platform, 2901, "IxNetwork Test 2901")
+
+        self.assertEqual(test_platform.live, [])
 
 
 class RemoveStatisticsRetainedSessionTest(unittest.TestCase):

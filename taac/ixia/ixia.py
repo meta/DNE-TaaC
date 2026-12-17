@@ -1158,7 +1158,17 @@ def remove_session(
             f"Refusing to delete session {session_id}: expected name "
             f"{expected_name!r}, found {actual_name!r}"
         )
-    session.remove()
+    try:
+        session.remove()
+    except TypeError:
+        # restpy raises a str for an error reply other than 400, 404 or 405;
+        # the checks below decide whether the session is gone.
+        pass
+    remaining = test_platform.Sessions.find(Id=session_id)
+    if len(remaining):
+        # Stopping a stopped session is refused; IxNetwork deletes it only
+        # by DELETE.
+        remaining._delete()
     if len(test_platform.Sessions.find(Id=session_id)):
         raise IxiaSessionRemovalError(f"Session {session_id} still exists after removal")
 
@@ -1727,6 +1737,7 @@ class Ixia:
     use_tx_rx_sync: bool = True
     bgp_high_scale_route_mode: bool = False
     reserved_hostnames: frozenset[str] = frozenset()
+    group_reservation_ended: t.Optional[t.Callable[[str, str], bool]] = None
 
     def __init__(
         self,
@@ -1753,6 +1764,7 @@ class Ixia:
         use_tx_rx_sync: bool = True,
         bgp_high_scale_route_mode: bool = False,
         reserved_hostnames: t.AbstractSet[str] = frozenset(),
+        group_reservation_ended: t.Optional[t.Callable[[str, str], bool]] = None,
     ) -> None:
         """Instantiates the object of class Ixia
 
@@ -1848,9 +1860,14 @@ class Ixia:
                 `_apply_bgp_high_scale_route_mode`.
 
             reserved_hostnames: DUTs this run holds through its own Basset
-                reservation. Before assigning ports, a session an earlier run
-                of this test left on their IXIA ports is removed. See
-                `_remove_stale_sessions`.
+                reservation. Before creating its session, the run removes a
+                session an earlier run of this test left on their IXIA ports.
+                See `_remove_stale_sessions`.
+
+            group_reservation_ended: Takes the unixname and group prefix of a
+                TAAC session name and returns True only when Basset shows that
+                group's reservations have all ended. Before creating its
+                session, the run removes such a session.
         """
 
         self.logger = logger if logger else get_logger()
@@ -1882,6 +1899,7 @@ class Ixia:
         self.use_tx_rx_sync = use_tx_rx_sync
         self.bgp_high_scale_route_mode = bgp_high_scale_route_mode
         self.reserved_hostnames = frozenset(name.lower() for name in reserved_hostnames)
+        self.group_reservation_ended = group_reservation_ended
         self.cleanup_config: bool = cleanup_config
         self.teardown_session: bool = teardown_session
 
@@ -3053,13 +3071,6 @@ class Ixia:
         already exist and must not be recreated.
         """
 
-        try:
-            self._remove_stale_sessions(port_configs)
-        except (IxnIxNetworkError, IxiaSessionRemovalError) as error:
-            self.logger.warning(
-                f"{_YELLOW}[IXIA]{_RESET} Stale session cleanup failed; assigning "
-                f"ports without it: {error}"
-            )
         portmap_obj = self.session.PortMapAssistant()
 
         start_time = time.time()
@@ -3146,57 +3157,83 @@ class Ixia:
             f"{_YELLOW}{elapsed_time:.1f}s{_RESET}"
         )
 
-    def _remove_stale_sessions(
-        self, port_configs: t.Sequence[ixia_types.PortConfig]
-    ) -> None:
-        """Remove sessions that earlier runs of this test left on this run's ports.
+    def _remove_stale_sessions(self) -> None:
+        """Remove sessions on the API server that no live run or person uses.
 
-        TAAC names a session `<unixname>:<test config>:<group prefix>`. One
-        with another group prefix that holds ports of DUTs this run has
-        reserved in Basset belongs to a run whose reservation is gone.
+        Each removal is logged with its reason; a failed one is logged and
+        the rest go on.
         """
-        if not self.reserved_hostnames or self.is_uhd_chassis:
-            return
-        family, _, group = (self.session_name or "").rpartition(":")
-        if not re.fullmatch("[0-9a-f]{1,8}", group):
-            return
-        earlier_run_name = re.compile(
-            rf"{re.escape(family)}:[0-9a-f]{{{len(group)}}}"
+        test_platform = self._independent_test_platform()
+        for session in test_platform.Sessions.find():
+            name = str(session.Name)
+            reason = None if name == self.session_name else self._stale_reason(session)
+            if reason is None:
+                continue
+            try:
+                remove_session(test_platform, session.Id, name)
+            except (IxnIxNetworkError, IxiaSessionRemovalError) as error:
+                self.logger.warning(
+                    f"{_YELLOW}[IXIA]{_RESET} Could not remove session {session.Id} "
+                    f"({name}), which {reason}: {error}"
+                )
+                continue
+            self.logger.warning(
+                f"{_YELLOW}[IXIA]{_RESET} Removed session {session.Id} ({name}), "
+                f"which {reason}"
+            )
+
+    def _stale_reason(self, session: "Sessions") -> str | None:
+        """Why no live run or person uses `session`, or None when one may.
+
+        TAAC names its sessions `<unixname>:<test config>:<group prefix>` and
+        adds `:kept` to one a run keeps on purpose, which this leaves running.
+        """
+        if session.State.replace("_", " ") == "ABNORMALLY STOPPED":
+            return "stopped abnormally"
+        name = str(session.Name)
+        unixname, _, rest = name.partition(":")
+        group = rest.rpartition(":")[2]
+        if (
+            self.group_reservation_ended is not None
+            and re.fullmatch("[0-9a-f]{8}", group)
+            and self.group_reservation_ended(unixname, group)
+        ):
+            return "a TAAC run left after its Basset reservation ended"
+        hosts = self._reserved_hosts_left_to(session)
+        if hosts:
+            return (
+                f"an earlier run of this test left on the IXIA ports of "
+                f"{sorted(hosts)}, which this run holds in Basset"
+            )
+        return None
+
+    def _reserved_hosts_left_to(self, session: "Sessions") -> set[str]:
+        """The DUTs whose IXIA ports an earlier run of this test left `session`
+        holding, when every port it holds is on a DUT this run reserved."""
+        family, _, group = (
+            (self.session_name or "").removesuffix(":kept").rpartition(":")
         )
+        if (
+            not self.reserved_hostnames
+            or not re.fullmatch("[0-9a-f]{1,8}", group)
+            or not re.fullmatch(
+                rf"{re.escape(family)}:[0-9a-f]{{{len(group)}}}", str(session.Name)
+            )
+        ):
+            return set()
         port_hosts = {
             _port_location(
                 port_config.phy_port_config.chassis_ip,
                 port_config.phy_port_config.slot_number,
                 port_config.phy_port_config.port_number,
             ): port_config.port_name.partition(":")[0].lower()
-            for port_config in port_configs
+            for port_config in none_throws(self.ixia_config).port_configs or ()
         }
-        test_platform = self._independent_test_platform()
-        for session in test_platform.Sessions.find():
-            name = str(session.Name)
-            if (
-                session.Id == self.session_id
-                or name == self.session_name
-                or not earlier_run_name.fullmatch(name)
-            ):
-                continue
-            locations = self._session_port_locations(session)
-            if not locations & port_hosts.keys():
-                continue
-            hosts = {port_hosts.get(location, "") for location in locations}
-            if not hosts <= self.reserved_hostnames:
-                self.logger.warning(
-                    f"{_YELLOW}[IXIA]{_RESET} Leaving session {session.Id} ({name}): "
-                    "it also holds IXIA ports outside the DUTs this run has "
-                    "reserved in Basset"
-                )
-                continue
-            remove_session(test_platform, session.Id, name)
-            self.logger.warning(
-                f"{_YELLOW}[IXIA]{_RESET} Removed session {session.Id} ({name}), "
-                f"which an earlier run left on the IXIA ports of {sorted(hosts)}; "
-                "this run holds them in Basset"
-            )
+        locations = self._session_port_locations(session)
+        hosts = {port_hosts.get(location, "") for location in locations}
+        if not locations & port_hosts.keys() or not hosts <= self.reserved_hostnames:
+            return set()
+        return hosts
 
     def _session_port_locations(
         self, session: "Sessions"
@@ -15437,6 +15474,14 @@ class Ixia:
                 f"{_CYAN}[IXIA]{_RESET} {_DIM}Cleaning up existing config — "
                 f"starting fresh{_RESET}"
             )
+        if self.session_id is None and not self.is_uhd_chassis and not TAAC_OSS:
+            try:
+                self._remove_stale_sessions()
+            except (IxnIxNetworkError, RequestException) as error:
+                self.logger.warning(
+                    f"{_YELLOW}[IXIA]{_RESET} Stale session cleanup failed; "
+                    f"creating the session without it: {error}"
+                )
         SessionAssistant = (
             UhdSessionAssistant if self.is_uhd_chassis else IxnSessionAssistant
         )

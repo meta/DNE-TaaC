@@ -133,6 +133,7 @@ class TrafficGenerator:
         use_tx_rx_sync: bool = True,
         ixia_bgp_high_scale_route_mode: bool = False,
         reserved_hostnames: t.AbstractSet[str] = frozenset(),
+        group_reservation_ended: t.Optional[t.Callable[[str, str], bool]] = None,
         *args,
         **kwargs,
     ) -> None:
@@ -145,6 +146,7 @@ class TrafficGenerator:
         self.use_tx_rx_sync = use_tx_rx_sync
         self.ixia_bgp_high_scale_route_mode = ixia_bgp_high_scale_route_mode
         self.reserved_hostnames = reserved_hostnames
+        self.group_reservation_ended = group_reservation_ended
         self.cleanup_config: bool = cleanup_config
         self.session_id = session_id
         self.tear_down_session = tear_down_session
@@ -225,16 +227,18 @@ class TrafficGenerator:
     def get_session_name(self) -> str:
         """
         Returned string comprises of Group-id and unixname each separated by ":".
-        This will be used as session name during the Ixia set-up
+        This will be used as session name during the Ixia set-up. A session
+        the run keeps on purpose, with `--skip-ixia-cleanup` or reused by ID,
+        ends with ":kept" so that other runs' setup leaves it.
         """
         session_info = get_session_info()
-        group_id = session_info["group_id"]
         unixname = session_info["unixname"]
+        suffix = f":{session_info['group_id'][:8]}"
+        if self.session_id or not self.tear_down_session:
+            suffix += ":kept"
         if self.session_name:
-            session_name = f"{unixname}:{self.session_name}:{group_id[:8]}"
-        else:
-            session_name = f"{unixname}:{group_id[:8]}"
-        return session_name[:64]
+            return f"{unixname}:{self.session_name}"[: 64 - len(suffix)] + suffix
+        return unixname + suffix
 
     def dc_has_inband_connectivity(
         self,
@@ -310,6 +314,7 @@ class TrafficGenerator:
                 ixia_primary_chassis=self.ixia_primary_chassis,
                 bgp_high_scale_route_mode=self.ixia_bgp_high_scale_route_mode,
                 reserved_hostnames=self.reserved_hostnames,
+                group_reservation_ended=self.group_reservation_ended,
             )
 
             # Topology cache is only for newly-created sessions. An explicit

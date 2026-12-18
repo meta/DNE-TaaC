@@ -700,11 +700,14 @@ class CoopUnregisterPatchersTask(BaseTask):
         # OSS patchers carry no owner; COOP stamps DNE_TEST_REGRESSION_NAME.
         owner = params.get("owner", None if TAAC_OSS else DNE_TEST_REGRESSION_NAME)
         config_names = params.get("config_names")
+        auto_remediate_failure = params.get("auto_remediate_failure", True)
         unregister_patchers_coroutines = []
         for hostname in hostnames:
             configs = config_names or get_default_configs(hostname)
             unregister_patchers_coroutines.append(
-                self.unregister_patchers(hostname, configs, regex, owner)
+                self.unregister_patchers(
+                    hostname, configs, regex, owner, auto_remediate_failure
+                )
             )
         results = await asyncio.gather(
             *unregister_patchers_coroutines, return_exceptions=True
@@ -723,6 +726,7 @@ class CoopUnregisterPatchersTask(BaseTask):
         config_names: t.List[str],
         regex: str,
         owner: t.Optional[str] = None,
+        auto_remediate_failure: bool = True,
     ) -> None:
         driver = await async_get_device_driver(hostname)
         for config_name in config_names:
@@ -744,7 +748,7 @@ class CoopUnregisterPatchersTask(BaseTask):
                     patcher,
                     config_name,
                     # pyrefly: ignore [unexpected-keyword]
-                    auto_remediate_failure=True,
+                    auto_remediate_failure=auto_remediate_failure,
                 )
             registered_patchers = [
                 patcher.name

@@ -486,6 +486,8 @@ def create_coop_unregister_patchers_task(
     hostnames: t.List[str] | str,
     config_names: t.Optional[t.List[str]] = None,
     regex: t.Optional[str] = None,
+    *,
+    auto_remediate_failure: bool = True,
 ) -> Task:
     """
     Create a task to unregister all patchers for the given host(s).
@@ -496,6 +498,8 @@ def create_coop_unregister_patchers_task(
             (e.g. ["bgpcpp", "agent"]). If None, unregisters all configs.
         regex: Optional patcher-name regex. If omitted, unregisters all
             matching-owner patchers in the selected configs.
+        auto_remediate_failure: If false, fail without resetting the COOP repo
+            and removing patchers outside this cleanup's scope.
 
     Returns:
         Task object to unregister patchers
@@ -508,6 +512,8 @@ def create_coop_unregister_patchers_task(
         params["config_names"] = config_names
     if regex is not None:
         params["regex"] = regex
+    if not auto_remediate_failure:
+        params["auto_remediate_failure"] = False
 
     return Task(
         task_name="coop_unregister_patchers",

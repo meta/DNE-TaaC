@@ -585,6 +585,7 @@ class FbossSwitch(AbstractSwitch):
             f"Could not find any interface matching the Port ID {port_id} "
             f"on {self.hostname}"
         )
+        # pyrefly: ignore [unreachable]
         return
 
     ########################
@@ -3146,6 +3147,7 @@ class FbossSwitch(AbstractSwitch):
             pid_output = await self.get_service_main_pid(service=agent_name.lower())
             pid = pid_output.strip().split("\n")
             if pid:
+                # pyrefly: ignore [string-as-iterable]
                 process_id = int("".join(pid[0]))
                 # 'etimes' will give the elapsed time of the PID in seconds
                 check_uptime_cmd = (

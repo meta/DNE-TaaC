@@ -54,6 +54,7 @@ class DutHostOsRenderResult(t.Generic[THostOs_co]):
             raise ValueError("DUT host-OS physical identifiers must be unique")
 
     @property
+    # pyrefly: ignore [invalid-variance]
     def host_os_type_map(self) -> dict[str, THostOs_co]:
         return {
             fragment.physical_identifier: fragment.os_type

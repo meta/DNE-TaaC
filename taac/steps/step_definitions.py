@@ -13460,6 +13460,7 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
             self.driver.async_enable_ports_via_ssh([iface], enable)
             for iface in interface_names
         ]
+        # pyrefly: ignore [bad-argument-type]
         await self.run_coroutines(coros, sequential)
 
     async def flap_with_shell_cmd(
@@ -13479,6 +13480,7 @@ class InterfaceFlapStep(StepBase[taac_types.BaseInput]):
                 self.driver.async_run_cmd_on_shell(f"wedge_qsfp_util {subcmd} {iface}")
                 for iface in interface_names
             ]
+        # pyrefly: ignore [bad-argument-type]
         await self.run_coroutines(coros, sequential)
 
 

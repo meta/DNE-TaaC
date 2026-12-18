@@ -612,14 +612,19 @@ class _NexthopGroupPollSample(t.NamedTuple):
 
 
 async def _read_hardware_ecmp_used(driver, logger) -> t.Optional[int]:
-    """The larger ECMP / EcmpLevel2 `used` count; None when unreadable."""
+    """Aggregate hardware ECMP `used` across ECMP and EcmpLevel1-3; None when unreadable."""
     try:
         capacity = await get_hardware_capacity_data(driver)
     # `get_hardware_capacity_data` raises bare Exception; None fails the verdict.
     except Exception as error:
         logger.warning(f"Hardware ECMP usage could not be read: {error}")
         return None
-    return max(capacity.ecmp_used, capacity.ecmp_level2_used)
+    return max(
+        capacity.ecmp_used,
+        capacity.ecmp_level1_used,
+        capacity.ecmp_level2_used,
+        capacity.ecmp_level3_used,
+    )
 
 
 def _summary_programmed_groups(summary: NexthopGroupSummary) -> t.Optional[int]:

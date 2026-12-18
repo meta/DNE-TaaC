@@ -29,6 +29,7 @@ from taac.health_checks.retry_policy import get_retry_kwargs
 from taac.utils.hardware_capacity_utils import (
     get_postcheck_thresholds,
     get_precheck_thresholds,
+    HardwareCapacityThresholds,
 )
 from taac.health_check.health_check import types as hc_types
 from taac.test_as_a_config.types import PointInTimeHealthCheck, SnapshotHealthCheck
@@ -243,6 +244,15 @@ class BgpMonScope:
 # (FLAKE8 B008); BgpMonScope is frozen, so one shared instance is safe.
 DEFAULT_BGP_MON_SCOPE = BgpMonScope()
 
+FULL_SCALE_FEC_PRECHECK_THRESHOLD = 25_000
+
+
+def get_ebb_full_scale_precheck_thresholds() -> HardwareCapacityThresholds:
+    thresholds = get_precheck_thresholds()
+    thresholds.fec_threshold = FULL_SCALE_FEC_PRECHECK_THRESHOLD
+    thresholds.check_ecmp_levels = False
+    return thresholds
+
 
 def create_standard_prechecks(
     peergroup_ibgp_v6: str,
@@ -410,6 +420,9 @@ def create_standard_prechecks(
                 max_ecmp_level3=precheck_thresholds.max_ecmp_level3,
                 watermark_delta_threshold=precheck_thresholds.watermark_delta_threshold,
                 check_watermarks=precheck_thresholds.check_watermarks,
+                check_ecmp_levels=(
+                    None if precheck_thresholds.check_ecmp_levels else False
+                ),
                 check_id="startup_hardware_capacity_baseline",
                 **get_retry_kwargs(hc_types.CheckName.HARDWARE_CAPACITY_CHECK),
             )

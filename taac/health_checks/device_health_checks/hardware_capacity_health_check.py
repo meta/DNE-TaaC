@@ -42,6 +42,7 @@ class HardwareCapacityHealthCheck(
                 - max_ecmp_level3: Maximum allowed EcmpLevel3 objects (default: 0)
                 - watermark_delta_threshold: Maximum allowed delta between current count and high watermark (default: 100)
                 - check_watermarks: Whether to check high watermarks delta (default: True)
+                - check_ecmp_levels: Whether to enforce per-tier EcmpLevel1/2/3 limits (default: True)
 
         Returns:
             HealthCheckResult: Result of the health check

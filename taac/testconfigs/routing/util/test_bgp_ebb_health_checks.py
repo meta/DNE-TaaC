@@ -19,6 +19,7 @@ from taac.abstractions.topologies.ebb_full_scale import (
 from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
     create_standard_postchecks,
     create_standard_prechecks,
+    get_ebb_full_scale_precheck_thresholds,
     PrecheckConvergenceBudget,
     STARTUP_CONVERGENCE_STALL_ADVISORY_BUDGET,
 )
@@ -199,6 +200,26 @@ class CommonHealthChecksHardwareCapacityTest(unittest.TestCase):
         )
 
         self.assertFalse(any(c.check_id == self.PRECHECK_ID for c in checks))
+
+    def test_hardware_capacity_precheck_serializes_check_ecmp_levels_opt_out(self):
+        default_checks = create_standard_prechecks(
+            peergroup_ibgp_v6="EB-EB-V6",
+            peergroup_ibgp_v4="EB-EB-V4",
+        )
+        default_params = _json_params(_find_check(default_checks, self.PRECHECK_ID))
+        self.assertNotIn("check_ecmp_levels", default_params)
+
+        full_scale_checks = create_standard_prechecks(
+            peergroup_ibgp_v6="EB-EB-V6",
+            peergroup_ibgp_v4="EB-EB-V4",
+            precheck_thresholds=get_ebb_full_scale_precheck_thresholds(),
+        )
+        full_scale_params = _json_params(
+            _find_check(full_scale_checks, self.PRECHECK_ID)
+        )
+        self.assertEqual(25_000, full_scale_params["fec_threshold"])
+        self.assertEqual(1_000, full_scale_params["ecmp_threshold"])
+        self.assertFalse(full_scale_params["check_ecmp_levels"])
 
 
 class CommonHealthChecksCpuLoadAverageTest(unittest.TestCase):

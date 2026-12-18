@@ -57,6 +57,7 @@ class HardwareCapacityThresholds:
         check_instantaneous_usage: bool = True,
         fec_high_watermark_threshold: int | None = None,
         ecmp_high_watermark_threshold: int | None = None,
+        check_ecmp_levels: bool = True,
     ):
         self.fec_threshold = fec_threshold
         self.ecmp_threshold = ecmp_threshold
@@ -68,6 +69,7 @@ class HardwareCapacityThresholds:
         self.check_instantaneous_usage = check_instantaneous_usage
         self.fec_high_watermark_threshold = fec_high_watermark_threshold
         self.ecmp_high_watermark_threshold = ecmp_high_watermark_threshold
+        self.check_ecmp_levels = check_ecmp_levels
 
     @classmethod
     def from_dict(cls, params: t.Dict[str, t.Any]) -> "HardwareCapacityThresholds":
@@ -104,6 +106,7 @@ class HardwareCapacityThresholds:
             ),
             fec_high_watermark_threshold=params.get("fec_high_watermark_threshold"),
             ecmp_high_watermark_threshold=params.get("ecmp_high_watermark_threshold"),
+            check_ecmp_levels=value_or_default("check_ecmp_levels", True),
         )
 
 
@@ -259,7 +262,7 @@ def validate_hardware_capacity(
             f"({thresholds.ecmp_high_watermark_threshold})"
         )
 
-    if thresholds.check_instantaneous_usage:
+    if thresholds.check_instantaneous_usage and thresholds.check_ecmp_levels:
         if capacity_data.ecmp_level3_used > thresholds.max_ecmp_level3:
             errors.append(
                 f"EcmpLevel3 objects ({capacity_data.ecmp_level3_used}) exceeds maximum allowed ({thresholds.max_ecmp_level3})"

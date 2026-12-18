@@ -1787,7 +1787,8 @@ class BgpAttributeChurnPlaybookTest(unittest.TestCase):
             if check_params is None or check_params.json_params is None:
                 self.fail(f"{name} hardware precheck must carry JSON parameters")
             payload = json.loads(check_params.json_params)
-            self.assertEqual(15_000, payload["fec_threshold"], name)
+            self.assertEqual(25_000, payload["fec_threshold"], name)
+            self.assertFalse(payload["check_ecmp_levels"], name)
 
         self.assertEqual(16, len(playbooks_by_name))
         self.assertEqual(

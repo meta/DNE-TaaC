@@ -1412,6 +1412,7 @@ def create_hardware_capacity_check(
     watermark_delta_threshold: t.Optional[t.Any] = None,
     check_watermarks: t.Optional[bool] = None,
     check_instantaneous_usage: t.Optional[bool] = None,
+    check_ecmp_levels: t.Optional[bool] = None,
     check_id: t.Optional[str] = None,
     retry_count: t.Optional[int] = None,
     retry_delay_seconds: t.Optional[float] = None,
@@ -1439,6 +1440,8 @@ def create_hardware_capacity_check(
         check_instantaneous_usage: If False, skips the current FEC, ECMP, and
             ECMP-level thresholds. Explicit absolute watermark thresholds are
             still enforced.
+        check_ecmp_levels: If False, skips per-tier EcmpLevel1/2/3 caps while
+            still enforcing aggregate FEC and ECMP thresholds.
         check_id: Optional unique identifier for the check.
         retry_count: Retries after the initial attempt when the check FAILs.
             0 (default) = single-shot.
@@ -1463,6 +1466,8 @@ def create_hardware_capacity_check(
         payload["ecmp_high_watermark_threshold"] = ecmp_high_watermark_threshold
     if check_instantaneous_usage is not None:
         payload["check_instantaneous_usage"] = check_instantaneous_usage
+    if check_ecmp_levels is not None:
+        payload["check_ecmp_levels"] = check_ecmp_levels
     if retry_count is not None:
         payload["retry_count"] = retry_count
     if retry_delay_seconds is not None:

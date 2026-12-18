@@ -41,6 +41,7 @@ from taac.testconfigs.routing.util.bgp_ebb_constants import (
 from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
     BgpMonScope,
     create_standard_prechecks,
+    get_ebb_full_scale_precheck_thresholds,
 )
 from taac.test_as_a_config import types as taac_types
 
@@ -188,6 +189,7 @@ def create_bgp_ug_peer_lifecycle_test_config(
         return create_standard_prechecks(
             peergroup_ibgp_v6=PEERGROUP_IBGP_V6,
             peergroup_ibgp_v4=PEERGROUP_IBGP_V4,
+            precheck_thresholds=get_ebb_full_scale_precheck_thresholds(),
             expected_established_sessions=_EXPECTED_ESTABLISHED_SESSIONS,
             bgp_mon=BgpMonScope(exclude=True),
             # Precheck runs ~15-20s after the heavy full-scale setup, while bgpcpp

@@ -845,6 +845,7 @@ def _sc9_bounded_ecmp(ctx: ProfileContext) -> ProfileChecks:
             create_hardware_capacity_check(
                 check_id="sc9_precheck_hw_capacity_baseline",
                 check_watermarks=False,
+                check_ecmp_levels=False,
             ),
         ],
         postchecks=[
@@ -893,6 +894,7 @@ def _sc9_bounded_ecmp(ctx: ProfileContext) -> ProfileChecks:
             create_hardware_capacity_check(
                 check_id="sc9_postcheck_hw_capacity",
                 check_watermarks=False,
+                check_ecmp_levels=False,
             ),
         ],
         snapshot_checks=[

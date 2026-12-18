@@ -119,6 +119,7 @@ class CheckProfileRegistryTest(unittest.TestCase):
         for check in hardware_checks:
             payload = json.loads(check.check_params.json_params)
             self.assertFalse(payload["check_watermarks"])
+            self.assertFalse(payload["check_ecmp_levels"])
             self.assertIsNone(payload.get("ecmp_high_watermark_threshold"))
 
     def test_retry_is_baked_from_ssot(self):

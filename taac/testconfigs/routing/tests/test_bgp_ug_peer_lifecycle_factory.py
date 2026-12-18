@@ -7,6 +7,7 @@ also constructs all three 2.2 playbooks -- catching any bad step/health-check
 kwarg at test time rather than at runtime discovery.
 """
 
+import json
 import unittest
 
 from taac.abstractions.physical_inventory import EB03_LAB_ASH6
@@ -31,6 +32,18 @@ class BgpUgPeerLifecycleFactoryTest(unittest.TestCase):
                 "bgp_ug_sustained_group_membership_churn",
             ],
         )
+        for playbook in config.playbooks:
+            capacity_checks = [
+                check
+                for check in playbook.prechecks or []
+                if check.check_id == "startup_hardware_capacity_baseline"
+            ]
+            self.assertEqual(1, len(capacity_checks), playbook.name)
+            check_params = capacity_checks[0].check_params
+            assert check_params is not None and check_params.json_params is not None
+            payload = json.loads(check_params.json_params)
+            self.assertEqual(25_000, payload["fec_threshold"], playbook.name)
+            self.assertFalse(payload["check_ecmp_levels"], playbook.name)
 
 
 if __name__ == "__main__":

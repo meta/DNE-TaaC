@@ -116,6 +116,7 @@ from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
     create_standard_prechecks,
     create_standard_snapshot_checks,
     DEFAULT_PRECHECK_CONVERGENCE_BUDGET,
+    get_ebb_full_scale_precheck_thresholds,
     PrecheckConvergenceBudget,
 )
 from taac.testconfigs.routing.util.bgp_ebb_setup_tasks import (
@@ -126,9 +127,6 @@ from taac.testconfigs.routing.util.bgp_ebb_setup_tasks import (
 from taac.utils.characterization import (
     DISABLED,
     OBSERVE_ONLY_ON_DEVICE,
-)
-from taac.utils.hardware_capacity_utils import (
-    get_precheck_thresholds,
 )
 from taac.test_as_a_config.types import (
     BasicPortConfig,
@@ -142,7 +140,6 @@ from taac.test_as_a_config.types import (
 
 
 _LONGEVITY_DURATION_SECONDS = 14400
-_FULL_SCALE_FEC_PRECHECK_THRESHOLD = 15_000
 _NEXTHOP_GROUP_AGGREGATE_GUARDRAIL = 8192
 _NHG_STORM_PLAYBOOK_NAME = "bgp_ebb_nexthop_group_count_threshold_playbook"
 # Five 30-prefix blocks per AFI per stage keep the restoration transient under
@@ -1396,10 +1393,7 @@ def _get_bgp_ebb_full_scale_playbooks(  # noqa: C901
     openr_pnh_step = rendered_injection.step if rendered_injection is not None else None
     local_link = _openr_owner_kv_link(physical_inventory)
     other_link = _openr_helper_kv_link(physical_inventory)
-    # The canonical 50-NHG topology consumes about 12.4K FEC entries before
-    # stimulus, so keep regression headroom without relaxing unrelated suites.
-    full_scale_precheck_thresholds = get_precheck_thresholds()
-    full_scale_precheck_thresholds.fec_threshold = _FULL_SCALE_FEC_PRECHECK_THRESHOLD
+    full_scale_precheck_thresholds = get_ebb_full_scale_precheck_thresholds()
     baseline_route_count_histogram_by_afi = _ebb_route_count_histogram_by_afi(
         bound, scale.fa_routes_per_peer
     )

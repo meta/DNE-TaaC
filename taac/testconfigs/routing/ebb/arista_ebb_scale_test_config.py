@@ -59,6 +59,7 @@ from taac.testconfigs.routing.util.bgp_ebb_health_checks import (
     create_standard_postchecks,
     create_standard_prechecks,
     create_standard_snapshot_checks,
+    get_ebb_full_scale_precheck_thresholds,
 )
 from taac.testconfigs.routing.util.bgp_ebb_ixia_config import (
     create_ebb_scale_basic_port_configs,
@@ -69,7 +70,6 @@ from taac.testconfigs.routing.util.bgp_ebb_periodic_tasks import (
 )
 from taac.utils.hardware_capacity_utils import (
     get_postcheck_thresholds,
-    get_precheck_thresholds,
 )
 from taac.test_as_a_config.types import Endpoint, TestConfig
 
@@ -181,8 +181,7 @@ def test_config_for_bgp_plus_plus_on_ebb_arista_with_bgp_mon(
         TestConfig: The fully constructed Arista EBB scale TestConfig
         (consumed by callers via `testconfigs.routing.ebb`).
     """
-    # Get pre-check and post-check hardware capacity thresholds
-    precheck_thresholds = get_precheck_thresholds()
+    precheck_thresholds = get_ebb_full_scale_precheck_thresholds()
     postcheck_thresholds = get_postcheck_thresholds()
     total_session_count = (
         ebgp_peer_count_v6

@@ -2218,6 +2218,37 @@ class BgpNexthopGroupHighWatermarkTest(unittest.IsolatedAsyncioTestCase):
         )
 
     @patch(_HARDWARE, new_callable=AsyncMock)
+    @patch(_SUMMARY, new_callable=AsyncMock)
+    @patch(_DRIVER, new_callable=AsyncMock)
+    async def test_sample_above_ceiling_accounts_for_ecmp_level3_usage(
+        self,
+        mock_get_driver: AsyncMock,
+        mock_get_summary: AsyncMock,
+        mock_hardware: AsyncMock,
+    ) -> None:
+        mock_get_summary.return_value = _summary_with_drops(2000, 563, drops=0)
+        mock_hardware.return_value = HardwareCapacityData(
+            ecmp_used=990,
+            ecmp_level1_used=0,
+            ecmp_level2_used=0,
+            ecmp_level3_used=1001,
+        )
+
+        await self.task._run(
+            {
+                "hostname": "nrqeb009.ash6",
+                "threshold": 8192,
+                "max_programmed_groups": 1000,
+                "max_programmed_groups_hardware_check": True,
+            }
+        )
+
+        sample = next(iter(self.task._data.values()))
+        self.assertEqual(1001, sample.hardware_ecmp_used)
+        result = await self._final_check()
+        self.assertEqual(hc_types.HealthCheckStatus.FAIL, result.status, result.message)
+
+    @patch(_HARDWARE, new_callable=AsyncMock)
     @patch(_DETAILED_READ, new_callable=AsyncMock)
     @patch(_SUMMARY, new_callable=AsyncMock)
     @patch(_DRIVER, new_callable=AsyncMock)

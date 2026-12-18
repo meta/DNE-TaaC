@@ -2808,6 +2808,7 @@ class TaacRunner:
                 obj = self.topology
             else:
                 raise
+            # pyrefly: ignore [no-matching-overload]
             check_instance = check_impl(
                 # pyrefly: ignore [bad-argument-type]
                 obj=obj,
@@ -2821,7 +2822,7 @@ class TaacRunner:
             )
             checks.append((check_instance, obj))
         await asyncio.gather(
-            # pyrefly: ignore [bad-argument-type]
+            # pyrefly: ignore [bad-argument-type, missing-attribute]
             *[check.setup(obj) for check, obj in checks]
         )
         checks = [check for check, _ in checks]

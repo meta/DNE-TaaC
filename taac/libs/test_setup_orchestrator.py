@@ -116,7 +116,6 @@ class TestSetupOrchestrator:
         ixia_primary_chassis: t.Optional[str] = None,
         force_take_ixia_port_ownership: bool = True,
         ixia_use_tx_rx_sync: bool = True,
-        use_faas_package_update: bool = False,
     ) -> None:
         self.test_config = test_config
         self.logger = logger
@@ -157,15 +156,9 @@ class TestSetupOrchestrator:
         self._desired_pkg_versions = desired_pkg_versions or {}
         self._dsf_sequential_update = dsf_sequential_update
         self._allow_disruptive_configs = allow_disruptive_configs
-        self.prepare_desired_stack = (
-            use_faas_package_update and not TAAC_OSS and not self._desired_pkg_versions
-        )
-        self._install_packages = self.prepare_desired_stack or any(
-            self._desired_pkg_versions.values()
-        )
+        self._install_packages = any(self._desired_pkg_versions.values())
         self.fboss_stacks: list[trr_types.FbossStackRecord] = []
         self._pins: tuple[FbpkgPin, ...] | None = None
-        self._prepared_native_stacks: set[str] = set()
         self._override_ixia_traffic_items = override_ixia_traffic_items
         self._cleanup_failed_setup = cleanup_failed_setup
         self._trace_ixia_api = trace_ixia_api
@@ -975,43 +968,17 @@ class TestSetupOrchestrator:
                 drivers.append(driver)
         return drivers
 
-    def _held_device_fqdns(self) -> set[str]:
-        from taac.internal.faas_preupdate import switch_fqdn
-
-        held = {switch_fqdn(name) for name in self._query_reserved_device_names}
-        if self.basset_butler and self.basset_butler.basset_reservation:
-            held.update(
-                switch_fqdn(ensemble.name)
-                for ensemble in self.basset_butler.basset_reservation.ensembles
-            )
-        return held
-
-    async def async_prepare_native_stacks(self) -> None:
-        if not self.prepare_desired_stack or self._dsf_sequential_update:
-            return
-        from taac.driver.driver_constants import FbossOsType
-
-        drivers = await self._async_fboss_drivers(
-            [endpoint.name for endpoint in self.ixia_candidates[0].endpoints]
-        )
-        native_drivers = [
-            driver
-            for driver in drivers
-            if await driver.async_get_fboss_os_type() is FbossOsType.NETOS_NATIVE
-        ]
-        await self._async_install_packages(
-            native_drivers, (), preparing_native_stacks=True
-        )
-
     async def _async_update_packages(self, hostnames: list[str]) -> None:
         if TAAC_OSS:
             return
 
         from taac.internal.package_updater import (
+            async_get_package_updater,
             async_read_running_versions,
             async_resolve_pins,
             DEVICE_ERRORS,
             PackageInstallError,
+            StackMayStillBeChangingError,
         )
 
         drivers = await self._async_fboss_drivers(hostnames)
@@ -1022,7 +989,7 @@ class TestSetupOrchestrator:
                 if package_id
             )
         pins = self._pins
-        if not pins and not self.prepare_desired_stack:
+        if not pins:
             for driver in drivers:
                 summary = "No fbpkg ids requested: setup left the stack as found."
                 try:
@@ -1038,41 +1005,13 @@ class TestSetupOrchestrator:
                 )
             return
 
-        await self._async_install_packages(drivers, pins)
-
-    async def _async_install_packages(
-        self,
-        drivers: list[FbossSwitchInternal],
-        pins: tuple[FbpkgPin, ...],
-        *,
-        preparing_native_stacks: bool = False,
-    ) -> None:
-        from taac.internal.faas_preupdate import switch_fqdn
-        from taac.internal.package_updater import (
-            async_get_package_updater,
-            STACK_MAY_STILL_CHANGE,
-        )
-
-        held = self._held_device_fqdns()
         for driver in drivers:
-            hostname = switch_fqdn(driver.hostname)
-            if hostname in self._prepared_native_stacks:
-                continue
-            updater = await async_get_package_updater(
-                driver,
-                self.logger,
-                basset_pool=self.test_config.basset_pool,
-                lease_held=hostname in held,
-                chef_paused=driver.hostname in self._chef_paused_devices,
-                use_desired_stack=self.prepare_desired_stack,
-            )
+            updater = await async_get_package_updater(driver, self.logger)
             try:
                 self.fboss_stacks.append(await updater.async_install(pins))
-            except STACK_MAY_STILL_CHANGE:
+            except (StackMayStillBeChangingError, asyncio.CancelledError):
                 self._retain_reservation_for_stack_update = True
                 raise
-            if preparing_native_stacks:
-                self._prepared_native_stacks.add(hostname)
 
     async def async_setUp(self) -> None:
         test_device_names = [

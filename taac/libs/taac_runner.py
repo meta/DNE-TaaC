@@ -660,7 +660,6 @@ class TaacRunner:
         ixia_use_tx_rx_sync: bool = True,
         campaign_control: CampaignControl | NoopCampaignControl | None = None,
         run_monitor: RunMonitor | None = None,
-        use_faas_package_update: bool = False,
     ) -> None:
         if isinstance(test_config, str):
             # Registry discovery imports hardware-specific configs and can do
@@ -764,7 +763,6 @@ class TaacRunner:
             desired_pkg_versions=desired_pkg_versions,
             dsf_sequential_update=dsf_sequential_update,
             allow_disruptive_configs=allow_disruptive_configs,
-            use_faas_package_update=use_faas_package_update,
             override_ixia_traffic_items=override_ixia_traffic_items,
             cleanup_failed_setup=cleanup_failed_setup,
             eos_image_id=eos_image_id,
@@ -1645,12 +1643,6 @@ class TaacRunner:
             async with self._monitored_section("Early testbed isolation"):
                 with suppress_console_logs(self.logger):
                     await self.test_setup_orchestrator.async_prepare_internal_testbed()
-            self._skip_test_config_teardown_tasks = False
-
-        if self.test_setup_orchestrator.prepare_desired_stack is True:
-            self._skip_test_config_teardown_tasks = True
-            async with self._monitored_section("Native NetOS package preparation"):
-                await self.test_setup_orchestrator.async_prepare_native_stacks()
             self._skip_test_config_teardown_tasks = False
 
         log_section("OSS SETUP TASKS", logger=self.logger)

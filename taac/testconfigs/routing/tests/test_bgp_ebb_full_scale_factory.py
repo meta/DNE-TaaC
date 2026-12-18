@@ -15,6 +15,7 @@ from taac.abstractions.compatibility.legacy_ebb_topology import (
     IBGP_PEER_SCALE_PER_PLANE,
 )
 from taac.abstractions.physical_inventory import (
+    EB03_LAB_ASH6,
     NRQEB007_ASH6,
     NRQEB008_ASH6,
     NRQEB009_ASH6,
@@ -31,6 +32,7 @@ from taac.abstractions.topologies.ebb_full_scale import (
     EBB_PARENT_NETWORKS,
     EBB_PARENT_NETWORKS_IXIA03,
     EBB_PEER_GROUPS,
+    EBB_PORT_MAP,
     EBB_PORT_MAP_WITH_BGPMON,
     ebb_topology,
     EbbScaleProfile,
@@ -1474,6 +1476,75 @@ _GATED_FULL_SCALE_CONFIGS: tuple[tuple[ModuleType, str], ...] = (
 
 def _gated_full_scale_configs() -> dict[str, taac_types.TestConfig]:
     return {name: getattr(module, name) for module, name in _GATED_FULL_SCALE_CONFIGS}
+
+
+class SetupEosFastFailoverTest(unittest.TestCase):
+    @staticmethod
+    def _fast_failover_commands(
+        tasks: t.Iterable[taac_types.Task],
+    ) -> list[tuple[str, str | None, str]]:
+        return [
+            (task.task_name, task.hostname, command)
+            for task in tasks
+            for command in _json_params(task.params).get("cmds", [])
+            if "hardware next-hop fast-failover" in command
+            or "ecmp shrinkage disabled" in command
+        ]
+
+    _EXPECTED_COMMAND = (
+        "configure\n"
+        "router general\n"
+        "  hardware next-hop fast-failover\n"
+        "    ecmp shrinkage disabled\n"
+        "end"
+    )
+
+    def _assert_once_on_dut(self, config: taac_types.TestConfig) -> None:
+        dut = next(endpoint.name for endpoint in config.endpoints or [] if endpoint.dut)
+        self.assertEqual(
+            self._fast_failover_commands(config.setup_tasks or []),
+            [("run_commands_on_shell", dut, self._EXPECTED_COMMAND)],
+        )
+
+    def test_full_scale_setup_disables_ecmp_shrinkage_once(self) -> None:
+        for config in _gated_full_scale_configs().values():
+            with self.subTest(config=config.name):
+                self._assert_once_on_dut(config)
+
+    def test_full_scale_ecmp_shrinkage_is_default_without_factory_override(
+        self,
+    ) -> None:
+        compiled = (
+            ebb_topology(
+                scale=EBB_FY26_SCALE,
+                openr_mode=OpenRMode.NONE,
+                include_bgpmon=False,
+            )
+            .bind_to_inventory(
+                physical_inventory=EB03_LAB_ASH6,
+                port_map=EBB_PORT_MAP,
+                parent_networks=EBB_PARENT_NETWORKS,
+                peer_groups=EBB_PEER_GROUPS,
+                as_numbers=EBB_AS_NUMBERS,
+            )
+            .compile()
+        )
+        self.assertEqual(
+            self._fast_failover_commands(compiled.setup_tasks),
+            [
+                (
+                    "run_commands_on_shell",
+                    EB03_LAB_ASH6.device_name,
+                    self._EXPECTED_COMMAND,
+                )
+            ],
+        )
+
+    def test_characteristic_setup_disables_ecmp_shrinkage_once(self) -> None:
+        for name in cicd_ebb_int_tc.__all__:
+            if "_STAGE1_FULL_SCALE_" not in name:
+                with self.subTest(config=name):
+                    self._assert_once_on_dut(getattr(cicd_ebb_int_tc, name))
 
 
 def _gateless_namespace(module: ModuleType) -> dict[str, t.Any]:

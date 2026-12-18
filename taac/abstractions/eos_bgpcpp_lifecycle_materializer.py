@@ -27,6 +27,9 @@ from taac.abstractions.eos_bgpcpp_renderer import (
     EosRoutingDaemonIntent,
     EosRoutingStartupOptionIntent,
 )
+from taac.abstractions.eos_bgpcpp_setup_tasks import (
+    create_eos_disable_ecmp_shrinkage_setup_task,
+)
 from taac.task_definitions import (
     create_arista_create_file_from_config_task,
     create_arista_daemon_control_task,
@@ -228,7 +231,14 @@ def _materialize_routing_component_intent(
             ],
         },
     )
-    return (snapshot, *disables, *startup, *enables, acknowledgement)
+    return (
+        snapshot,
+        create_eos_disable_ecmp_shrinkage_setup_task(intent.hostname),
+        *disables,
+        *startup,
+        *enables,
+        acknowledgement,
+    )
 
 
 def _materialize_fragment(

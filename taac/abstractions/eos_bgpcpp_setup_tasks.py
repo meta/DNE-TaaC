@@ -436,6 +436,22 @@ def create_bgpcpp_peer_replacement_tasks(
     ]
 
 
+def create_eos_disable_ecmp_shrinkage_setup_task(hostname: str) -> Task:
+    return create_run_commands_on_shell_task(
+        hostname=hostname,
+        cmds=[
+            "configure\n"
+            "router general\n"
+            "  hardware next-hop fast-failover\n"
+            "    ecmp shrinkage disabled\n"
+            "end"
+        ],
+        set_outer_hostname=True,
+        ixia_needed=True,
+        validate_output=True,
+    )
+
+
 def get_bgpcpp_startup_tasks_for_openr_mode(
     hostname: str,
     openr_mode: OpenRMode,

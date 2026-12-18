@@ -71,6 +71,7 @@ from taac.abstractions.eos_bgpcpp_device_plan import (
 from taac.abstractions.eos_bgpcpp_setup_tasks import (
     create_bgpcpp_logging_setup_task,
     create_bgpcpp_peer_replacement_tasks,
+    create_eos_disable_ecmp_shrinkage_setup_task,
     ebb_scoped_routing_config,
     EbbScopedRoutingConfigParams,
     get_bgpcpp_startup_tasks_for_openr_mode,
@@ -992,6 +993,7 @@ def _ebb_full_scale_bgpcpp_deployment_tasks(
             set_outer_hostname=True,
             ixia_needed=True,
         ),
+        create_eos_disable_ecmp_shrinkage_setup_task(device_name),
         create_arista_create_file_from_config_task(
             hostname=device_name,
             configerator_path=args.bgpcpp_configerator_path,

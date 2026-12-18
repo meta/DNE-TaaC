@@ -24,6 +24,7 @@ import typing as t
 from taac.abstractions.eos_bgpcpp_setup_tasks import (
     create_bgpcpp_logging_setup_task,
     create_bgpcpp_peer_replacement_tasks,
+    create_eos_disable_ecmp_shrinkage_setup_task,
     get_bgpcpp_startup_tasks_for_openr_mode,
     get_openr_standalone_setup_tasks,
     openr_mode_for_bgpcpp_profile,
@@ -303,6 +304,8 @@ def _get_bgpcpp_deployment_tasks(
             ixia_needed=True,
         )
     )
+
+    tasks.append(create_eos_disable_ecmp_shrinkage_setup_task(device_name))
 
     # Deploy base bgpcpp_config from configerator
     tasks.append(

@@ -49,6 +49,7 @@ from taac.abstractions.compiler import (
     build_eos_bgpcpp_peer_plan,
 )
 from taac.abstractions.eos_bgpcpp_setup_tasks import (
+    create_eos_disable_ecmp_shrinkage_setup_task,
     openr_mode_for_bgpcpp_profile,
 )
 from taac.abstractions.physical_inventory import PhysicalInventory
@@ -1728,6 +1729,7 @@ def test_config_bgp_queue_memory_monitoring_with_route_scale(
         setup_tasks = []
     if not setup_tasks and ssh_user is not None and ssh_password is not None:
         setup_tasks = [
+            create_eos_disable_ecmp_shrinkage_setup_task(device_name),
             create_configure_bgpcpp_startup_task(
                 hostname=device_name,
                 flags={
@@ -3177,6 +3179,7 @@ def test_config_for_bgp_plus_plus_on_ebb_arista_separable_policy(
     # Build setup_tasks based on whether dynamic peer config is provided
     if ssh_user is not None and ssh_password is not None:
         setup_tasks = [
+            create_eos_disable_ecmp_shrinkage_setup_task(device_name),
             create_configure_bgpcpp_startup_task(
                 hostname=device_name,
                 flags={

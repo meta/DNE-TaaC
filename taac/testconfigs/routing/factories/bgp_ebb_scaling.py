@@ -21,6 +21,9 @@ See ../README.md §3.
 import ipaddress
 from dataclasses import replace
 
+from taac.abstractions.eos_bgpcpp_setup_tasks import (
+    create_eos_disable_ecmp_shrinkage_setup_task,
+)
 from taac.abstractions.physical_inventory import PhysicalInventory
 from taac.abstractions.topologies.bounded_ecmp import (
     BOUNDED_ECMP,
@@ -529,6 +532,7 @@ def create_bgp_ebb_scaling_transient_memory_route_scale_test_config(
         host_os_type_map=host_os_type_map,
         startup_checks=[],
         setup_tasks=[
+            create_eos_disable_ecmp_shrinkage_setup_task(device_name),
             create_configure_bgpcpp_startup_task(
                 hostname=device_name,
                 flags={
@@ -691,6 +695,7 @@ def create_bgp_ebb_scaling_transient_memory_peer_scale_test_config(
         host_os_type_map=host_os_type_map,
         startup_checks=[],
         setup_tasks=[
+            create_eos_disable_ecmp_shrinkage_setup_task(device_name),
             create_configure_bgpcpp_startup_task(
                 hostname=device_name,
                 flags={
@@ -838,6 +843,7 @@ def create_bgp_ebb_scaling_route_churn_test_config(
                 ],
             ),
         ]
+    setup_tasks.insert(0, create_eos_disable_ecmp_shrinkage_setup_task(device_name))
 
     return TestConfig(
         name=name,
@@ -1408,6 +1414,7 @@ def create_bgp_ebb_scaling_bounded_ecmp_sets_test_config(
     )
     if setup_tasks is None:
         setup_tasks = [
+            create_eos_disable_ecmp_shrinkage_setup_task(device_name),
             create_interface_ip_configuration_task(
                 interface=ixia_interface_mimic_ebgp,
                 peer_count=ebgp_peer_count_v6,

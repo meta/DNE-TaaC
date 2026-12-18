@@ -23,6 +23,9 @@ All parameters are configurable via function arguments with defaults from consta
 import typing as t
 from ipaddress import IPv4Address
 
+from taac.abstractions.eos_bgpcpp_setup_tasks import (
+    create_eos_disable_ecmp_shrinkage_setup_task,
+)
 from taac.playbooks.playbook_definitions import (
     create_case1_tcp_socket_data_collection_playbook,
 )
@@ -507,6 +510,8 @@ def create_case1_test_config(
                 ixia_needed=True,
             )
         )
+
+        setup_tasks.append(create_eos_disable_ecmp_shrinkage_setup_task(bgpcpp_device))
 
         # 3c. Deploy base bgpcpp_config from configerator to bag012
         # This gives us all peer_groups, policies, communities, localprefs, etc.

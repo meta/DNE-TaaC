@@ -287,6 +287,8 @@ def create_openr_spark_neighbor_check(
     retry_count: t.Optional[int] = None,
     retry_delay_seconds: t.Optional[float] = None,
     retry_delay_multiplier: t.Optional[float] = None,
+    *,
+    min_neighbor_count: int | None = None,
 ) -> PointInTimeHealthCheck:
     """OPENR_SPARK_NEIGHBOR_CHECK — verifies Open/R Spark neighbors are ESTABLISHED.
 
@@ -294,6 +296,8 @@ def create_openr_spark_neighbor_check(
         expected_neighbor_count: Exact number of ESTABLISHED neighbors expected.
             When set, the check FAILs if the count differs. If omitted, the
             count is derived from ``expected_neighbors`` or the device topology.
+        min_neighbor_count: Optional lower bound for an explicit expected count.
+            Named neighbors and the upper bound remain mandatory.
         expected_neighbors: Optional list of expected neighbor node names. Each
             must be present and ESTABLISHED, otherwise the check FAILs.
         allow_zero: Set True to allow 0 neighbors (e.g. isolated-node test).
@@ -306,6 +310,15 @@ def create_openr_spark_neighbor_check(
             delay after each retry.
     """
     json_payload: t.Dict[str, t.Any] = {}
+    if min_neighbor_count is not None:
+        if (
+            expected_neighbor_count is None
+            or not 0 < min_neighbor_count <= expected_neighbor_count
+        ):
+            raise ValueError(
+                "min_neighbor_count must be between 1 and expected_neighbor_count"
+            )
+        json_payload["min_neighbor_count"] = min_neighbor_count
     if expected_neighbor_count is not None:
         json_payload["expected_neighbor_count"] = expected_neighbor_count
     if expected_neighbors is not None:

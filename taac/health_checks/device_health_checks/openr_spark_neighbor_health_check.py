@@ -22,7 +22,8 @@ class OpenrSparkNeighborHealthCheck(
     4. If none of the above, requires at least 1 neighbor.
 
     check_params:
-        expected_neighbor_count (int): exact number of expected neighbors
+        expected_neighbor_count (int): exact count unless a minimum is specified
+        min_neighbor_count (int): optional inclusive lower bound
         expected_neighbors (list[str]): optional list of expected neighbor node names
         allow_zero (bool): set True to allow 0 neighbors (e.g. isolated node test)
     """
@@ -65,15 +66,19 @@ class OpenrSparkNeighborHealthCheck(
                     + (f" (expected {expected_count})" if expected_count else "")
                 )
 
-        # Count mismatch
+        minimum = check_params.get("min_neighbor_count", expected_count)
         if (
             expected_count is not None
-            and len(established) != expected_count
+            and not minimum <= len(established) <= expected_count
             and not (len(established) == 0 and failure_reasons)
         ):
+            target = (
+                str(expected_count)
+                if minimum == expected_count
+                else f"{minimum}-{expected_count}"
+            )
             failure_reasons.append(
-                f"Expected {expected_count} ESTABLISHED neighbor(s), "
-                f"found {len(established)}"
+                f"Expected {target} ESTABLISHED neighbor(s), found {len(established)}"
             )
 
         # Named neighbor check

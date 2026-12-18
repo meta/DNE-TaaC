@@ -60,6 +60,33 @@ class TestOpenrSparkNeighborHealthCheck(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
         self.assertIn("found 2", result.message)
 
+    async def test_range_keeps_named_neighbors_and_upper_bound(self):
+        check = create_openr_spark_neighbor_check(
+            expected_neighbor_count=32,
+            min_neighbor_count=31,
+            expected_neighbors=["fsw1", "fsw2", "fsw3", "fsw4"],
+        )
+        assert check.check_params is not None
+        params = json.loads(check.check_params.json_params or "{}")
+        for count, planes, passed in (
+            (30, 4, False),
+            (31, 4, True),
+            (32, 4, True),
+            (33, 4, False),
+            (31, 3, False),
+        ):
+            with self.subTest(count=count, planes=planes):
+                self.health_check.driver.async_get_openr_spark_neighbors.return_value = [
+                    _neighbor(f"fsw{i % planes + 1}") for i in range(count)
+                ]
+                result = await self.health_check._run(self.device, self.input, params)
+                self.assertEqual(
+                    result.status,
+                    hc_types.HealthCheckStatus.PASS
+                    if passed
+                    else hc_types.HealthCheckStatus.FAIL,
+                )
+
     async def test_non_established_neighbor_returns_fail(self):
         """A neighbor not in ESTABLISHED state -> FAIL naming the state."""
         self.health_check.driver.async_get_openr_spark_neighbors.return_value = [
@@ -82,6 +109,16 @@ class TestOpenrSparkNeighborHealthCheck(unittest.IsolatedAsyncioTestCase):
 
 
 class TestCreateOpenrSparkNeighborCheckFactory(unittest.TestCase):
+    def test_invalid_minimum_rejected(self) -> None:
+        for minimum, expected in [(0, 32), (33, 32), (31, None)]:
+            with (
+                self.subTest(minimum=minimum, expected=expected),
+                self.assertRaises(ValueError),
+            ):
+                create_openr_spark_neighbor_check(
+                    min_neighbor_count=minimum, expected_neighbor_count=expected
+                )
+
     def test_json_payload_matches_expected(self):
         """Factory serializes params into the JSON payload that _run reads."""
         check = create_openr_spark_neighbor_check(

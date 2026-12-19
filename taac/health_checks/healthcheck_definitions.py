@@ -2965,20 +2965,28 @@ def create_route_convergence_time_check(
 def create_oomd_kill_check(
     expected_oom_kills: t.Dict[str, t.List[str]],
     start_time_jq_var: t.Optional[str] = "test_case_start_time",
+    *,
+    require_expected_kills: bool = False,
 ) -> PointInTimeHealthCheck:
-    """OOMD_KILL_CHECK — verifies expected oomd kill events occurred in the lookback.
+    """Check expected OOMD victims; strict mode requires a recorded kill this attempt.
 
     Args:
-        expected_oom_kills: Mapping from cgroup slice (e.g. ``"system.slice"``) to a
-            list of expected kill reasons (e.g. ``["memory-pressure"]``).
+        expected_oom_kills: Expected victim cgroups, grouped by parent slice.
         start_time_jq_var: jq variable name for the lookback start time.
+        require_expected_kills: Require every expected victim in this attempt's
+            OOMD completion records, instead of the legacy unexpected-kill check.
     """
+    if require_expected_kills and not start_time_jq_var:
+        raise ValueError("Strict OOMD check requires an attempt start time")
     jq_params = {"start_time": f".{start_time_jq_var}"} if start_time_jq_var else None
+    check_params: t.Dict[str, t.Any] = {"expected_oom_kills": expected_oom_kills}
+    if require_expected_kills:
+        check_params["require_expected_kills"] = True
     return PointInTimeHealthCheck(
         name=hc_types.CheckName.OOMD_KILL_CHECK,
         check_params=Params(
             jq_params=jq_params,
-            json_params=json.dumps({"expected_oom_kills": expected_oom_kills}),
+            json_params=json.dumps(check_params),
         ),
     )
 

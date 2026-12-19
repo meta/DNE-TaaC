@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import shlex
 import time
 import typing as t
 import uuid
@@ -6316,6 +6317,8 @@ def create_allocate_cgroup_memory_step(
     slice_name: t.Optional[str] = None,
     duration: t.Optional[int] = None,
     minimum_memory_allocation: t.Optional[int] = None,
+    *,
+    executable_path: t.Optional[str] = None,
 ) -> Step:
     """
     Create a step to allocate cgroup slice memory.
@@ -6329,6 +6332,8 @@ def create_allocate_cgroup_memory_step(
         duration: Optional duration in seconds (variant 2)
         minimum_memory_allocation: Optional minimum memory bytes (variant 2)
         description: Custom description for the step
+        executable_path: Absolute path to an already staged helper on the DUT.
+            Omit to use the default /opt/memory_pressure.
     """
     payload: t.Dict[str, t.Any] = {
         "total_memory_pct_decimal": total_memory_pct_decimal,
@@ -6343,6 +6348,10 @@ def create_allocate_cgroup_memory_step(
         payload["cgroup_slice_name"] = cgroup_slice_name
     if cgroup_unit_name is not None:
         payload["cgroup_unit_name"] = cgroup_unit_name
+    if executable_path is not None:
+        if not os.path.isabs(executable_path) or "\0" in executable_path:
+            raise ValueError("executable_path must be an absolute DUT path")
+        payload["executable_path"] = executable_path
     payload["oom_score_adj"] = oom_score_adj
     return Step(
         name=StepName.ALLOCATE_CGROUP_SLICE_MEMORY_STEP,
@@ -12763,7 +12772,7 @@ class AllocateCgroupSliceMemory(StepBase[taac_types.BaseInput]):
             )
             return
         allocate_memory_cmds = [
-            f"{executable_path}",
+            shlex.quote(executable_path),
             "-c",
             f"{slice_name}.slice",
             "-m",

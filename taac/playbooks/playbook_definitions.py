@@ -9789,13 +9789,16 @@ def create_all_lag_playbooks(
 # =============================================================================
 
 
-def create_cgroup_system_slice_oom_kill_policy_playbook() -> Playbook:
-    """Platform hardening playbook: system.slice OOM kill policy test."""
+def create_cgroup_system_slice_oom_kill_policy_playbook(
+    *, executable_path: t.Optional[str] = None
+) -> Playbook:
+    """Test system.slice OOM policy, requiring kill evidence for a staged helper."""
     return Playbook(
         name="test_cgroup_system_slice_oom_kill_policy",
         postchecks=[
             create_oomd_kill_check(
                 expected_oom_kills={"system.slice": ["memory-pressure"]},
+                require_expected_kills=executable_path is not None,
             )
         ],
         stages=[
@@ -9807,6 +9810,7 @@ def create_cgroup_system_slice_oom_kill_policy_playbook() -> Playbook:
                         duration=180,
                         minimum_memory_allocation=1048 * 10,
                         oom_score_adj=1000,
+                        executable_path=executable_path,
                     ),
                     create_longevity_step(duration=300),
                 ]

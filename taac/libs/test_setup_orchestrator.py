@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import math
 import os
 import re
 import time
 import typing as t
+from contextlib import asynccontextmanager
 
 from taac.constants import (  # oss-rewrite (force ShipIt re-export to taac.* root)
     FbossPackage,
@@ -64,6 +66,11 @@ _JQ_ENDPOINT_ACCESS_PATTERN = re.compile(
     r'|(?P<bracket>\.\s*\[\s*)(?P<bracket_key>"(?:\\.|[^"\\])*")'
     r"(?P<close>\s*\])"
 )
+
+if t.TYPE_CHECKING:
+    from taac.internal.driver.lab_executable import (
+        LabExecutablePackage,
+    )
 
 if not TAAC_OSS:
     from taac.internal.test_bed_chunker import TestBedChunker
@@ -191,6 +198,7 @@ class TestSetupOrchestrator:
         self._query_basset_butler: t.Any = None
         self._query_basset_resources: t.List[t.Any] = []
         self._query_reserved_device_names: t.Set[str] = set()
+        self._lab_executable_reservations_closed = False
         self.ixia: t.Optional[AbstractTrafficGenerator] = None
         self.traffic_generator: t.Optional[TrafficGenerator] = None
         self.test_bed_chunker: t.Any = None
@@ -1013,6 +1021,47 @@ class TestSetupOrchestrator:
                 self._retain_reservation_for_stack_update = True
                 raise
 
+    @asynccontextmanager
+    async def stage_lab_executable(
+        self, dut: str, package: "LabExecutablePackage"
+    ) -> t.AsyncIterator[str]:
+        """Opt in from internal runner code within the lifetime of its reservation.
+
+        Only run-owned static reservations are supported here; endpoint membership
+        or a human pre-reservation alone is not enough.
+        """
+        if TAAC_OSS or self._skip_basset_reservation:
+            raise RuntimeError(
+                "Lab executable staging requires TAAC-owned Basset reservation"
+            )
+
+        from taac.internal.driver.lab_executable import (
+            stage_lab_executable,
+        )
+
+        def reservation_is_active() -> bool:
+            if (
+                self._lab_executable_reservations_closed
+                or dut not in self.devices_under_test
+                or self.basset_butler is None
+            ):
+                return False
+            reservation = self.basset_butler.basset_reservation
+            if reservation is None:
+                return False
+            expiry_time = reservation.expiry_time
+            return (
+                expiry_time is not None
+                and math.isfinite(expiry_time)
+                and time.time() < expiry_time
+                and any(ensemble.name == dut for ensemble in reservation.ensembles)
+            )
+
+        async with stage_lab_executable(
+            package, dut=dut, reservation_is_active=reservation_is_active
+        ) as executable:
+            yield executable
+
     async def async_setUp(self) -> None:
         test_device_names = [
             endpoint.name for endpoint in self.ixia_candidates[0].endpoints
@@ -1354,6 +1403,7 @@ class TestSetupOrchestrator:
         )
 
     async def async_tearDown(self, strict_ixia_cleanup: bool = False) -> None:
+        self._lab_executable_reservations_closed = True
         try:
             ixia_cleaned_before_release = await self._close_ixia_lifecycle()
         except (Exception, asyncio.CancelledError) as error:

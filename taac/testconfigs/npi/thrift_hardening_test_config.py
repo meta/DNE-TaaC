@@ -64,6 +64,9 @@ def _assert_fboss_platform(hostname: str) -> None:
             "MORGAN800CC",  # Kodiak3 (TH4)
             "WEDGE400C",  # Wedge400C / Gibraltar RSW
             "WEDGE800BACT",  # Wedge800 BACT RSW
+            "WEDGE800BNHP",  # Wedge800 BNHP RSW
+            "WEDGE800CACT",  # Wedge800 CACT RSW
+            "WEDGE800CNHP",  # Wedge800 CNHP RSW
         ):
             raise ValueError(
                 f"Unsupported hardware '{hardware}' for {hostname}. "
@@ -601,6 +604,7 @@ def create_npi_device_only_thrift_hardening_test_config(
     expected_restart_cascades: dict[str, list[str]] | None = None,
     agent_restart_service: taac_types.Service = taac_types.Service.AGENT,
     runtime_bgp_baseline: bool = False,
+    skip_platform_assert: bool = False,
 ) -> TestConfig:
     """Build THFT coverage that needs no IXIA protocol scaffolding.
 
@@ -612,7 +616,8 @@ def create_npi_device_only_thrift_hardening_test_config(
     Optional neighbors populate link expectations as non-DUT endpoints;
     device health checks remain scoped to the DUT.
     """
-    _assert_fboss_platform(device_name)
+    if not skip_platform_assert:
+        _assert_fboss_platform(device_name)
     if runtime_bgp_baseline and expected_established_bgp_sessions is not None:
         raise ValueError("Runtime baseline cannot use a fixed BGP count")
     config = TestConfig(

@@ -21,6 +21,8 @@ and schema-stable while staying factory-built (§5.1).
 """
 
 import ipaddress
+import json
+import os
 import typing as t
 
 from taac.constants import TestCaseFailure
@@ -59,6 +61,10 @@ class RbbSrv6VerifyTask(BaseTask):
             bgp_peers_established: exact peer addresses that must be Established.
             fib_prefixes: exact IPv4/IPv6 prefixes that must exist in the FBOSS
                 agent FIB.
+            route_evidence_prefix: exact route-details block eligible for
+                logging when TAAC_RBB_LOG_ROUTE_VALUES=1 (optional).
+            log_cli_evidence: opt eligible, read-only scenario queries into
+                bounded CLI readback when verification logging is enabled.
             gate: human-readable gate label for logs/failure (optional).
         """
         hostname = params.get("hostname") or self.hostname
@@ -71,6 +77,7 @@ class RbbSrv6VerifyTask(BaseTask):
         bgp_peers: list[str] = params.get("bgp_peers_established", [])
         fib_prefixes: list[str] = params.get("fib_prefixes", [])
         gate = params.get("gate", "rbb_srv6_verify")
+        log_values = os.environ.get("TAAC_RBB_LOG_ROUTE_VALUES") == "1"
 
         if (
             not expect_contains
@@ -90,6 +97,12 @@ class RbbSrv6VerifyTask(BaseTask):
         driver: t.Any = await async_get_device_driver(hostname)
         if interfaces_up:
             states = await driver.async_get_interfaces_operational_state(interfaces_up)
+            if log_values:
+                observed_ports = {name: states.get(name) for name in interfaces_up}
+                self.logger.info(
+                    f"{hostname} -- [{gate}] expected interfaces up=true; "
+                    f"observed={json.dumps(observed_ports)}"
+                )
             not_up = [name for name in interfaces_up if states.get(name) is not True]
             if not_up:
                 raise TestCaseFailure(
@@ -100,11 +113,25 @@ class RbbSrv6VerifyTask(BaseTask):
             expected = {str(ipaddress.ip_address(peer)) for peer in bgp_peers}
             sessions = await driver.async_get_bgp_sessions()
             established: set[str] = set()
+            peer_states = dict.fromkeys(sorted(expected), "not reported")
             for session in sessions:
                 state = getattr(getattr(session, "peer", None), "peer_state", None)
                 state_name = getattr(state, "name", str(state)).rsplit(".", 1)[-1]
+                if log_values:
+                    try:
+                        address = str(ipaddress.ip_address(session.peer_addr))
+                    except ValueError:
+                        pass
+                    else:
+                        if address in peer_states:
+                            peer_states[address] = state_name
                 if state_name.upper() == "ESTABLISHED":
                     established.add(str(ipaddress.ip_address(session.peer_addr)))
+            if log_values:
+                self.logger.info(
+                    f"{hostname} -- [{gate}] expected peer state=Established; "
+                    f"observed={json.dumps(peer_states)}"
+                )
             missing_peers = sorted(expected - established)
             if missing_peers:
                 raise TestCaseFailure(
@@ -131,6 +158,14 @@ class RbbSrv6VerifyTask(BaseTask):
                 for route in fib_routes
             }
             missing_fib = sorted(expected_fib - observed_fib)
+            if log_values:
+                presence = {
+                    prefix: prefix in observed_fib for prefix in sorted(expected_fib)
+                }
+                self.logger.info(
+                    f"{hostname} -- [{gate}] expected agent FIB presence=true; "
+                    f"observed={json.dumps(presence)}"
+                )
             if missing_fib:
                 raise TestCaseFailure(
                     f"[{gate}] prefixes are absent from the FBOSS FIB on "
@@ -143,6 +178,11 @@ class RbbSrv6VerifyTask(BaseTask):
             return
         self.logger.info(f"{hostname} -- [{gate}] verify: {show_cmd}")
         output = await driver.async_run_cmd_on_shell(show_cmd) or ""
+        evidence_prefix = params.get("route_evidence_prefix")
+        if log_values and evidence_prefix:
+            self._log_route_evidence(hostname, gate, evidence_prefix, output)
+        elif log_values and params.get("log_cli_evidence") is True:
+            self._log_observation(hostname, gate, "CLI readback", output)
 
         # FBOSS CLI labels are presentation text and their capitalization can
         # change independently of the underlying state. For example,
@@ -161,6 +201,17 @@ class RbbSrv6VerifyTask(BaseTask):
             for substring in expect_absent
             if substring.casefold() in output_casefold
         ]
+        if log_values:
+            comparison = {
+                "expected_present": expect_contains,
+                "expected_absent": expect_absent,
+                "missing": missing,
+                "unexpected_present": unexpected,
+            }
+            self.logger.info(
+                f"{hostname} -- [{gate}] CLI token comparison: "
+                f"{json.dumps(comparison)}"
+            )
 
         if missing or unexpected:
             raise TestCaseFailure(
@@ -168,3 +219,37 @@ class RbbSrv6VerifyTask(BaseTask):
                 f"(cmd={show_cmd!r}): missing={missing} unexpected_present={unexpected}"
             )
         self.logger.info(f"{hostname} -- [{gate}] verification passed")
+
+    def _log_route_evidence(
+        self, hostname: str, gate: str, prefix: str, output: str
+    ) -> None:
+        header = f"Network Address: {prefix}"
+        lines = output.splitlines()
+        for index, line in enumerate(lines):
+            if line.strip() not in (header, f"{header} (connected)"):
+                continue
+            block = []
+            for entry in lines[index:]:
+                if not entry.strip() or (
+                    block and entry.lstrip().startswith("Network Address:")
+                ):
+                    break
+                block.append(entry)
+            self._log_observation(
+                hostname, gate, f"route {prefix}", "\n".join(block)
+            )
+            return
+        self.logger.info(
+            f"{hostname} -- [{gate}] observed route {prefix}: no exact entry"
+        )
+
+    def _log_observation(
+        self, hostname: str, gate: str, label: str, details: str
+    ) -> None:
+        limit = 4096
+        suffix = " [truncated]" if len(details) > limit else ""
+        # JSON escapes control characters and line breaks from device output.
+        self.logger.info(
+            f"{hostname} -- [{gate}] observed {label}: "
+            f"{json.dumps(details[:limit])}{suffix}"
+        )

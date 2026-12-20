@@ -109,6 +109,7 @@ def verify_core_links_up_spec(
     return {
         "gate": "S02_05_core_links_up",
         "show_cmd": "fboss2 show aggregate-port",
+        "log_cli_evidence": True,
         "expect_contains": expect,
         "interfaces_up": [member for pc in top.core_pcs for member in pc.members],
     }
@@ -126,6 +127,7 @@ def verify_peer_loopback_learned_spec(node: str) -> dict[str, t.Any]:
     return {
         "gate": "S07_peer_loopback_learned",
         "show_cmd": _route_details_for(f"{peer_v4}/32"),
+        "route_evidence_prefix": f"{peer_v4}/32",
         "expect_contains": [peer_v4],
     }
 
@@ -148,6 +150,7 @@ def verify_openr_adjacency_spec(
     return {
         "gate": "S06_S13_openr_adjacency",
         "show_cmd": _route_details_for(f"{peer_v4}/32"),
+        "route_evidence_prefix": f"{peer_v4}/32",
         "expect_contains": ["OPENR", peer_v4],
     }
 
@@ -250,6 +253,7 @@ def verify_pc162_global_ipv6_spec(
     return {
         "gate": "S10_pc_rif",
         "show_cmd": f"fboss2 show interface {shlex.quote(pc.members[0])}",
+        "log_cli_evidence": True,
         "expect_contains": [expected_address],
     }
 
@@ -284,6 +288,7 @@ def verify_srv6_tunnels_spec(
     return {
         "gate": "S11_srv6_mysid",
         "show_cmd": "fboss2 show mysid",
+        "log_cli_evidence": True,
         "expect_contains": expect,
     }
 
@@ -294,6 +299,7 @@ def verify_route_owner_te_agent_spec(profile: Srv6Profile) -> dict[str, t.Any]:
     return {
         "gate": "S22_23_route_owner_te_agent",
         "show_cmd": _route_details_for(profile.tail_prefix),
+        "route_evidence_prefix": profile.tail_prefix,
         "expect_contains": [
             profile.tail_prefix,
             C.ROUTE_OWNER_TE_AGENT,
@@ -315,6 +321,7 @@ def verify_srv6_counters_spec(profile: Srv6Profile) -> dict[str, t.Any]:
     return {
         "gate": "S26_srv6_fib_present",
         "show_cmd": _route_details_for(profile.tail_prefix),
+        "route_evidence_prefix": profile.tail_prefix,
         "fib_prefixes": [profile.tail_prefix],
         "expect_contains": [
             profile.tail_prefix,
@@ -331,6 +338,7 @@ def verify_route_owner_bgpd_spec(
     return {
         "gate": gate,
         "show_cmd": _route_details_for(profile.tail_prefix),
+        "route_evidence_prefix": profile.tail_prefix,
         "expect_contains": [profile.tail_prefix, C.ROUTE_OWNER_BGPD],
         "expect_absent": [C.ROUTE_OWNER_TE_AGENT],
     }
@@ -342,6 +350,7 @@ def verify_remote_ixia_prefix_spec() -> dict[str, t.Any]:
     return {
         "gate": "S17_18_exact_remote_ixia_prefix",
         "show_cmd": _route_details_for(prefix),
+        "route_evidence_prefix": prefix,
         "fib_prefixes": [prefix],
         "expect_contains": [prefix, C.ROUTE_OWNER_BGPD, C.SRV6_DECAP_SID],
     }

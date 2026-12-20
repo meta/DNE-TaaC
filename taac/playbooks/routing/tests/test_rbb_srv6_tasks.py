@@ -100,6 +100,38 @@ class RbbSrv6VerifyTaskTest(unittest.IsolatedAsyncioTestCase):
             )
         driver.async_run_cmd_on_shell.assert_awaited_once_with("show ipv6 route")
 
+    async def test_route_readback_is_opt_in_and_scoped_to_exact_prefix(self) -> None:
+        logger = MagicMock()
+        task = RbbSrv6VerifyTask(hostname="rbb-r1", logger=logger)
+        driver = self._driver(
+            "Network Address: 2001:db8:cafe::/64\n"
+            "> Client: BGPD (Admin Distance: 20)\n"
+            "  Forwarding via:\n"
+            "    2001:db8::1 dev eth1/6/1 weight 1\n"
+            "Network Address: 2001:db8:beef::/64\n"
+            "> Client: STATIC_ROUTE"
+        )
+        params = {
+            "show_cmd": "route details fixture",
+            "expect_contains": ["BGPD"],
+            "route_evidence_prefix": "2001:db8:cafe::/64",
+        }
+        with patch(_VERIFY_PATH, new_callable=AsyncMock, return_value=driver):
+            for enabled in ("0", "1"):
+                with self.subTest(enabled=enabled):
+                    logger.reset_mock()
+                    with patch.dict(
+                        "os.environ", {"TAAC_RBB_LOG_ROUTE_VALUES": enabled}
+                    ):
+                        await task.run(params)
+                    messages = "\n".join(
+                        call.args[0] for call in logger.info.call_args_list
+                    )
+                    self.assertEqual(
+                        "2001:db8::1 dev eth1/6/1" in messages, enabled == "1"
+                    )
+                    self.assertNotIn("2001:db8:beef::/64", messages)
+
     async def test_content_checks_ignore_cli_capitalization(self) -> None:
         task = RbbSrv6VerifyTask(hostname="rbb-r1", logger=MagicMock())
         driver = self._driver(
@@ -159,13 +191,17 @@ class RbbSrv6VerifyTaskTest(unittest.IsolatedAsyncioTestCase):
                 )
 
     async def test_interfaces_up_uses_driver_state(self) -> None:
-        task = RbbSrv6VerifyTask(hostname="rbb-r1", logger=MagicMock())
+        logger = MagicMock()
+        task = RbbSrv6VerifyTask(hostname="rbb-r1", logger=logger)
         driver = self._driver("Port-Channel1 eth1/1")
         driver.async_get_interfaces_operational_state = AsyncMock(
             return_value={"eth1/1": True, "eth1/2": False}
         )
         with patch(_VERIFY_PATH, new_callable=AsyncMock, return_value=driver):  # noqa: SIM117
-            with self.assertRaises(TestCaseFailure):
+            with (
+                patch.dict("os.environ", {"TAAC_RBB_LOG_ROUTE_VALUES": "1"}),
+                self.assertRaises(TestCaseFailure),
+            ):
                 await task.run(
                     {
                         "hostname": "rbb-r1",
@@ -174,6 +210,10 @@ class RbbSrv6VerifyTaskTest(unittest.IsolatedAsyncioTestCase):
                         "interfaces_up": ["eth1/1", "eth1/2"],
                     }
                 )
+        logger.info.assert_any_call(
+            'rbb-r1 -- [rbb_srv6_verify] expected interfaces up=true; '
+            'observed={"eth1/1": true, "eth1/2": false}'
+        )
 
     async def test_exact_bgp_peer_check_is_scoped_to_requested_device(self) -> None:
         from types import SimpleNamespace

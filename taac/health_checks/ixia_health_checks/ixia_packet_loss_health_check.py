@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # pyre-unsafe
 import asyncio
+import os
 import time
 import typing as t
 
@@ -237,6 +238,16 @@ class IxiaPacketLossHealthCheck(
                     )
                 )
                 metric_value = statistic[key]
+                if os.environ.get("TAAC_RBB_LOG_ROUTE_VALUES") == "1":
+                    self.logger.info(
+                        f"IXIA loss comparison: item={entity_id!r} "
+                        f"metric={key!r} observed={metric_value!r} "
+                        f"expect_packet_loss={threshold.expect_packet_loss!r} "
+                        f"comparison={threshold.comparison!r} "
+                        f"threshold={threshold.str_value!r} "
+                        f"lower_bound={threshold.lower_bound!r} "
+                        f"upper_bound={threshold.upper_bound!r}"
+                    )
                 if threshold.expect_packet_loss:
                     if metric_value == 0:
                         violations.append(

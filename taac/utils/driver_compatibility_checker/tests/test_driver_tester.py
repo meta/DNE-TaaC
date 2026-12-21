@@ -11,10 +11,8 @@ from unittest.mock import AsyncMock
 import later.unittest
 from neteng.models.network_topology.types import Role
 from taac.utils.driver_compatibility_checker.driver_tester import (
-    _create_coop_snapshot,
     _first_neighbor_role,
     _recover_without_masking,
-    _restore_coop_snapshot,
     build_probe_matrix,
     CURATED_PROBES,
     execute_probe,
@@ -124,58 +122,6 @@ class FbossDriverCompatibilityCheckerTest(later.unittest.TestCase):
         with self.assertRaises(asyncio.CancelledError):
             await cancel_during_probe()
         cleanup.assert_awaited_once_with()
-
-    async def test_coop_snapshot_is_verified_before_reset(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            driver = SimpleNamespace(async_run_cmd_on_shell=AsyncMock())
-            context = RunContext("device", "eth1/1/1", "peer", "run", Path(directory))
-
-            snapshot = await _create_coop_snapshot(driver, context)
-
-            command = driver.async_run_cmd_on_shell.await_args.args[0]
-            self.assertIn("git bundle verify", command)
-            self.assertIn(snapshot, command)
-
-    async def test_coop_restore_clones_and_validates_before_swap(self) -> None:
-        driver = SimpleNamespace(
-            async_get_systemctl_service_name=AsyncMock(
-                return_value="netos.service.fboss_coop"
-            ),
-            async_run_cmd_on_shell=AsyncMock(
-                side_effect=["/run/netos/coop-export\n", ""]
-            ),
-            async_agent_config_reload=AsyncMock(),
-            async_wait_for_agent_state_configured=AsyncMock(),
-            async_wait_for_bgp_convergence=AsyncMock(),
-        )
-
-        await _restore_coop_snapshot(driver, "/tmp/driver-tester/coop.bundle")
-
-        command = driver.async_run_cmd_on_shell.await_args_list[1].args[0]
-        self.assertIn("systemd-run --wait --collect --service-type=exec", command)
-        self.assertIn("/bin/bash -c", command)
-        self.assertEqual(
-            driver.async_run_cmd_on_shell.await_args_list[1].kwargs["timeout"], 600
-        )
-        self.assertLess(command.index("git clone"), command.index("systemctl stop"))
-        self.assertLess(
-            command.index("test -s"), command.index("mv /run/netos/coop-export")
-        )
-        self.assertLess(
-            command.index("trap restore_on_error ERR"),
-            command.index("systemctl stop"),
-        )
-        self.assertIn("if test -d", command)
-        self.assertIn("systemctl start netos.service.fboss_coop", command)
-        self.assertNotIn("wedge_agent", command)
-        self.assertNotIn("systemctl start bgpd", command)
-        self.assertLess(
-            command.rindex("trap - ERR"),
-            command.rindex("rm -rf"),
-        )
-        driver.async_agent_config_reload.assert_awaited_once_with()
-        driver.async_wait_for_agent_state_configured.assert_awaited_once_with()
-        driver.async_wait_for_bgp_convergence.assert_awaited_once_with()
 
     def test_raw_artifact_ranges_are_exact_and_append_only(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

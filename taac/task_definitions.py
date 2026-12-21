@@ -498,8 +498,8 @@ def create_coop_unregister_patchers_task(
             (e.g. ["bgpcpp", "agent"]). If None, unregisters all configs.
         regex: Optional patcher-name regex. If omitted, unregisters all
             matching-owner patchers in the selected configs.
-        auto_remediate_failure: If false, fail without resetting the COOP repo
-            and removing patchers outside this cleanup's scope.
+        auto_remediate_failure: If false, fail without regenerating COOP's
+            configs when COOP reports its input manager is not initialized.
 
     Returns:
         Task object to unregister patchers

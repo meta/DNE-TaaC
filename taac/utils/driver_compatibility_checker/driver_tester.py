@@ -20,7 +20,6 @@ import io
 import json
 import logging
 import os
-import shlex
 import time
 import traceback
 import uuid
@@ -379,9 +378,6 @@ CURATED_PROBES: tuple[ProbeSpec, ...] = (
     ),
     ProbeSpec(
         "async_crash_service", "system", handler="crash_bgp", timeout_seconds=180
-    ),
-    ProbeSpec(
-        "async_coop_reset", "coop", handler="coop_reset_restore", timeout_seconds=180
     ),
     ProbeSpec(
         "async_full_system_reboot",
@@ -822,69 +818,6 @@ async def _restart_bgp_and_wait(driver: Any) -> None:
     await driver.async_wait_for_bgp_convergence()
 
 
-async def _create_coop_snapshot(driver: Any, context: RunContext) -> str:
-    snapshot = f"{context.remote_dir}/coop_backup.bundle"
-    await driver.async_run_cmd_on_shell(
-        "set -e; "
-        f"rm -f {shlex.quote(snapshot)}; "
-        f"git -C /etc/coop bundle create {shlex.quote(snapshot)} HEAD; "
-        f"git bundle verify {shlex.quote(snapshot)}"
-    )
-    return snapshot
-
-
-async def _restore_coop_snapshot(driver: Any, snapshot: str) -> None:
-    """Restore the exact COOP Git worktree after the destructive reset probe."""
-    coop_service = await driver.async_get_systemctl_service_name(
-        FbossSystemctlServiceName.COOP
-    )
-    coop_dir_output = await driver.async_run_cmd_on_shell("readlink -f /etc/coop")
-    if coop_dir_output is None:
-        raise RuntimeError("Unable to resolve the COOP directory from /etc/coop")
-    coop_dir = coop_dir_output.strip()
-    if not coop_dir.startswith("/"):
-        raise RuntimeError(
-            f"Invalid COOP directory resolved from /etc/coop: {coop_dir}"
-        )
-    quoted_snapshot = shlex.quote(snapshot)
-    staging = shlex.quote(f"{snapshot}.restore")
-    rollback = shlex.quote(f"{snapshot}.rollback")
-    quoted_coop_dir = shlex.quote(coop_dir)
-    quoted_coop_service = shlex.quote(coop_service)
-    restore_script = (
-        "set -e; "
-        "restore_on_error() { "
-        "status=$?; trap - ERR; set +e; "
-        f"if test -d {rollback}; then "
-        f"rm -rf {quoted_coop_dir}; "
-        f"mv {rollback} {quoted_coop_dir}; "
-        "fi; "
-        f"systemctl start {quoted_coop_service}; "
-        'exit "$status"; '
-        "}; "
-        "trap restore_on_error ERR; "
-        f"rm -rf {staging} {rollback}; "
-        f"git clone {quoted_snapshot} {staging}; "
-        f"git -C {staging} fsck --no-dangling; "
-        f"test -s {staging}/agent/current; "
-        f"systemctl stop {quoted_coop_service}; "
-        f"mv {quoted_coop_dir} {rollback}; "
-        f"mv {staging} {quoted_coop_dir}; "
-        f"chown -R coop:switching {quoted_coop_dir}; "
-        f"systemctl start {quoted_coop_service}; "
-        "trap - ERR; "
-        f"rm -rf {rollback}"
-    )
-    command = (
-        "systemd-run --wait --collect --service-type=exec "
-        f"/bin/bash -c {shlex.quote(restore_script)}"
-    )
-    await driver.async_run_cmd_on_shell(command, timeout=600)
-    await driver.async_agent_config_reload()
-    await driver.async_wait_for_agent_state_configured()
-    await driver.async_wait_for_bgp_convergence()
-
-
 def _noop_bgp_patcher(name: str, peer_group: str) -> CoopConfigPatcher:
     return CoopConfigPatcher(
         name=name,
@@ -1202,14 +1135,6 @@ async def invoke_probe(  # noqa: C901
         ):
             await method(FbossSystemctlServiceName.BGP)
         return "BGP crash observed; service restarted and converged"
-    if spec.handler == "coop_reset_restore":
-        snapshot = await _create_coop_snapshot(driver, context)
-        async with _recover_without_masking(
-            lambda: _restore_coop_snapshot(driver, snapshot),
-            "COOP snapshot restore",
-        ):
-            await method()
-            return {"reset": "completed", "snapshot": snapshot}
     if spec.handler == "full_reboot":
         await method()
         await driver.wait_for_ssh_reachable(max_duration=900, sleep_time=5)

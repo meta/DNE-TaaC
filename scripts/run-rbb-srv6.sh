@@ -41,7 +41,7 @@ Usage: ./scripts/run-rbb-srv6.sh [OPTIONS] [-- RUNNER_ARGS...]
   --setup-duts        Temporarily bootstrap core ports, OpenR, iBGP, and SRv6.
   --with-traffic      Run the complete SRv6 qualification with live IXIA traffic.
   --log-verification-values
-                      Log observed values at supported verification gates.
+                      Log observed values and write a verification evidence file.
                       --log-route-values is an alias.
   --setup-dut-edges
                       Temporarily configure the DUT side of selected IXIA links.

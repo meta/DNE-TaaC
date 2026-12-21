@@ -272,6 +272,9 @@ fi
 # the profile, so these explicit 0/1 values take precedence.
 export TAAC_RBB_INCLUDE_TRAFFIC="$WITH_TRAFFIC"
 export TAAC_RBB_LOG_ROUTE_VALUES="$LOG_ROUTE_VALUES"
+if [[ "$LOG_ROUTE_VALUES" -eq 1 ]]; then
+    export TAAC_RBB_EVIDENCE_UID="$(id -u)"
+fi
 export TAAC_RBB_EDGE_EBGP="$CONFIGURE_EDGES"
 export TAAC_RBB_SETUP_DUTS="$SETUP_DUTS"
 

@@ -357,8 +357,16 @@ class TaacTestSummary:
                     delete=False,
                 ) as evidence_file:
                     evidence_file.write(self.render_verification_evidence())
+                    # The OSS container runs as root by default. Leave the
+                    # host launcher able to read the 0600 report in mounted /tmp.
+                    owner = os.environ.get("TAAC_RBB_EVIDENCE_UID")
+                    if owner is not None and os.geteuid() == 0:
+                        uid = int(owner)
+                        if not 0 <= uid < 2**32 - 1:
+                            raise ValueError("invalid verification evidence owner")
+                        os.fchown(evidence_file.fileno(), uid, -1)
                 summary_text += f"\n  Verification evidence: {evidence_file.name}\n"
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 if self._logger:
                     self._logger.warning(f"Could not save verification evidence: {exc}")
 

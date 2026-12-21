@@ -10552,6 +10552,35 @@ def create_disable_dc_vip_step(dc_number: int) -> Step:
     )
 
 
+def create_toggle_dc_vip_prefixes_step(dc_number: int, enable: bool) -> Step:
+    """Advertise or withdraw the IXIA VIP prefixes of one DC.
+
+    Sets the Active flag of the `VIP_V6_DC{N}` prefix pool. Unlike
+    `create_disable_dc_vip_step`, the BGP sessions stay up, so the DUT gets
+    BGP WITHDRAW and UPDATE messages and no graceful restart keeps the
+    routes as stale.
+
+    Args:
+        dc_number: DC index (1, 2, 3) used to build the prefix pool name.
+        enable: True to advertise, False to withdraw.
+
+    Returns:
+        A `Step` with `step_name=StepName.INVOKE_IXIA_API_STEP` calling
+        `activate_deactivate_bgp_prefix`.
+    """
+    return create_ixia_api_step(
+        api_name="activate_deactivate_bgp_prefix",
+        args_dict={
+            "active": enable,
+            "prefix_pool_name_regex": f"^VIP_V6_DC{dc_number}$",
+            "require_match": True,
+        },
+        description=(
+            f"{'Advertise' if enable else 'Withdraw'} DC{dc_number} VIP prefixes"
+        ),
+    )
+
+
 def create_record_agent_state_step(service: str = "wedge_agent") -> Step:
     """Snapshot the FBOSS agent's PID/uptime/status into the jq context.
 
@@ -10791,6 +10820,7 @@ def create_ucmp_policy_config_step(
     auto_verify: bool = True,
     allow_zero_weight_pruning: t.Optional[bool] = None,
     divide_weights_by_matching_path_count: t.Optional[bool] = None,
+    enable_hw_aware_ucmp: t.Optional[bool] = None,
 ) -> Step:
     """Install or remove a CTE UCMP routing policy on the DUT.
 
@@ -10817,6 +10847,8 @@ def create_ucmp_policy_config_step(
         divide_weights_by_matching_path_count: If not None, written to the
             policy. True divides each DC weight by its path count, as
             production CTE does.
+        enable_hw_aware_ucmp: If not None, written to the policy. True lets
+            bgpd fit the weights to the hardware ECMP width.
 
     Returns:
         A `Step` with `step_name=StepName.CUSTOM_STEP` dispatching to
@@ -10845,6 +10877,8 @@ def create_ucmp_policy_config_step(
             params_dict["step_params"][
                 "divide_weights_by_matching_path_count"
             ] = divide_weights_by_matching_path_count
+        if enable_hw_aware_ucmp is not None:
+            params_dict["step_params"]["enable_hw_aware_ucmp"] = enable_hw_aware_ucmp
     return create_custom_step(
         params_dict=params_dict,
         description=f"{'Configure' if action == 'set' else 'Remove'} UCMP policy for VIP community {vip_community}",

@@ -48,3 +48,33 @@ CTE_UCMP_SSW_STAND_ALONE_PHYSICAL_INVENTORY = PhysicalInventory(
         ("eth9/16/1", "8/7"),  # DC3 advertisers
     ],
 )
+
+# Stand-alone CTE UCMP on a second SSW (fuji, ECMP width 128), with 3 IXIA
+# links through calient03.ash6 to ixia11.netcastle.ash6. TAAC finds the IXIA
+# ports through the optical switch portmap.
+CTE_UCMP_SSW_QZR_STAND_ALONE_PHYSICAL_INVENTORY = PhysicalInventory(
+    device_name="ssw004.s001.m001.qzr1",
+    usage=frozenset({"adhoc"}),
+    primary_ixia_chassis_ip="",
+    ixia_ports=[
+        ("eth9/14/1", "3/8"),  # uplink (traffic source)
+        ("eth9/15/1", "4/1"),  # DC1 + DC2 advertisers
+        ("eth9/16/1", "4/2"),  # DC3 advertisers
+    ],
+)
+
+# Stand-alone CTE UCMP on a Wedge100S RSW with 3 live IXIA links
+# (ixia01.netcastle.snc1 6/3, 6/6 and 10/1). Used for the performance rounds
+# when ssw002.s002.f01.qzd1 is not available.
+CTE_UCMP_RSW_STAND_ALONE_PHYSICAL_INVENTORY = PhysicalInventory(
+    device_name="rsw004.p003.f01.qzd1",
+    usage=frozenset({"adhoc"}),
+    # ixia01.netcastle.snc1. rsw004 gets no LLDP from IXIA and its optical
+    # switch lookup finds no assets, so the ports are declared directly.
+    primary_ixia_chassis_ip="2401:db00:116:3006:21a:c5ff:fe01:314c",
+    ixia_ports=[
+        ("eth1/1/1", "6/3"),  # uplink (traffic source)
+        ("eth1/2/1", "6/6"),  # DC1 + DC2 advertisers
+        ("eth1/31/1", "10/1"),  # DC3 advertisers
+    ],
+)

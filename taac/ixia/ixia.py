@@ -7224,26 +7224,40 @@ class Ixia:
     @external_api
     def activate_deactivate_bgp_prefix(
         self,
-        network_group_name_regex: str,
+        network_group_name_regex: t.Optional[str] = None,
+        *,
         active: bool,
+        prefix_pool_name_regex: t.Optional[str] = None,
+        require_match: bool = False,
     ) -> None:
         """API to activate/deactivate BGP prefix settings.
 
-        This sets the Active flag on BGP IP Route Properties within network groups
-        matching the regex pattern. Setting Active=True advertises routes (BGP UPDATE),
-        setting Active=False withdraws routes (BGP WITHDRAW).
+        This sets the Active flag on BGP IP Route Properties within the prefix
+        pools that the regex patterns select. Setting Active=True advertises
+        routes (BGP UPDATE), setting Active=False withdraws routes (BGP
+        WITHDRAW). The BGP sessions stay up.
 
         Args:
             network_group_name_regex: Regex pattern to match network group names
             active: True to activate (advertise), False to deactivate (withdraw)
+            prefix_pool_name_regex: Regex pattern to match prefix pool names.
+                With both patterns, only the pools that both select change.
+            require_match: Raise if the patterns select no prefix pool.
         """
         # Use get_prefix_pools_by_regexes (same as configure_random_mask_prefixes)
         prefix_pools = self.get_prefix_pools_by_regexes(
-            network_group_regex=network_group_name_regex
+            network_group_regex=network_group_name_regex,
+            prefix_pool_regex=prefix_pool_name_regex,
         )
-        self.logger.info(
-            f"Found {len(prefix_pools)} prefix pools matching '{network_group_name_regex}'"
+        patterns = (
+            f"network group {network_group_name_regex!r}, "
+            f"prefix pool {prefix_pool_name_regex!r}"
         )
+        self.logger.info(f"Found {len(prefix_pools)} prefix pools matching {patterns}")
+        if require_match and not prefix_pools:
+            raise ValueError(
+                f"activate_deactivate_bgp_prefix: {patterns} selected no prefix pools"
+            )
 
         for prefix_pool in prefix_pools:
             self.logger.info(f"Processing prefix pool: {prefix_pool.Name}")
@@ -7269,7 +7283,7 @@ class Ixia:
 
         self.apply_changes()
         self.logger.info(
-            f"Successfully applied Active={active} changes for pattern '{network_group_name_regex}'"
+            f"Successfully applied Active={active} changes for {patterns}"
         )
 
     def configure_prefix_length(

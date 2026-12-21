@@ -3291,6 +3291,8 @@ def create_bgp_rib_weight_check(
     expected_pruned_asns: t.Optional[t.List[int]] = None,
     expected_best_asns: t.Optional[t.List[int]] = None,
     jq_var_key: t.Optional[str] = None,
+    fib_dropped_paths: int = 0,
+    fib_path_asns: t.Optional[t.List[int]] = None,
 ) -> PointInTimeHealthCheck:
     """Create a UCMP control-plane check of the BGP RIB weight distribution for a VIP.
 
@@ -3322,6 +3324,12 @@ def create_bgp_rib_weight_check(
             `UcmpZeroBestpathDcCustomStep`). When set, `expected_weights`,
             `expected_pruned_asns` and `expected_best_asns` are read from
             ``jq_vars[jq_var_key]`` and the static values are ignored.
+        fib_dropped_paths: Selected paths with weight 0 that must be missing
+            from the FIB, for example the 5 multipaths that the hardware ECMP
+            fit leaves out. Count them as weight 0 in `expected_weights`.
+        fib_path_asns: Optional ASNs that must each keep a selected path with
+            a weight above 0 (e.g. ``[50001, 50002, 50003]``), so the hardware
+            ECMP fit keeps at least one nexthop for each DC.
 
     Returns:
         A `PointInTimeHealthCheck` with `name=UCMP_CONTROL_PLANE_CHECK`.
@@ -3330,6 +3338,10 @@ def create_bgp_rib_weight_check(
         "target_community": target_community,
         "target_prefix": target_prefix,
     }
+    if fib_dropped_paths:
+        check_params["fib_dropped_paths"] = fib_dropped_paths
+    if fib_path_asns:
+        check_params["fib_path_asns"] = fib_path_asns
     if not jq_var_key:
         check_params["expected_weights"] = expected_weights
     check_params["require_ucmp"] = require_ucmp

@@ -18670,6 +18670,7 @@ from taac.steps.step_definitions import (
     create_enable_dc_vip_step,
     create_record_agent_state_step,
     create_service_interption_step,
+    create_toggle_dc_vip_prefixes_step,
     create_traffic_duration_step,
     create_ucmp_policy_config_step,
     create_ucmp_validation_step,
@@ -21114,11 +21115,13 @@ def _zw_policy_step(
     dc_asns: t.Sequence[int],
     dc_weights: t.Sequence[int],
     allow_zero_weight_pruning: t.Optional[bool] = True,
+    enable_hw_aware_ucmp: t.Optional[bool] = None,
 ) -> Step:
     """Return a policy step shaped like the one production CTE sends.
 
     The weights are scaled by `CTE_UCMP_VIP_WEIGHT_MULTIPLIER`, divided by the
     path count, and `apply_all_actions_or_fallback_to_ecmp` is false.
+    `enable_hw_aware_ucmp` is written when it is not None.
     """
     scaled = [weight * CTE_UCMP_VIP_WEIGHT_MULTIPLIER for weight in dc_weights]
     return create_ucmp_policy_config_step(
@@ -21132,6 +21135,7 @@ def _zw_policy_step(
         fallback_to_ecmp=False,
         allow_zero_weight_pruning=allow_zero_weight_pruning,
         divide_weights_by_matching_path_count=True,
+        enable_hw_aware_ucmp=enable_hw_aware_ucmp,
     )
 
 
@@ -21532,6 +21536,832 @@ def create_zero_weight_no_flag_playbooks(
             ],
             traffic_items_to_start=[traffic_item],
         )
+    ]
+
+
+# Default hardware ECMP width (the agent `ecmpWidth` of the SSW stand-alone
+# DUT) and the IXIA peers per DC that `_HW_FIT_FIB_WEIGHTS` is for.
+HW_AWARE_ECMP_WIDTH = 128
+_HW_PATHS_PER_DC = 4
+
+# Logs whether the running bgpd has `--read_hw_ecmp_width`, as run evidence.
+# bgpd renames its main thread, so the PID comes from systemd.
+_HW_SHOW_FLAG_CMD = (
+    "p=$(systemctl show -p MainPID --value bgpd); "
+    "tr '\\0' ' ' < /proc/$p/cmdline"
+    " | grep -o -- '--read_hw_ecmp_width=[a-z]*'"
+    " || echo 'bgpd runs without --read_hw_ecmp_width'"
+)
+
+# bgpd reads `--read_hw_ecmp_width` only at startup and fb303 setOption does
+# not change gflags, so a systemd drop-in in /run adds the flag. /run is
+# cleared on reboot, so the change cannot outlive the device reservation.
+# The drop-in copies the TLSFLAGS of the running bgpd and adds the flag,
+# because the unit passes $TLSFLAGS to bgpd_cpp. The command fails if bgpd
+# is not running, its binary does not define the flag, or the restarted bgpd
+# does not have the flag. bgpd renames its main thread (`bgpd_main`), so the
+# PID comes from systemd, not from the process name. Both commands restart
+# bgpd only when the flag state changes.
+_HW_DROPIN = "/run/systemd/system/bgpd.service.d/99-cte-hw-aware.conf"
+_HW_ENV_FILE = "/run/cte_hw_aware_bgpd.env"
+_HW_FLAG = "--read_hw_ecmp_width=true"
+_HW_BGPD_PID = "p=$(systemctl show -p MainPID --value bgpd); "
+HW_FLAG_ON_CMD: str = (
+    _HW_BGPD_PID
+    + "[ \"${p:-0}\" -gt 0 ] || { echo 'cte: bgpd is not running' >&2; exit 1; }; "
+    # A bgpd that does not define the flag would exit on start and restart
+    # in a loop, so add the flag only if the running binary has it.
+    "grep -aq read_hw_ecmp_width /proc/$p/exe || "
+    "{ echo 'cte: bgpd does not define read_hw_ecmp_width' >&2; exit 1; }; "
+    "f=$(tr '\\0' '\\n' < /proc/$p/environ | sed -n 's/^TLSFLAGS=//p'); "
+    'case "$f" in *read_hw_ecmp_width*) ;; *) '
+    f"mkdir -p {_HW_DROPIN.rsplit('/', 1)[0]} && "
+    f"printf 'TLSFLAGS=%s {_HW_FLAG}\\n' \"$f\" > {_HW_ENV_FILE} && "
+    f"printf '[Service]\\nEnvironmentFile={_HW_ENV_FILE}\\n' > {_HW_DROPIN} && "
+    "systemctl daemon-reload && systemctl restart bgpd || exit 1;; esac; "
+    + _HW_BGPD_PID
+    + f"tr '\\0' ' ' < /proc/$p/cmdline | grep -q -- '{_HW_FLAG}' || "
+    "{ echo 'cte: restarted bgpd does not have the flag' >&2; exit 1; }"
+)
+HW_FLAG_OFF_CMD: str = (
+    f"if [ -e {_HW_DROPIN} ]; then rm -f {_HW_DROPIN} {_HW_ENV_FILE} && "
+    "systemctl daemon-reload && systemctl restart bgpd; fi"
+)
+
+
+def _hw_flag_steps(device_name: str, read_hw_ecmp_width: bool) -> t.List[Step]:
+    """Add (True) or remove (False) bgpd's `--read_hw_ecmp_width` on the DUT.
+
+    Then wait for bgpd to be up and log the flag of the running bgpd.
+    """
+    return [
+        create_run_task_step(
+            task_name="run_commands_on_shell",
+            params_dict={
+                "hostname": device_name,
+                "cmds": [HW_FLAG_ON_CMD if read_hw_ecmp_width else HW_FLAG_OFF_CMD],
+                "validate_output": True,
+            },
+            description=(
+                f"{'Add' if read_hw_ecmp_width else 'Remove'} bgpd "
+                "--read_hw_ecmp_width"
+            ),
+            start_traffic=False,
+        ),
+        create_service_convergence_step(services=[taac_types.Service.BGP]),
+        create_run_ssh_command_step(
+            cmd=_HW_SHOW_FLAG_CMD,
+            description="Show the bgpd read_hw_ecmp_width flag",
+            log_output=True,
+        ),
+    ]
+
+# FIB weight histogram {weight: nexthop count} that the hardware ECMP fit
+# gives for the weights of the DCs that have selected paths, per hardware ECMP
+# width, with 4 paths per DC. bgpd fits whenever the divided weights add up to more
+# than the width, which is always true for production-scaled weights. Each
+# entry was found by a separate exhaustive search of the fit rules (total
+# weight at most 128, at least 1 nexthop per DC, each DC within 1 percentage
+# point of its share, most nexthops kept, then smallest share gap) and has
+# exactly one result.
+_HW_FIT_FIB_WEIGHTS_128: t.Dict[t.Tuple[int, ...], t.Dict[int, int]] = {
+    # 40 + 20 + 8 = 68: exact, all 12 nexthops kept.
+    (10, 5, 2): {10: 4, 5: 4, 2: 4},
+    # 44 + 48 + 28 = 120, within 0.48 points; divided weights give 140.
+    (13, 14, 8): {12: 4, 11: 4, 7: 4},
+    # 124 + 1 + 2 = 127, within 0.59 points: 7 of 12 nexthops kept.
+    (100, 1, 1): {31: 4, 1: 3},
+    # DC3 withdrawn, or DC2 pruned: 124 + 2 = 126, within 0.6 points: 6 of 8.
+    (100, 1): {31: 4, 1: 2},
+    # Ratio sweep. Exact: 28 + 36 + 44 = 108.
+    (7, 9, 11): {11: 4, 9: 4, 7: 4},
+    # Exact: 64 + 32 + 4 = 100.
+    (64, 32, 4): {16: 4, 8: 4, 1: 4},
+    # Exact: 32 + 28 + 20 = 80.
+    (40, 35, 25): {8: 4, 7: 4, 5: 4},
+    # 24 + 28 + 36 = 88, within 0.55 points.
+    (11, 13, 17): {9: 4, 7: 4, 6: 4},
+    # 60 + 60 + 2 = 122, within 0.82 points: 10 of 12 nexthops kept.
+    (50, 49, 1): {15: 8, 1: 2},
+    # 3 + 4 + 120 = 127, within 0.61 points: 11 of 12 nexthops kept.
+    (2, 3, 97): {30: 4, 1: 7},
+}
+
+# The same at width 64 (rsw004, Tomahawk). Every ratio is fitted, since the
+# divided weights add up to more than 64.
+_HW_FIT_FIB_WEIGHTS_64: t.Dict[t.Tuple[int, ...], t.Dict[int, int]] = {
+    # 32 + 16 + 6 = 54, within 0.65 points: 11 of 12 nexthops kept.
+    (10, 5, 2): {8: 4, 4: 4, 2: 3},
+    # 20 + 21 + 12 = 53, within 0.59 points: 11 of 12 nexthops kept.
+    (13, 14, 8): {7: 3, 5: 4, 3: 4},
+    # 60 + 1 + 1 = 62, within 1.27 points (no fit within 1): 6 of 12 kept.
+    (100, 1, 1): {15: 4, 1: 2},
+    # DC3 withdrawn, or DC2 pruned: 60 + 1 = 61, within 0.65 points: 5 of 8.
+    (100, 1): {15: 4, 1: 1},
+    # 16 + 20 + 24 = 60, within 0.74 points: all 12 nexthops kept.
+    (7, 9, 11): {6: 4, 5: 4, 4: 4},
+    # 40 + 20 + 3 = 63, within 0.76 points: 11 of 12 nexthops kept.
+    (64, 32, 4): {10: 4, 5: 4, 1: 3},
+    # 20 + 18 + 12 = 50, within 1 point: 11 of 12 nexthops kept.
+    (40, 35, 25): {6: 3, 5: 4, 3: 4},
+    # 16 + 18 + 24 = 58, within 0.76 points: 11 of 12 nexthops kept.
+    (11, 13, 17): {6: 7, 4: 4},
+    # 28 + 28 + 1 = 57, within 0.88 points: 9 of 12 nexthops kept.
+    (50, 49, 1): {7: 8, 1: 1},
+    # 1 + 2 + 60 = 63, within 0.37 points: 7 of 12 nexthops kept.
+    (2, 3, 97): {15: 4, 1: 3},
+}
+
+_HW_FIT_FIB_WEIGHTS: t.Dict[int, t.Dict[t.Tuple[int, ...], t.Dict[int, int]]] = {
+    128: _HW_FIT_FIB_WEIGHTS_128,
+    64: _HW_FIT_FIB_WEIGHTS_64,
+}
+
+# Ratios that hw_ratio_sweep pushes one after the other.
+_HW_SWEEP_RATIOS: t.List[t.List[int]] = [
+    [7, 9, 11],
+    [64, 32, 4],
+    [40, 35, 25],
+    [11, 13, 17],
+    [50, 49, 1],
+    [2, 3, 97],
+]
+
+
+def _agent_scaled_fib(fib: t.Dict[int, int], hw_ecmp_width: int) -> t.Dict[int, int]:
+    """Return the FIB weight histogram after the agent fits it to the width.
+
+    Mirrors `RouteNextHopEntry::normalizeNextHops` without `optimized_ucmp`:
+    when the weights add up to more than the width, each nexthop gets
+    floor(weight * width / total), at least 1, and the largest weight is then
+    decremented until the total fits. For example, {100: 4, 1: 8} gives
+    {30: 4, 1: 8} at width 128.
+    """
+    weights = [weight for weight, count in fib.items() for _ in range(count)]
+    total = sum(weights)
+    if total <= hw_ecmp_width:
+        return dict(fib)
+    factor = hw_ecmp_width / total
+    scaled = [max(int(weight * factor), 1) for weight in weights]
+    for _ in range(sum(scaled) - hw_ecmp_width):
+        largest = scaled.index(max(scaled))
+        scaled[largest] -= 1
+    histogram: t.Dict[int, int] = {}
+    for weight in scaled:
+        if weight:
+            histogram[weight] = histogram.get(weight, 0) + 1
+    return histogram
+
+
+def _hw_expectations(
+    dc_weights: t.Sequence[int],
+    expect_fit: bool,
+    hw_ecmp_width: int = HW_AWARE_ECMP_WIDTH,
+) -> t.Tuple[t.Dict[int, int], t.Dict[int, int], int]:
+    """Return (RIB weights, FIB weights, dropped paths) for the advertising DCs.
+
+    `dc_weights` lists only the DCs that advertise the VIP. A DC with weight 0
+    is pruned: its paths are not selected and are not counted. With
+    `expect_fit`, the RIB shows the fitted weight on each kept path and weight
+    0 on each multipath left out of the FIB, at `hw_ecmp_width`. Without it,
+    bgpd divides the weights as before and the agent fits them to the width
+    (`_agent_scaled_fib`). For example, at width 128, (100, 1, 1) gives
+    ({31: 4, 1: 3, 0: 5}, {31: 4, 1: 3}, 5) with the fit, and
+    ({126000: 4, 1260: 8}, {30: 4, 1: 8}, 0) without it.
+    """
+    selected = [weight for weight in dc_weights if weight]
+    if not expect_fit:
+        rib, fib = _zw_expected_weights(
+            selected, range(1, len(selected) + 1), _HW_PATHS_PER_DC
+        )
+        return rib, _agent_scaled_fib(fib, hw_ecmp_width), 0
+    fib = _HW_FIT_FIB_WEIGHTS[hw_ecmp_width][tuple(selected)]
+    dropped = _HW_PATHS_PER_DC * len(selected) - sum(fib.values())
+    rib = dict(fib)
+    if dropped:
+        rib[0] = dropped
+    return rib, fib, dropped
+
+
+def _hw_measure_steps(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+    expect_fit: bool,
+    hw_ecmp_width: int = HW_AWARE_ECMP_WIDTH,
+) -> t.List[Step]:
+    """Run traffic, then check loss and the RIB and FIB weights.
+
+    `dc_weights` lists DC1, DC2, ... up to the last DC that advertises the VIP.
+    The RIB check also checks that the FIB has every kept path with the RIB
+    weight, does not have the paths the fit left out, and keeps a path for
+    each DC with a weight above 0. DCs with weight 0 must be pruned.
+    """
+    rib, fib, dropped = _hw_expectations(dc_weights, expect_fit, hw_ecmp_width)
+    pruned = [asn for asn, weight in zip(dc_asns, dc_weights) if weight == 0]
+    kept = [asn for asn, weight in zip(dc_asns, dc_weights) if weight]
+    return [
+        create_traffic_duration_step(duration_seconds=_ZW_TRAFFIC_SECONDS),
+        packetloss_validation_step(),
+        create_validation_step(
+            point_in_time_checks=[
+                create_bgp_rib_weight_check(
+                    target_community=vip_community,
+                    target_prefix=vip_v6,
+                    expected_weights=rib,
+                    selected_paths_only=True,
+                    expected_pruned_asns=pruned,
+                    fib_dropped_paths=dropped,
+                    fib_path_asns=kept,
+                ),
+                create_fib_traffic_distribution_check(
+                    target_prefix=vip_v6,
+                    expected_fib_weights=fib,
+                    tolerance_percent=5,
+                    aggregate_by_port=True,
+                ),
+            ],
+        ),
+    ]
+
+
+def _hw_fit_summary(dc_weights: t.Sequence[int], hw_ecmp_width: int) -> str:
+    """Describe the fit of `dc_weights`, e.g. "leaves 5 nexthops out of the FIB"."""
+    _, _, dropped = _hw_expectations(dc_weights, True, hw_ecmp_width)
+    if not dropped:
+        return "fits all nexthops"
+    return f"leaves {dropped} nexthop{'s' if dropped > 1 else ''} out of the FIB"
+
+
+def _hw_aware_ucmp_playbooks(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    device_name: str,
+    enable_hw_aware_ucmp: t.Optional[bool],
+    read_hw_ecmp_width: bool,
+    traffic_item: str,
+    hw_ecmp_width: int,
+) -> list[Playbook]:
+    """
+    Create the CTE UCMP hardware-aware (hardware ECMP fit) playbooks.
+
+    Each playbook first adds or removes bgpd's `--read_hw_ecmp_width` on
+    `device_name` as `read_hw_ecmp_width` says. bgpd fits the weights only
+    when the flag is on and `enable_hw_aware_ucmp` is true; otherwise the
+    playbooks expect divided weights scaled by the agent.
+
+    Every policy has the production CTE shape (`allow_zero_weight_pruning`
+    true, `divide_weights_by_matching_path_count` true, no strict match) with
+    `enable_hw_aware_ucmp` as given, and every change happens while routes and
+    traffic are present. The DUT must have hardware ECMP width
+    `hw_ecmp_width` and 4 IXIA peers per DC. The baseline is 10:5:2. The
+    nexthop counts below are for width 128; `_HW_FIT_FIB_WEIGHTS` has them
+    for each width.
+
+    1. hw_cte_ratio: 13:14:8, a production CTE ratio. The fit keeps all 12
+       nexthops with weights 12:11:7 (total 120). Divided weights give
+       14:13:8 (total 140), over the width.
+    2. hw_fit_drops: 100:1:1. The fit keeps 7 nexthops (31 x 4, 1 x 3) and
+       leaves 5 out of the FIB; they stay selected. DC2 and DC3 each keep at
+       least one nexthop.
+    3. hw_refit_on_withdraw: 100:1:1, then DC3 withdraws (6 kept), then DC3
+       comes back (7 kept again).
+    4. hw_ratio_sweep: 6 more ratios, exact and inexact fits, with and
+       without dropped nexthops (`_HW_SWEEP_RATIOS`).
+    5. hw_zero_weight_fit: 100:0:1. DC2 is pruned and the fit runs on DC1 and
+       DC3 only (6 kept); then 100:1:1 brings DC2 back (7 kept).
+    6. hw_restart: 100:1:1, then a bgpd restart (bgpd restores the policy
+       from its saved file and reads the width again), then an agent restart
+       (bgpd reads the width again when the agent is configured). The FIB
+       must match after each restart.
+    7. hw_rollback (only when bgpd fits): 100:1:1 with the field, then the
+       same weights with the field false (divided weights, all 12 nexthops in
+       the FIB), then the field true again.
+
+    Args:
+        vip_community: VIP community (e.g. "65441:260").
+        vip_v6: VIP prefix (e.g. "2402:db00:1100::/64").
+        dc_asns: DC1..DC3 ASNs (e.g. [50001, 50002, 50003]).
+        device_name: The DUT, where the playbooks set bgpd's flag.
+        enable_hw_aware_ucmp: Written to every policy. None leaves it unset.
+        read_hw_ecmp_width: Whether bgpd runs with `--read_hw_ecmp_width`.
+        traffic_item: IXIA traffic item to run.
+        hw_ecmp_width: The DUT's hardware ECMP width, a key of
+            `_HW_FIT_FIB_WEIGHTS`.
+
+    Returns:
+        The playbooks above.
+    """
+    baseline = [10, 5, 2]
+    drops = [100, 1, 1]
+    expect_fit = bool(enable_hw_aware_ucmp) and read_hw_ecmp_width
+
+    def policy(
+        weights: t.Sequence[int], field: t.Optional[bool] = enable_hw_aware_ucmp
+    ) -> Step:
+        return _zw_policy_step(
+            vip_community, dc_asns, weights, enable_hw_aware_ucmp=field
+        )
+
+    def measure(advertised: t.Sequence[int], fit: bool = expect_fit) -> t.List[Step]:
+        return _hw_measure_steps(
+            vip_community, vip_v6, dc_asns, advertised, fit, hw_ecmp_width
+        )
+
+    def change(
+        weights: t.Sequence[int], field: t.Optional[bool] = enable_hw_aware_ucmp
+    ) -> Stage:
+        return create_steps_stage(
+            steps=[
+                create_clear_traffic_stats_step(),
+                policy(weights, field),
+                *measure(weights, expect_fit and bool(field)),
+            ],
+        )
+
+    def dc3_stage(enable: bool, advertised: t.Sequence[int]) -> Stage:
+        toggle = create_enable_dc_vip_step if enable else create_disable_dc_vip_step
+        return create_steps_stage(
+            steps=[
+                create_clear_traffic_stats_step(),
+                toggle(dc_number=3),
+                create_bgp_convergence_wait_step(wait_seconds=60),
+                *measure(advertised),
+            ],
+        )
+
+    def restart_stage(service: taac_types.Service) -> Stage:
+        # Traffic stats are cleared after convergence: the restart itself may
+        # drop packets; the checks cover the state it converges to.
+        return create_steps_stage(
+            steps=[
+                create_service_interruption_step(service=service),
+                create_service_convergence_step(
+                    services=[taac_types.Service.AGENT, taac_types.Service.BGP]
+                ),
+                create_bgp_convergence_wait_step(wait_seconds=60),
+                create_clear_traffic_stats_step(),
+                *measure(drops),
+            ],
+        )
+
+    baseline_stage = create_steps_stage(
+        steps=[create_clear_traffic_stats_step(), *measure(baseline)],
+    )
+
+    def playbook(name: str, description: str, stages: t.List[Stage]) -> Playbook:
+        return Playbook(
+            name=name,
+            description=description,
+            prechecks=[],
+            setup_steps=[
+                *_hw_flag_steps(device_name, read_hw_ecmp_width),
+                policy(baseline),
+                create_enable_dc_vip_step(dc_number=1),
+                create_enable_dc_vip_step(dc_number=2),
+                create_enable_dc_vip_step(dc_number=3),
+                create_bgp_convergence_wait_step(wait_seconds=60),
+            ],
+            stages=[baseline_stage, *stages],
+            # A withdrawn DC must not stay withdrawn for the next playbook.
+            cleanup_steps=[create_enable_dc_vip_step(dc_number=3)],
+            traffic_items_to_start=[traffic_item],
+        )
+
+    playbooks = [
+        playbook(
+            "hw_cte_ratio",
+            f"CTE UCMP hardware ECMP fit: 13:14:8 {_hw_fit_summary([13, 14, 8], hw_ecmp_width)}",
+            [change([13, 14, 8])],
+        ),
+        playbook(
+            "hw_fit_drops",
+            f"CTE UCMP hardware ECMP fit: 100:1:1 {_hw_fit_summary(drops, hw_ecmp_width)}",
+            [change(drops)],
+        ),
+        playbook(
+            "hw_refit_on_withdraw",
+            "CTE UCMP hardware ECMP fit: 100:1:1, DC3 withdraws, DC3 returns",
+            [
+                change(drops),
+                dc3_stage(enable=False, advertised=drops[:2]),
+                dc3_stage(enable=True, advertised=drops),
+            ],
+        ),
+        playbook(
+            "hw_ratio_sweep",
+            "CTE UCMP hardware ECMP fit: 6 ratios pushed one after the other",
+            [change(ratio) for ratio in _HW_SWEEP_RATIOS],
+        ),
+        playbook(
+            "hw_zero_weight_fit",
+            "CTE UCMP hardware ECMP fit: 100:0:1 prunes DC2 and fits DC1 and DC3",
+            [change([100, 0, 1]), change(drops)],
+        ),
+        playbook(
+            "hw_restart",
+            "CTE UCMP hardware ECMP fit: 100:1:1 across a bgpd and an agent restart",
+            [
+                change(drops),
+                restart_stage(taac_types.Service.BGP),
+                restart_stage(taac_types.Service.AGENT),
+            ],
+        ),
+    ]
+    if expect_fit:
+        playbooks.append(
+            playbook(
+                "hw_rollback",
+                "CTE UCMP hardware ECMP fit: field true -> false -> true at 100:1:1",
+                [
+                    change(drops),
+                    change(drops, field=False),
+                    change(drops),
+                ],
+            )
+        )
+    return playbooks
+
+def create_hw_aware_ucmp_playbooks(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    device_name: str,
+    traffic_item: str = "UCMP_TEST_TRAFFIC",
+    hw_ecmp_width: int = HW_AWARE_ECMP_WIDTH,
+) -> list[Playbook]:
+    """
+    Create the hw_* playbooks: bgpd runs with `--read_hw_ecmp_width` and every
+    policy sets `enable_hw_aware_ucmp`, so bgpd fits the weights to
+    `hw_ecmp_width`. See `_hw_aware_ucmp_playbooks` for the cases.
+    """
+    return _hw_aware_ucmp_playbooks(
+        vip_community,
+        vip_v6,
+        dc_asns,
+        device_name,
+        enable_hw_aware_ucmp=True,
+        read_hw_ecmp_width=True,
+        traffic_item=traffic_item,
+        hw_ecmp_width=hw_ecmp_width,
+    )
+
+
+def create_hw_aware_ucmp_no_fit_playbooks(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    device_name: str,
+    traffic_item: str = "UCMP_TEST_TRAFFIC",
+    hw_ecmp_width: int = HW_AWARE_ECMP_WIDTH,
+) -> list[Playbook]:
+    """
+    Create the cases where bgpd must not fit the weights, each at 100:1:1:
+
+    1. hw_field_unset: the flag on, the field unset (a CTE without the field).
+    2. hw_field_off: the flag on, the field false (the CTE JustKnob off).
+    3. hw_no_width: the field true, the flag off (bgpd has no width).
+
+    Each expects bgpd's divided weights, scaled to the width by the agent.
+    """
+    arms = [
+        ("hw_field_unset", None, True, "the flag on, the field unset"),
+        ("hw_field_off", False, True, "the flag on, the field false"),
+        ("hw_no_width", True, False, "the field true, the flag off"),
+    ]
+    playbooks = []
+    for name, field, flag, summary in arms:
+        (fit_drops,) = [
+            playbook
+            for playbook in _hw_aware_ucmp_playbooks(
+                vip_community,
+                vip_v6,
+                dc_asns,
+                device_name,
+                enable_hw_aware_ucmp=field,
+                read_hw_ecmp_width=flag,
+                traffic_item=traffic_item,
+                hw_ecmp_width=hw_ecmp_width,
+            )
+            if playbook.name == "hw_fit_drops"
+        ]
+        playbooks.append(
+            fit_drops(
+                name=name,
+                description=f"CTE UCMP hardware ECMP fit: 100:1:1 not fitted, {summary}",
+            )
+        )
+    return playbooks
+
+
+# Hold times of the CTE UCMP performance playbooks, in seconds. The steady
+# hold is longer than the 300 s window of the counters the poller reads.
+_PERF_STEADY_SECONDS = 300
+_PERF_SETTLE_SECONDS = 120
+_PERF_CHURN_SECONDS = 30
+_PERF_SLOW_FLAP_SECONDS = 60
+_PERF_FAST_FLAP_SECONDS = 10
+_PERF_CHURN_CYCLES = 3
+_PERF_FLAP_CYCLES = 10
+_PERF_ALL_ZERO_FLAP_CYCLES = 3
+# Logs bgpd's time for each full RIB path selection walk, with its route
+# count and timestamp, so every phase gets an exact walk time.
+_PERF_WALK_LOG_CMD = (
+    "zgrep -h 'Path Selection in a FullRibWalk' /var/facebook/logs/bgpd.log* "
+    "| tail -n 2000"
+)
+
+
+def _perf_rib_check_step(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    dc_weights: t.Sequence[int],
+    expect_fit: bool,
+    hw_ecmp_width: int = HW_AWARE_ECMP_WIDTH,
+) -> Step:
+    """Check the RIB and FIB weights of the first VIP prefix for `dc_weights`.
+
+    The other prefixes carry the same paths and policy. With every DC at
+    weight 0, all paths must stay selected as ECMP.
+    """
+    if not any(dc_weights):
+        rib: t.Dict[int, int] = {0: _HW_PATHS_PER_DC * len(dc_weights)}
+        dropped = 0
+        pruned: t.List[int] = []
+        kept: t.List[int] = []
+    else:
+        rib, _, dropped = _hw_expectations(dc_weights, expect_fit, hw_ecmp_width)
+        pruned = [asn for asn, weight in zip(dc_asns, dc_weights) if weight == 0]
+        kept = [asn for asn, weight in zip(dc_asns, dc_weights) if weight]
+    return create_validation_step(
+        point_in_time_checks=[
+            create_bgp_rib_weight_check(
+                target_community=vip_community,
+                target_prefix=vip_v6,
+                expected_weights=rib,
+                require_ucmp=any(dc_weights),
+                selected_paths_only=True,
+                expected_pruned_asns=pruned,
+                fib_dropped_paths=dropped,
+                fib_path_asns=kept,
+            ),
+        ],
+    )
+
+
+def _cte_perf_playbook(  # noqa: C901
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    device_name: str,
+    arm: str,
+    hw_ecmp_width: int,
+) -> Playbook:
+    """
+    Create the CTE UCMP performance playbook `perf_<arm>`.
+
+    The DUT holds production FADU scale (about 39k VIP prefixes with 12 paths
+    each). Every stage changes the CTE policy or the routes, then holds, so
+    a poller can read bgpd's counters (full RIB path selection time, CTE
+    cache hits and misses, CPU, memory, FIB updates) for each phase. The
+    expected weights are checked at the end of each steady hold and after
+    each flap.
+
+    Cases, each as: apply, steady hold, check, churn (the IXIA withdraws and
+    re-advertises the DC1 VIP prefixes with the sessions up), ratio flip,
+    remove:
+    - "prod" (production bgpd): no policy; the production policy shape
+      without the new fields.
+    - "no_fit" (new bgpd, no `--read_hw_ecmp_width`): no policy; pruning off;
+      pruning on with all DCs weighted; DC3 at 0 (churn also on DC3, then
+      DC3 2 -> 0 -> 2 flaps, 10 slow and 10 fast, then all DCs 0 <-> normal
+      flaps); all DCs at 0.
+    - "fit" (new bgpd with `--read_hw_ecmp_width`): an agent restart, so
+      bgpd reads the hardware ECMP width; no policy; the fit at
+      13:14:8; the fit with DC2 at 0 (100:0:1), then DC3 1 -> 0 -> 1 slow
+      flaps at 100:1:x.
+
+    Args:
+        vip_community: VIP community (e.g. "65441:260").
+        vip_v6: First VIP prefix, the one checked (e.g. "2402:db00:1100::/64").
+        dc_asns: DC1..DC3 ASNs (e.g. [50001, 50002, 50003]).
+        device_name: The DUT, where the playbook sets bgpd's flag.
+        arm: "prod", "no_fit" or "fit". The playbook adds
+            `--read_hw_ecmp_width` for "fit" and removes it otherwise.
+        hw_ecmp_width: The DUT's hardware ECMP width, for the "fit" arm.
+    """
+    if arm not in CTE_PERF_ARMS:
+        raise ValueError(f"Unknown arm {arm}")
+    baseline = [10, 5, 2]
+    alternate = [13, 14, 8]
+    fit = arm == "fit"
+    pruning = None if arm == "prod" else True
+    field = True if fit else None
+
+    def policy(weights: t.Sequence[int], prune: t.Optional[bool] = pruning) -> Step:
+        return _zw_policy_step(
+            vip_community,
+            dc_asns,
+            weights,
+            allow_zero_weight_pruning=prune,
+            enable_hw_aware_ucmp=field,
+        )
+
+    def check(weights: t.Sequence[int], prune: t.Optional[bool] = pruning) -> Step:
+        # Without pruning, weight-0 paths stay selected with weight 0.
+        if not prune and not all(weights) and any(weights):
+            raise ValueError("Use pruning for weight-0 DCs")
+        return _perf_rib_check_step(
+            vip_community, vip_v6, dc_asns, weights, fit, hw_ecmp_width
+        )
+
+    def hold(seconds: int) -> Step:
+        return create_bgp_convergence_wait_step(wait_seconds=seconds)
+
+    def stage(steps: t.List[Step]) -> Stage:
+        return create_steps_stage(steps=steps)
+
+    def churn(dc: int) -> Stage:
+        steps: t.List[Step] = []
+        for _ in range(_PERF_CHURN_CYCLES):
+            steps += [
+                create_toggle_dc_vip_prefixes_step(dc_number=dc, enable=False),
+                hold(_PERF_CHURN_SECONDS),
+                create_toggle_dc_vip_prefixes_step(dc_number=dc, enable=True),
+                hold(_PERF_CHURN_SECONDS),
+            ]
+        return stage(steps)
+
+    def flap(
+        first: t.Sequence[int], second: t.Sequence[int], cycles: int, seconds: int
+    ) -> Stage:
+        steps: t.List[Step] = []
+        for _ in range(cycles):
+            steps += [policy(second), hold(seconds), policy(first), hold(seconds)]
+        return stage([*steps, hold(_PERF_SETTLE_SECONDS), check(first)])
+
+    def case(
+        weights: t.Sequence[int],
+        flip: t.Optional[t.Sequence[int]],
+        prune: t.Optional[bool] = pruning,
+        extra: t.Optional[t.List[Stage]] = None,
+    ) -> t.List[Stage]:
+        stages = [
+            stage(
+                [policy(weights, prune), hold(_PERF_STEADY_SECONDS), check(weights, prune)]
+            ),
+            churn(1),
+        ]
+        if flip is not None:
+            stages.append(
+                stage(
+                    [
+                        policy(flip, prune),
+                        hold(_PERF_SLOW_FLAP_SECONDS),
+                        policy(weights, prune),
+                        hold(_PERF_SLOW_FLAP_SECONDS),
+                    ]
+                )
+            )
+        return stages + (extra or [])
+
+    clear = create_ucmp_policy_config_step(
+        vip_community=vip_community,
+        dc1_asn=dc_asns[0],
+        dc2_asn=dc_asns[1],
+        dc3_asn=dc_asns[2],
+        dc1_weight=0,
+        dc2_weight=0,
+        dc3_weight=0,
+        action="clear",
+        auto_verify=False,
+    )
+    remove = stage([clear, hold(_PERF_SETTLE_SECONDS)])
+    no_policy = [stage([clear, hold(_PERF_STEADY_SECONDS)]), churn(1)]
+
+    stages: t.List[Stage] = []
+    if fit:
+        # bgpd reads the hardware ECMP width when the agent becomes
+        # configured. The setup restarts bgpd after that, so restart the
+        # agent to give bgpd the width.
+        stages.append(
+            stage(
+                [
+                    create_service_interruption_step(
+                        service=taac_types.Service.AGENT
+                    ),
+                    create_service_convergence_step(
+                        services=[taac_types.Service.AGENT, taac_types.Service.BGP]
+                    ),
+                ]
+            )
+        )
+    stages += no_policy
+    if arm == "prod":
+        stages += [*case(baseline, alternate), remove]
+    elif arm == "no_fit":
+        dc3_zero = [10, 5, 0]
+        stages += [*case(baseline, alternate, prune=False), remove]
+        stages += [*case(baseline, alternate), remove]
+        stages += [
+            *case(
+                dc3_zero,
+                [13, 14, 0],
+                extra=[
+                    churn(3),
+                    flap(dc3_zero, baseline, _PERF_FLAP_CYCLES, _PERF_SLOW_FLAP_SECONDS),
+                    flap(dc3_zero, baseline, _PERF_FLAP_CYCLES, _PERF_FAST_FLAP_SECONDS),
+                    flap(
+                        baseline,
+                        [0, 0, 0],
+                        _PERF_ALL_ZERO_FLAP_CYCLES,
+                        _PERF_SLOW_FLAP_SECONDS,
+                    ),
+                ],
+            ),
+            remove,
+        ]
+        stages += [*case([0, 0, 0], None), remove]
+    else:
+        stages += [*case(alternate, baseline), remove]
+        stages += [
+            *case(
+                [100, 0, 1],
+                None,
+                extra=[
+                    flap(
+                        [100, 1, 1],
+                        [100, 1, 0],
+                        _PERF_FLAP_CYCLES,
+                        _PERF_SLOW_FLAP_SECONDS,
+                    )
+                ],
+            ),
+            remove,
+        ]
+    stages.append(
+        stage(
+            [
+                create_run_ssh_command_step(
+                    cmd=_PERF_WALK_LOG_CMD,
+                    description="Log bgpd's full RIB path selection walk times",
+                    log_output=True,
+                )
+            ]
+        )
+    )
+    restore_dcs = [
+        step
+        for dc in (1, 2, 3)
+        for step in (
+            create_enable_dc_vip_step(dc_number=dc),
+            create_toggle_dc_vip_prefixes_step(dc_number=dc, enable=True),
+        )
+    ]
+    return Playbook(
+        name=f"perf_{arm}",
+        description=f"CTE UCMP performance at production FADU scale: {arm} bgpd",
+        prechecks=[],
+        setup_steps=[
+            *_hw_flag_steps(device_name, fit),
+            clear,
+            *restore_dcs,
+            hold(_PERF_STEADY_SECONDS),
+        ],
+        stages=stages,
+        # The churn stages withdraw a DC's VIP prefix pool; a stage that
+        # fails between the withdraw and the re-advertise leaves it
+        # withdrawn, so cleanup re-advertises every DC.
+        cleanup_steps=[clear, *restore_dcs],
+    )
+
+
+# The CTE UCMP performance arms: production bgpd, the new bgpd without
+# `--read_hw_ecmp_width`, and with it. Each is one playbook, `perf_<arm>`.
+CTE_PERF_ARMS: t.Tuple[str, ...] = ("prod", "no_fit", "fit")
+
+
+def create_cte_perf_playbooks(
+    vip_community: str,
+    vip_v6: str,
+    dc_asns: t.Sequence[int],
+    device_name: str,
+    hw_ecmp_width: int = HW_AWARE_ECMP_WIDTH,
+) -> list[Playbook]:
+    """
+    Create perf_prod, perf_no_fit and perf_fit (see `_cte_perf_playbook`).
+
+    perf_prod needs the production bgpd installed; the other two need a bgpd
+    built from the zero-weight and hardware-aware UCMP stacks.
+    """
+    return [
+        _cte_perf_playbook(
+            vip_community, vip_v6, dc_asns, device_name, arm, hw_ecmp_width
+        )
+        for arm in CTE_PERF_ARMS
     ]
 
 

@@ -14,6 +14,7 @@ See ``fbcode/neteng/test_infra/routing_qualification/docs/taac/TESTCONFIGS.md`` 
 """
 
 import json
+import typing as t
 
 from ixia.ixia import types as ixia_types
 from taac.abstractions.physical_inventory import PhysicalInventory
@@ -24,7 +25,10 @@ from taac.health_checks.healthcheck_definitions import (
 )
 from taac.playbooks.playbook_definitions import (
     create_baseline_ecmp_playbook,
+    create_cte_perf_playbooks,
     create_extra_weights_added_to_policy,
+    create_hw_aware_ucmp_no_fit_playbooks,
+    create_hw_aware_ucmp_playbooks,
     create_test_case_10_playbooks,
     create_test_case_12_playbooks,
     create_test_case_13_playbooks,
@@ -40,12 +44,16 @@ from taac.playbooks.playbook_definitions import (
     create_ucmp_iteration_playbook,
     create_zero_weight_no_flag_playbooks,
     create_zero_weight_playbooks,
+    CTE_PERF_ARMS,
+    HW_AWARE_ECMP_WIDTH,
+    HW_FLAG_OFF_CMD,
 )
 from taac.task_definitions import (
     create_configure_parallel_bgp_peers_task,
     create_coop_apply_patchers_task,
     create_coop_register_patcher_task,
     create_coop_unregister_patchers_task,
+    create_run_commands_on_shell_task,
     create_wait_for_agent_convergence_task,
 )
 from taac.test_as_a_config import types as taac_types
@@ -1046,6 +1054,12 @@ def create_cte_ucmp_stand_alone_test_config(
 _SSW_PEERGROUP_UPLINK_V6 = "PEERGROUP_CTE_ZW_UPLINK_V6"
 _SSW_PEERGROUP_DOWNLINK_V6 = "PEERGROUP_CTE_ZW_DOWNLINK_V6"
 _SSW_BGP_CONFIG_NAMES = ["bgpcpp", "bgpcpp_drain", "bgpcpp_softdrain"]
+# COOP BGP configs of an RSW, which has no drain or softdrain config.
+RSW_BGP_CONFIG_NAMES = ["bgpcpp"]
+# rsw004 IXIA ports carry CWDM4 optics; its default profile there is copper.
+RSW_IXIA_PORT_SPEED_PROFILE = ("HUNDREDG", "PROFILE_100G_4_NRZ_CL91_OPTICAL")
+# Agent `ecmpWidth` of rsw004 (Tomahawk).
+RSW_HW_ECMP_WIDTH = 64
 _SSW_PERMIT_ALL_POLICY_TERM = {
     "name": "PERMIT_ALL",
     "description": "",
@@ -1066,11 +1080,31 @@ _SSW_DC3_NETWORK_V6 = "2401:db00:e50d:111:9"
 _SSW_TRAFFIC_ITEM = "UCMP_STAND_ALONE_TRAFFIC"
 _SSW_DC_WEIGHTS = [10, 5, 2]
 
+# Production FADU scale for the perf_* playbooks: an ATN FADU holds about
+# 39k prefixes with about 10 paths each (ODS, December 2026). Each of the 12
+# IXIA DC peers advertises this many VIP prefixes, about 470k paths in all.
+_PERF_DC_PREFIX_COUNT = 39000
+# Above the 39k VIP plus 1k uplink prefixes; ssw002's default limit is 17.5k.
+_PERF_SWITCH_PREFIX_LIMIT = 60000
+# VIP prefixes per DC peer on a DUT whose hardware cannot hold production
+# scale. rsw004 (wedge100s) has about 12.3k free IPv6 LPM entries; 9k VIP plus
+# 1k uplink prefixes leaves about 18% free.
+RSW_PERF_DC_PREFIX_COUNT = 9000
+# Playbooks that run at production scale; they cannot share a TestConfig with
+# the other playbooks.
+_PERF_PLAYBOOK_NAMES = frozenset(f"perf_{arm}" for arm in CTE_PERF_ARMS)
+
 
 def _ssw_peer_group_tasks(
-    device_name: str, peer_group: str, description: str
+    device_name: str,
+    peer_group: str,
+    description: str,
+    max_routes: str = _STAND_PER_PEER_MAX_ROUTE_LIMIT,
+    bgp_config_names: t.Sequence[str] = _SSW_BGP_CONFIG_NAMES,
 ) -> list[taac_types.Task]:
     """Create `peer_group` with permit-all ingress and egress policies.
+
+    bgpd drops the routes a peer sends beyond `max_routes`.
 
     The policies are registered before the peer group: COOP regenerates the
     bgpd config after every registration, and a peer group that names a
@@ -1080,7 +1114,7 @@ def _ssw_peer_group_tasks(
     policy_tasks = [
         create_coop_register_patcher_task(
             hostname=device_name,
-            config_names=_SSW_BGP_CONFIG_NAMES,
+            config_names=list(bgp_config_names),
             patcher_name=f"a_add_bgp_policy_statement_{policy}_{direction}",
             task_name="coop_register_patcher",
             patcher_args={
@@ -1095,7 +1129,7 @@ def _ssw_peer_group_tasks(
     return policy_tasks + [
         create_coop_register_patcher_task(
             hostname=device_name,
-            config_names=_SSW_BGP_CONFIG_NAMES,
+            config_names=list(bgp_config_names),
             patcher_name=f"add_peer_group_patcher_{peer_group}",
             task_name="add_peer_group_patcher",
             patcher_args={
@@ -1110,7 +1144,7 @@ def _ssw_peer_group_tasks(
                 "bgp_peer_timers_out_delay_seconds": "0",
                 "bgp_peer_timers_withdraw_unprog_delay_seconds": "0",
                 "peer_tag": "IXIA",
-                "max_routes": _STAND_PER_PEER_MAX_ROUTE_LIMIT,
+                "max_routes": max_routes,
                 "warning_only": "True",
                 "warning_limit": "0",
                 "next_hop_self": "False",
@@ -1165,11 +1199,16 @@ def _ssw_peers_task(
 
 
 def _ssw_dc_device_group(
-    index: int, dc: int, network: str, ixia_offset: int
+    index: int,
+    dc: int,
+    network: str,
+    ixia_offset: int,
+    prefix_count: int = _STAND_PREFIX_COUNT_V6,
 ) -> DeviceGroupConfig:
     """Return the IXIA device group for DC `dc` (1-based): 4 peers, one DC ASN.
 
     `ixia_offset` is the peer's position among the sessions on its port.
+    Each peer advertises `prefix_count` VIP prefixes.
     """
     ixia_start = 0x11 + ixia_offset * 2
     return DeviceGroupConfig(
@@ -1198,7 +1237,7 @@ def _ssw_dc_device_group(
                         starting_prefixes=f"{_STAND_VIP_V6_PREFIX}::",
                         prefix_length=64,
                         multiplier=1,
-                        prefix_count=_STAND_PREFIX_COUNT_V6,
+                        prefix_count=prefix_count,
                         prefix_step="0:0:0:0::",
                         ip_address_family=ixia_types.IpAddressFamily.IPV6,
                         bgp_communities=_STAND_IXIA_DOWNLINK_COMMUNITIES,
@@ -1214,16 +1253,41 @@ def create_cte_ucmp_ssw_stand_alone_test_config(
     physical_inventory: PhysicalInventory,
     *,
     name: str,
+    playbooks_selected: t.Optional[t.Sequence[str]] = None,
+    hw_ecmp_width: int = HW_AWARE_ECMP_WIDTH,
+    bgp_config_names: t.Sequence[str] = _SSW_BGP_CONFIG_NAMES,
+    ixia_port_speed_profile: t.Optional[t.Tuple[str, str]] = None,
+    perf_dc_prefix_count: int = _PERF_DC_PREFIX_COUNT,
 ) -> TestConfig:
-    """CTE UCMP stand-alone TestConfig on an SSW with 3 IXIA ports.
+    """CTE UCMP stand-alone TestConfig on an SSW (or RSW) with 3 IXIA ports.
 
     ``physical_inventory.ixia_ports`` lists, in order, the uplink (1 eBGP
     traffic source), the DC1 + DC2 port (8 eBGP peers) and the DC3 port
     (4 eBGP peers). Every DC advertises the same VIP pool.
 
+    Every CTE UCMP case is a Playbook of this one factory:
+    baseline_ecmp_verification, ucmp_random_weight_iterations, the zw_*
+    zero-weight playbooks, the hw_* hardware ECMP fit playbooks (each sets
+    bgpd's `--read_hw_ecmp_width` itself) and the perf_* playbooks.
+
     Args:
         physical_inventory: DUT and its 3 IXIA-facing interfaces.
         name: TestConfig name.
+        playbooks_selected: Playbook names to run. None runs every playbook
+            except perf_*. Selecting perf_* playbooks sets up production
+            scale (`perf_dc_prefix_count` VIP prefixes per DC peer and a
+            raised switch prefix limit), so they cannot be mixed with the
+            others. An unknown name raises ValueError.
+        hw_ecmp_width: The DUT's hardware ECMP width, which sets the fitted
+            weights the hw_* and perf_fit playbooks expect.
+        bgp_config_names: COOP BGP configs to patch. An RSW has only
+            `RSW_BGP_CONFIG_NAMES`.
+        ixia_port_speed_profile: If set, a (PortSpeed, PortProfileID) name
+            pair the 3 IXIA ports are set to, for a DUT whose default port
+            profile does not match the IXIA-facing optics.
+        perf_dc_prefix_count: VIP prefixes each DC peer advertises for the
+            perf_* playbooks. Use `RSW_PERF_DC_PREFIX_COUNT` on a DUT with a
+            smaller route table.
     """
     assert len(physical_inventory.ixia_ports) == 3, (
         "PhysicalInventory must list 3 IXIA ports: uplink, DC1+DC2, DC3"
@@ -1233,6 +1297,15 @@ def create_cte_ucmp_ssw_stand_alone_test_config(
         iface for iface, _ in physical_inventory.ixia_ports
     )
     peers_per_dc = _STAND_PEERS_PER_DC
+    selected = set(playbooks_selected or ())
+    perf = bool(selected & _PERF_PLAYBOOK_NAMES)
+    if perf and selected - _PERF_PLAYBOOK_NAMES:
+        raise ValueError(
+            "perf_* playbooks run at production scale and cannot be selected "
+            f"with {sorted(selected - _PERF_PLAYBOOK_NAMES)}"
+        )
+    dc_prefix_count = perf_dc_prefix_count if perf else _STAND_PREFIX_COUNT_V6
+    switch_prefix_limit = _PERF_SWITCH_PREFIX_LIMIT if perf else None
 
     config = TestConfig(
         name=name,
@@ -1245,6 +1318,20 @@ def create_cte_ucmp_ssw_stand_alone_test_config(
                 name=device_name,
                 ixia_ports=[uplink_iface, dc12_iface, dc3_iface],
                 dut=True,
+                # With a chassis IP, use the declared IXIA ports and skip the
+                # LLDP and optical switch discovery.
+                direct_ixia_connections=(
+                    [
+                        taac_types.DirectIxiaConnection(
+                            interface=iface,
+                            ixia_chassis_ip=physical_inventory.primary_ixia_chassis_ip,
+                            ixia_port=ixia_port,
+                        )
+                        for iface, ixia_port in physical_inventory.ixia_ports
+                    ]
+                    if physical_inventory.primary_ixia_chassis_ip
+                    else None
+                ),
             ),
         ],
         setup_tasks=[
@@ -1271,13 +1358,55 @@ def create_cte_ucmp_ssw_stand_alone_test_config(
                 },
                 py_func_name="change_port_admin_state",
             ),
+            *(
+                [
+                    create_coop_register_patcher_task(
+                        hostname=device_name,
+                        config_name="agent",
+                        patcher_name="set_ixia_port_profile",
+                        task_name="coop_register_patcher",
+                        patcher_args={
+                            "intfs": f"{uplink_iface},{dc12_iface},{dc3_iface}",
+                            "speed": ixia_port_speed_profile[0],
+                            "profile_id": ixia_port_speed_profile[1],
+                        },
+                        py_func_name="change_speed",
+                    )
+                ]
+                if ixia_port_speed_profile is not None
+                else []
+            ),
+            *(
+                [
+                    create_coop_register_patcher_task(
+                        hostname=device_name,
+                        config_names=list(bgp_config_names),
+                        patcher_name="configure_bgp_switch_limit",
+                        task_name="configure_bgp_switch_limit",
+                        patcher_args={"prefix_limit": str(switch_prefix_limit)},
+                        py_func_name="configure_bgp_switch_limit",
+                    )
+                ]
+                if switch_prefix_limit is not None
+                else []
+            ),
             *_ssw_peer_group_tasks(
-                device_name, _SSW_PEERGROUP_UPLINK_V6, "CTE zero-weight IXIA uplink"
+                device_name,
+                _SSW_PEERGROUP_UPLINK_V6,
+                "CTE zero-weight IXIA uplink",
+                bgp_config_names=bgp_config_names,
             ),
             *_ssw_peer_group_tasks(
                 device_name,
                 _SSW_PEERGROUP_DOWNLINK_V6,
                 "CTE zero-weight IXIA DC advertisers",
+                # bgpd drops routes over the limit even with warning_only.
+                (
+                    _STAND_PER_PEER_MAX_ROUTE_LIMIT
+                    if dc_prefix_count <= int(_STAND_PER_PEER_MAX_ROUTE_LIMIT)
+                    else str(dc_prefix_count + 11000)
+                ),
+                bgp_config_names=bgp_config_names,
             ),
             _ssw_peers_task(
                 device_name,
@@ -1312,7 +1441,14 @@ def create_cte_ucmp_ssw_stand_alone_test_config(
             create_coop_apply_patchers_task(hostnames=[device_name]),
             create_wait_for_agent_convergence_task([device_name]),
         ],
-        teardown_tasks=[create_coop_unregister_patchers_task(device_name)],
+        teardown_tasks=[
+            create_coop_unregister_patchers_task(device_name),
+            # The hw_* and perf_fit playbooks add bgpd's flag; remove it even
+            # if a playbook failed before its own cleanup.
+            create_run_commands_on_shell_task(
+                device_name, [HW_FLAG_OFF_CMD], validate_output=True
+            ),
+        ],
         basic_port_configs=[
             BasicPortConfig(
                 endpoint=f"{device_name}:{uplink_iface}",
@@ -1355,14 +1491,18 @@ def create_cte_ucmp_ssw_stand_alone_test_config(
             BasicPortConfig(
                 endpoint=f"{device_name}:{dc12_iface}",
                 device_group_configs=[
-                    _ssw_dc_device_group(0, 1, _SSW_DC12_NETWORK_V6, 0),
-                    _ssw_dc_device_group(1, 2, _SSW_DC12_NETWORK_V6, peers_per_dc),
+                    _ssw_dc_device_group(
+                        0, 1, _SSW_DC12_NETWORK_V6, 0, dc_prefix_count
+                    ),
+                    _ssw_dc_device_group(
+                        1, 2, _SSW_DC12_NETWORK_V6, peers_per_dc, dc_prefix_count
+                    ),
                 ],
             ),
             BasicPortConfig(
                 endpoint=f"{device_name}:{dc3_iface}",
                 device_group_configs=[
-                    _ssw_dc_device_group(0, 3, _SSW_DC3_NETWORK_V6, 0),
+                    _ssw_dc_device_group(0, 3, _SSW_DC3_NETWORK_V6, 0, dc_prefix_count),
                 ],
             ),
         ],
@@ -1402,9 +1542,16 @@ def create_cte_ucmp_ssw_stand_alone_test_config(
         ],
     )
     dc_interfaces = [[dc12_iface], [dc12_iface], [dc3_iface]]
-    return config(
-        playbooks=list(config.playbooks)
-        + _add_checks_to_playbooks(
+    if perf:
+        playbooks = create_cte_perf_playbooks(
+            vip_community=_QZD_VIP_COMMUNITY,
+            vip_v6=_QZD_VIP_V6,
+            dc_asns=_STAND_DC_ASNS,
+            device_name=device_name,
+            hw_ecmp_width=hw_ecmp_width,
+        )
+    else:
+        playbooks = list(config.playbooks) + _add_checks_to_playbooks(
             create_zero_weight_no_flag_playbooks(
                 vip_community=_QZD_VIP_COMMUNITY,
                 vip_v6=_QZD_VIP_V6,
@@ -1421,5 +1568,26 @@ def create_cte_ucmp_ssw_stand_alone_test_config(
                 dc_interfaces=dc_interfaces,
                 traffic_item=_SSW_TRAFFIC_ITEM,
             )
+            + create_hw_aware_ucmp_playbooks(
+                vip_community=_QZD_VIP_COMMUNITY,
+                vip_v6=_QZD_VIP_V6,
+                dc_asns=_STAND_DC_ASNS,
+                device_name=device_name,
+                traffic_item=_SSW_TRAFFIC_ITEM,
+                hw_ecmp_width=hw_ecmp_width,
+            )
+            + create_hw_aware_ucmp_no_fit_playbooks(
+                vip_community=_QZD_VIP_COMMUNITY,
+                vip_v6=_QZD_VIP_V6,
+                dc_asns=_STAND_DC_ASNS,
+                device_name=device_name,
+                traffic_item=_SSW_TRAFFIC_ITEM,
+                hw_ecmp_width=hw_ecmp_width,
+            )
         )
-    )
+    if selected:
+        unknown = selected - {playbook.name for playbook in playbooks}
+        if unknown:
+            raise ValueError(f"Unknown CTE UCMP playbooks: {sorted(unknown)}")
+        playbooks = [playbook for playbook in playbooks if playbook.name in selected]
+    return config(playbooks=playbooks)

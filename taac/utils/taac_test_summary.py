@@ -1,7 +1,11 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
 # pyre-unsafe
+import json
 import logging
+import os
+import re
+import tempfile
 import time
 import typing as t
 from contextlib import contextmanager
@@ -32,6 +36,45 @@ from taac.test_run_result import types as trr_types
 
 # Re-exported under the historical name so callers keep importing it from here.
 SectionStatus = trr_types.SectionStatus
+
+_INFO_RECORD_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d+ \[INFO\] ")
+_EVIDENCE_MESSAGE = re.compile(
+    r"(?:[^\n]+ -- \[[^\]\n]+\] )"
+    r"(?:observed (?:route |CLI readback:)|CLI token comparison:|"
+    r"expected (?:interfaces up=|peer state=|agent FIB presence=)|"
+    r"[^\n]+ counter (?:baseline|now)=|[^\n]+ (?:DUT )?delta=)"
+    r"|IXIA loss comparison:|\[[^\]\n]+\] decoded \d+ SRv6 packets:"
+    r"|BGP policy verification:"
+)
+_READBACK_LINE = re.compile(r'^(.*observed (?:route [^ ]+|CLI readback):) (".*)$')
+
+
+def _format_verification_message(record: str) -> str | None:
+    """Keep supported evidence and unwrap the JSON-escaped CLI readback."""
+    prefix = _INFO_RECORD_PREFIX.match(record)
+    if prefix is None:
+        return None
+    message = record[prefix.end():].split("\n", 1)[0]
+    if not _EVIDENCE_MESSAGE.match(message):
+        return None
+    readback = _READBACK_LINE.fullmatch(message)
+    if readback:
+        heading, payload = readback.groups()
+        try:
+            details, end = json.JSONDecoder().raw_decode(payload)
+        except ValueError:
+            return message
+        if isinstance(details, str):
+            # Unwrap whitespace for readability, but never restore terminal
+            # control sequences or other non-printing device characters.
+            details = "".join(
+                char if char.isprintable() or char in "\n\t" else f"\\u{ord(char):04x}"
+                for char in details
+            )
+            return f"{heading}{payload[end:]}\n" + "\n".join(
+                f"    {line}" for line in details.splitlines()
+            )
+    return message
 
 
 @dataclass
@@ -305,6 +348,29 @@ class TaacTestSummary:
         """
         summary_text = await self.async_generate_summary(investigation_artifacts)
 
+        if os.environ.get("TAAC_RBB_LOG_ROUTE_VALUES") == "1":
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    prefix="taac_verification_evidence_",
+                    suffix=".txt",
+                    delete=False,
+                ) as evidence_file:
+                    evidence_file.write(self.render_verification_evidence())
+                    # The OSS container runs as root by default. Leave the
+                    # host launcher able to read the 0600 report in mounted /tmp.
+                    owner = os.environ.get("TAAC_RBB_EVIDENCE_UID")
+                    if owner is not None and os.geteuid() == 0:
+                        uid = int(owner)
+                        if not 0 <= uid < 2**32 - 1:
+                            raise ValueError("invalid verification evidence owner")
+                        os.fchown(evidence_file.fileno(), uid, -1)
+                summary_text += f"\n  Verification evidence: {evidence_file.name}\n"
+            except (OSError, ValueError) as exc:
+                if self._logger:
+                    self._logger.warning(f"Could not save verification evidence: {exc}")
+
         all_logs = self.get_all_logs()
         full_logs_url = ""
         if all_logs:
@@ -332,3 +398,27 @@ class TaacTestSummary:
                 self._logger.error(f"Failed to upload summary: {e}")
 
         return summary_url
+
+    def render_verification_evidence(self) -> str:
+        """Group observed values under their most specific tracked section."""
+        claimed: set[str] = set()
+        evidence_by_section = []
+        for section in reversed(self.sections):
+            messages = []
+            for record in section.log_lines:
+                if record in claimed:
+                    continue
+                message = _format_verification_message(record)
+                if message is not None:
+                    claimed.add(record)
+                    messages.append(message)
+            evidence_by_section.append(messages)
+
+        report = ["TAAC verification evidence"]
+        for section, messages in zip(self.sections, reversed(evidence_by_section)):
+            if not messages and section.indent_level and not section_failed(section.status):
+                continue
+            report.extend(("", f"{section.name} [{section.status.name}]", *messages))
+        if not claimed:
+            report.extend(("", "No supported verification values were recorded."))
+        return "\n".join(report) + "\n"

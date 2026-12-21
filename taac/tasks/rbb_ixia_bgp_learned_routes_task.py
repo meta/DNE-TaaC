@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import math
+import os
 import re
 import time
 import typing as t
@@ -348,19 +349,43 @@ class RbbIxiaBgpLearnedRoutesTask(BaseTask):
                     attributes_unavailable = bool(
                         expected_communities or forbidden_communities
                     ) and not community_view_available
-                    if not (
+                    matched = not (
                         missing
                         or leaked
                         or missing_communities
                         or leaked_communities
                         or attributes_unavailable
+                    )
+                    expired = not matched and time.monotonic() >= deadline
+                    if (
+                        (matched or expired)
+                        and os.environ.get("TAAC_RBB_LOG_ROUTE_VALUES") == "1"
                     ):
+                        checked_prefixes = (
+                            expected
+                            | forbidden
+                            | expected_communities.keys()
+                            | forbidden_communities.keys()
+                        )
+                        observed_communities = {
+                            prefix: sorted(observed[prefix])
+                            for prefix in sorted(checked_prefixes & observed.keys())
+                        }
+                        self.logger.info(
+                            f"BGP policy verification: [{gate!r}] IXIA peer {port_identifier!r}, "
+                            f"expected present={sorted(expected)}, absent={sorted(forbidden)}, "
+                            f"required communities={expected_communities!r}, "
+                            f"forbidden communities={forbidden_communities!r}, "
+                            f"observed prefixes and communities={observed_communities!r}, "
+                            f"community_view_available={community_view_available}"
+                        )
+                    if matched:
                         self.logger.info(
                             f"[{gate}] IXIA peer {port_identifier!r} learned all "
                             f"expected prefixes: {sorted(expected)}"
                         )
                         return
-                    if time.monotonic() >= deadline:
+                    if expired:
                         raise TestCaseFailure(
                             f"[{gate}] IXIA peer {port_identifier!r} did not learn "
                             f"expected prefixes before timeout; "

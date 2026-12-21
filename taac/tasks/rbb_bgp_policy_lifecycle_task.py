@@ -8,6 +8,7 @@ import asyncio
 import ipaddress
 import json
 import math
+import os
 import time
 import typing as t
 
@@ -313,6 +314,8 @@ class RbbBgpPolicyLifecycleTask(BaseTask):
         local_prefs = params.get("expected_local_pref", {})
         required = params.get("required_communities", {})
         forbidden = params.get("forbidden_communities", {})
+        log_values = os.environ.get("TAAC_RBB_LOG_ROUTE_VALUES") == "1"
+        observed_attributes = {}
         for prefix in set(local_prefs) | set(required) | set(forbidden):
             entry = entries.get(str(prefix))
             if entry is None:
@@ -335,6 +338,11 @@ class RbbBgpPolicyLifecycleTask(BaseTask):
                     f"expected={local_prefs[prefix]}"
                 )
             communities = _path_communities(path)
+            if log_values:
+                observed_attributes[prefix] = {
+                    "local_pref": getattr(path, "local_pref", None),
+                    "communities": sorted(communities),
+                }
             missing = set(required.get(prefix, [])) - communities
             leaked = set(forbidden.get(prefix, [])) & communities
             if missing:
@@ -352,6 +360,17 @@ class RbbBgpPolicyLifecycleTask(BaseTask):
         fib_absent = _canonical_prefixes(params.get("fib_absent"), "fib_absent")
         failures.extend(f"missing BGPD FIB {p}" for p in fib_present if p not in fib)
         failures.extend(f"unexpected BGPD FIB {p}" for p in fib_absent if p in fib)
+        if log_values:
+            rib_present = sorted((set(present) | set(absent)) & entries.keys())
+            observed_fib = sorted((set(fib_present) | set(fib_absent)) & fib)
+            self.logger.info(
+                f"BGP policy verification: {hostname!r} "
+                f"RIB expected present={present}, absent={absent}, observed present={rib_present}, "
+                f"expected local_pref={local_prefs!r}, required communities={required!r}, "
+                f"forbidden communities={forbidden!r}, observed attributes={observed_attributes!r}; "
+                f"BGPD FIB expected present={fib_present}, absent={fib_absent}, "
+                f"observed present={observed_fib}"
+            )
         if failures:
             raise TestCaseFailure(f"{hostname}: " + "; ".join(failures))
 
@@ -379,12 +398,16 @@ class RbbBgpPolicyLifecycleTask(BaseTask):
         failures.extend(f"unexpected {view} {p}" for p in absent if p in observed)
         required = params.get("required_communities", {})
         forbidden = params.get("forbidden_communities", {})
+        log_values = os.environ.get("TAAC_RBB_LOG_ROUTE_VALUES") == "1"
+        observed_communities = {}
         for prefix in set(required) | set(forbidden):
             path = observed.get(str(prefix))
             if path is None:
                 failures.append(f"missing {view} {prefix} for communities")
                 continue
             communities = _path_communities(path)
+            if log_values:
+                observed_communities[prefix] = sorted(communities)
             missing = set(required.get(prefix, [])) - communities
             leaked = set(forbidden.get(prefix, [])) & communities
             if missing:
@@ -393,6 +416,14 @@ class RbbBgpPolicyLifecycleTask(BaseTask):
                 failures.append(
                     f"{prefix} retained forbidden communities {sorted(leaked)}"
                 )
+        if log_values:
+            observed_present = sorted((set(present) | set(absent)) & observed.keys())
+            self.logger.info(
+                f"BGP policy verification: {hostname!r} peer={peer!r} view={view}, "
+                f"expected present={present}, absent={absent}, observed present={observed_present}, "
+                f"required communities={required!r}, forbidden communities={forbidden!r}, "
+                f"observed communities={observed_communities!r}"
+            )
         if failures:
             raise TestCaseFailure(f"{hostname}: " + "; ".join(failures))
 

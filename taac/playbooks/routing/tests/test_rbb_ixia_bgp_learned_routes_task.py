@@ -2,9 +2,10 @@
 # pyre-unsafe
 """Unit tests for exact IXIA IPv6 BGP learned-route evidence."""
 
+import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from taac.constants import TestCaseFailure
 from taac.tasks.rbb_ixia_bgp_learned_routes_task import (
@@ -12,6 +13,7 @@ from taac.tasks.rbb_ixia_bgp_learned_routes_task import (
     _table_prefixes,
     _table_routes,
 )
+from taac.utils.taac_test_summary import _format_verification_message
 
 
 def _peer(table, *, filter_value=False):
@@ -48,6 +50,7 @@ class RbbIxiaBgpLearnedRoutesTaskTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(_table_prefixes(table), {"2001:db8:100::/64"})
 
+    @patch.dict(os.environ, {"TAAC_RBB_LOG_ROUTE_VALUES": "1"})
     async def test_exact_prefix_and_community_pass_and_restore_filter(self) -> None:
         table = SimpleNamespace(
             Columns=["IPv6 Prefix", "Communities"],
@@ -73,6 +76,15 @@ class RbbIxiaBgpLearnedRoutesTaskTest(unittest.IsolatedAsyncioTestCase):
             [unittest.mock.call(True), unittest.mock.call(False)],
         )
         self.assertEqual(ixia.apply_changes.call_count, 2)
+        evidence = task.logger.info.call_args_list[0].args[0]
+        self.assertEqual(
+            _format_verification_message(f"2026-01-01 00:00:00,000 [INFO] {evidence}"),
+            evidence,
+        )
+        self.assertIn(
+            "observed prefixes and communities={'2001:db8:67::/64': ['65000:68']}",
+            evidence,
+        )
 
     async def test_resolves_basic_port_generated_peer_name(self) -> None:
         table = SimpleNamespace(

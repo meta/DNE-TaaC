@@ -230,6 +230,10 @@ def retryable(
 # =============================================================================
 
 
+class NonRetryableError(Exception):
+    """An error that retrying cannot fix: `async_retryable` re-raises it at once."""
+
+
 def async_retryable(
     num_tries: Optional[int] = None,
     retries: Optional[int] = None,  # Alias for num_tries
@@ -303,6 +307,8 @@ def async_retryable(
 
                 try:
                     return await func(*args, **kwargs)
+                except NonRetryableError:
+                    raise
                 except actual_retryable_exs as e:
                     last_exception = e
                     if attempt < actual_num_tries - 1:

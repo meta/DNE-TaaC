@@ -230,14 +230,9 @@ def _converged_result(
         if sample.convergence_time_seconds is not None
         else first_satisfied_seconds
     )
-    classification_time = (
-        sample.convergence_time_seconds
-        if sample.convergence_time_seconds is not None
-        else confirmation_time_seconds
-    )
     within_sla = (
         soft_threshold_seconds is not None
-        and classification_time <= soft_threshold_seconds
+        and convergence_time <= soft_threshold_seconds
     )
     outcome = ConvergenceOutcome.CONVERGED
     if soft_threshold_seconds is not None:

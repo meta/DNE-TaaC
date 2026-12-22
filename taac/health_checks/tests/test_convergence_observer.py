@@ -174,6 +174,82 @@ class ConvergenceObserverTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2.0, result.confirmation_time_seconds)
         self.assertEqual(3, result.attempts)
 
+    async def test_sla_uses_first_satisfied_not_confirmation(self) -> None:
+        clock = _FakeClock()
+        observations = iter([False, False, False, False, True, True, True])
+
+        async def predicate() -> ConvergenceSample:
+            return ConvergenceSample(converged=next(observations))
+
+        result = await observe_convergence(
+            predicate,
+            soft_threshold_seconds=5,
+            hard_timeout_seconds=10,
+            poll_interval_seconds=1,
+            stability_window_seconds=2,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+        self.assertEqual(ConvergenceOutcome.WITHIN_SLA, result.outcome)
+        self.assertEqual(4.0, result.convergence_time_seconds)
+        self.assertEqual(6.0, result.confirmation_time_seconds)
+        self.assertEqual(6.0, result.elapsed_seconds)
+        self.assertFalse(result.soft_threshold_breached)
+
+    async def test_late_first_satisfied_stays_late(self) -> None:
+        clock = _FakeClock()
+        observations = iter(
+            [False, False, False, False, False, False, True, True, True]
+        )
+
+        async def predicate() -> ConvergenceSample:
+            return ConvergenceSample(converged=next(observations))
+
+        result = await observe_convergence(
+            predicate,
+            soft_threshold_seconds=5,
+            hard_timeout_seconds=12,
+            poll_interval_seconds=1,
+            stability_window_seconds=2,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+        self.assertEqual(ConvergenceOutcome.CONVERGED_LATE, result.outcome)
+        self.assertEqual(6.0, result.convergence_time_seconds)
+        self.assertEqual(8.0, result.confirmation_time_seconds)
+        self.assertTrue(result.soft_threshold_breached)
+
+    async def test_authoritative_time_wins_over_confirmation_window(self) -> None:
+        clock = _FakeClock()
+        calls = 0
+
+        async def predicate() -> ConvergenceSample:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await clock.sleep(8)
+            return ConvergenceSample(
+                converged=True,
+                convergence_time_seconds=4.0,
+            )
+
+        result = await observe_convergence(
+            predicate,
+            soft_threshold_seconds=5,
+            hard_timeout_seconds=15,
+            poll_interval_seconds=1,
+            stability_window_seconds=2,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+
+        self.assertEqual(ConvergenceOutcome.WITHIN_SLA, result.outcome)
+        self.assertEqual(4.0, result.convergence_time_seconds)
+        self.assertEqual(10.0, result.confirmation_time_seconds)
+        self.assertFalse(result.soft_threshold_breached)
+
     async def test_failed_sample_resets_stability_window(self) -> None:
         clock = _FakeClock()
         observations = iter([True, False, True, True, True])

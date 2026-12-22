@@ -163,7 +163,7 @@ def transition_ebb14_origins(
     apply_timeout: float = 360.0,
     readback_timeout: float = 180.0,
 ) -> dict[str, Ebb14OriginReadback]:
-    """Stage eight compact writes and apply once while retaining the single writer."""
+    """Apply each dual-stack plane under one writer and a shared Apply budget."""
     _require_complete_scope(targets)
     if phase not in {"drain", "undrain"} or (phase == "undrain") != (
         baseline is not None
@@ -183,14 +183,23 @@ def transition_ebb14_origins(
                     _require_same_targets(baseline, captured)
                 else:
                     baseline = captured
-                dirty = True
-                with ixia.unreplayed_mutation(prepare_timeout, "EBB-14 ORIGIN staging"):
-                    for name, (_, handle) in current.items():
-                        if phase == "drain":
-                            handle.Single(next_value)
-                        else:
-                            baseline[name].pattern.restore(handle)
-            ixia.apply_changes_once(apply_timeout, on_post=on_post)
+            dirty = True
+            with ixia.request_deadline(apply_timeout, "EBB-14 ORIGIN batches"):
+                for plane in range(1, 5):
+                    names = [t.pool_name for t in targets if t.plane == plane]
+                    ixia.logger.info("EBB-14 %s plane %d: %s", phase, plane, names)
+                    with ixia.unreplayed_mutation(
+                        prepare_timeout, f"EBB-14 plane {plane} ORIGIN staging"
+                    ):
+                        for name in names:
+                            handle = current[name][1]
+                            if phase == "drain":
+                                handle.Single(next_value)
+                            else:
+                                baseline[name].pattern.restore(handle)
+                    ixia.apply_changes_once(
+                        apply_timeout, on_post=on_post if plane == 1 else None
+                    )
             observed = read_ebb14_origins(
                 ixia,
                 targets,

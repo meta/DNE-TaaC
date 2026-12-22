@@ -13652,6 +13652,14 @@ _PLATFORM_SPEED_PROFILE_MAPPING = {
         PortSpeed.TWOHUNDREDG: "PROFILE_200G_4_PAM4_RS544X2N_OPTICAL",
         PortSpeed.HUNDREDG: "PROFILE_100G_4_NRZ_RS528_OPTICAL",
     },
+    # Wedge800 Cisco NextHop (CNHP) shares the wedge800cact platform mapping
+    # and optical port profiles (fboss/lib/platform_mapping_v2/gen.py).
+    "WEDGE800CNHP": {
+        PortSpeed.EIGHTHUNDREDG: "PROFILE_800G_8_PAM4_RS544X2N_OPTICAL",
+        PortSpeed.FOURHUNDREDG: "PROFILE_400G_4_PAM4_RS544X2N_OPTICAL",
+        PortSpeed.TWOHUNDREDG: "PROFILE_200G_4_PAM4_RS544X2N_OPTICAL",
+        PortSpeed.HUNDREDG: "PROFILE_100G_4_NRZ_RS528_OPTICAL",
+    },
     # Wedge800 Accton BACT (Broadcom) and CACT (Cisco). Same optical profile
     # ids as the NextHop board, per accton/wedge800{b,c}act
     # *_port_profile_mapping.csv: /1 supports 23-25-38-39, /5 23-25-38.

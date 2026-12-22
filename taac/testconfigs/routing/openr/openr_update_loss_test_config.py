@@ -55,6 +55,7 @@ def create_openr_update_loss_test_config(
     test_port_channel_id: int = DEFAULT_TEST_PORT_CHANNEL_ID,
     helper_test_ipv4_cidr: str = DEFAULT_HELPER_TEST_IPV4_CIDR,
     dut_test_ipv4_cidr: str = DEFAULT_DUT_TEST_IPV4_CIDR,
+    scale_tester_remote_path: str = SCALE_TESTER_REMOTE_PATH,
 ) -> TestConfig:
     """Create the Open/R update-loss TestConfig with a test-scoped Po1911."""
     dut_name = dut_inventory.device_name
@@ -66,7 +67,7 @@ def create_openr_update_loss_test_config(
     isolation = create_openr_scale_isolation_task(
         hosts=[dut_name, helper_name],
         helper_hostname=helper_name,
-        scale_tester_remote_path=SCALE_TESTER_REMOTE_PATH,
+        scale_tester_remote_path=scale_tester_remote_path,
     )
     fixture_setup = create_openr_scale_link_fixture_task(
         action="setup",
@@ -118,7 +119,7 @@ def create_openr_update_loss_test_config(
                 helper_name=helper_name,
                 dut_inband_address=EB04_INBAND_ADDRESS,
                 dut_mgmt_addresses=[EB04_MGMT_ADDRESS, EB02_MGMT_ADDRESS],
-                scale_tester_remote_path=SCALE_TESTER_REMOTE_PATH,
+                scale_tester_remote_path=scale_tester_remote_path,
             )
         ],
     )

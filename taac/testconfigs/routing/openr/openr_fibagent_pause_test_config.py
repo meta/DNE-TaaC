@@ -39,13 +39,14 @@ def create_openr_fibagent_pause_test_config(
     updates_per_burst: int = 4,
     dut_inventory: PhysicalInventory = EB04_LAB_ASH6,
     helper_inventory: PhysicalInventory = EB02_LAB_ASH6,
+    scale_tester_remote_path: str = SCALE_TESTER_REMOTE_PATH,
 ) -> TestConfig:
     dut_name = dut_inventory.device_name
     helper_name = helper_inventory.device_name
     isolation = create_openr_scale_isolation_task(
         hosts=[dut_name, helper_name],
         helper_hostname=helper_name,
-        scale_tester_remote_path=SCALE_TESTER_REMOTE_PATH,
+        scale_tester_remote_path=scale_tester_remote_path,
     )
     return TestConfig(
         name=name,
@@ -82,7 +83,7 @@ def create_openr_fibagent_pause_test_config(
                 dut_mgmt_addresses=[EB04_MGMT_ADDRESS, EB02_MGMT_ADDRESS],
                 bursts=bursts,
                 updates_per_burst=updates_per_burst,
-                scale_tester_remote_path=SCALE_TESTER_REMOTE_PATH,
+                scale_tester_remote_path=scale_tester_remote_path,
             )
         ],
     )

@@ -14,13 +14,10 @@ backend rejects new session creation with 5xx errors.
 Consumed by:
   - `ixia_recovery_cli`            (Phase 1 standalone CLI)
   - `ixia.py::Ixia.connect`        (Phase 2 in-band recovery)
-  - `ixia_chassis_monitor`         (Phase 3 optional auto-remediate)
 
 Safety rails — enforced here so callers cannot bypass:
-  1. Cooldown            — refuse repeat attempts within N minutes (Scuba-backed).
+  1. Cooldown — refuse repeat attempts on this host within N minutes.
   2. Active-session guard — refuse soft-restart if other users have ACTIVE sessions.
-  3. Telemetry          — emit `recovery_attempt` Scuba event on every action
-                           (including refused / dry-run).
 """
 
 import json
@@ -35,20 +32,6 @@ import urllib3
 
 
 logger: logging.Logger = logging.getLogger(__name__)
-
-SCUBA_TABLE: str = "taac_ixia_monitor"
-RECOVERY_EVENT_TYPE: str = "recovery_attempt"
-DETECTED_502_EVENT_TYPE: str = "api_502_detected"
-# Fired by the in-band per-RPC wrapper / per-playbook gate the moment a 5xx is
-# caught from an IxNetwork RPC during test execution — BEFORE any recovery is
-# attempted. Distinct from `api_502_detected` (the out-of-band Chronos monitor
-# signal): different cadence, different denominator. One row per caught 5xx.
-INBAND_502_EVENT_TYPE: str = "inband_502_observed"
-
-# `source` values for `inband_502_observed.source`, distinguishing the per-RPC
-# wrapper from the between-playbook gate.
-SOURCE_INBAND_API_CALL: str = "inband_api_call"
-SOURCE_BETWEEN_PLAYBOOK_GATE: str = "between_playbook_gate"
 
 DEFAULT_POLL_TIMEOUT_SEC: int = 300
 DEFAULT_COOLDOWN_MINUTES: int = 30
@@ -372,49 +355,19 @@ def count_other_user_sessions(
 
 
 # ---------------------------------------------------------------------------
-# Cooldown (Scuba-backed)
+# Local cooldown
 # ---------------------------------------------------------------------------
 
 
 def is_in_cooldown(
     chassis_hostname: str,
     cooldown_minutes: int = DEFAULT_COOLDOWN_MINUTES,
-    scuba_query_fn: t.Callable[[str, int], float | None] | None = None,
 ) -> tuple[bool, float | None]:
-    """Returns `(in_cooldown, age_minutes_of_last_attempt_or_None)`.
-
-    `scuba_query_fn(chassis, lookback_minutes) -> last_attempt_age_minutes_or_None`
-    is injectable for tests. Default queries `taac_ixia_monitor` for the most
-    recent `recovery_attempt` event on `chassis`.
-    """
-    if scuba_query_fn is None:
-        scuba_query_fn = _default_scuba_query
-    try:
-        age = scuba_query_fn(chassis_hostname, cooldown_minutes)
-    except Exception as e:
-        logger.warning(f"Scuba cooldown query failed: {e!r}; assuming NOT in cooldown")
-        return False, None
+    """Return cooldown status and the age of the last local attempt in minutes."""
+    age = _read_local_attempt_age(chassis_hostname, cooldown_minutes)
     if age is None:
         return False, None
     return age < cooldown_minutes, age
-
-
-def _default_scuba_query(chassis: str, lookback_minutes: int) -> float | None:
-    """Default Scuba query for the most recent `recovery_attempt` event on chassis.
-
-    Returns age in minutes, or None if no event found in the lookback window.
-    Returns None on any error (caller treats as 'not in cooldown').
-    """
-    # Lazy import — keeps lib usable outside an fbcode runtime.
-    try:
-        from rfe.scubadata.scubadata_py3 import ScubaData  # noqa: F401
-    except ImportError:
-        return None
-    # We do not query Scuba directly here — that requires the scuba_cli RPC
-    # path and is too heavy for a hot lookup. Instead, we rely on a local
-    # state file written by `emit_recovery_attempt_scuba`. Tests inject their
-    # own scuba_query_fn.
-    return _read_local_attempt_age(chassis, lookback_minutes)
 
 
 _LOCAL_STATE_DIR: str = "/var/tmp/taac_ixia_recovery"
@@ -450,123 +403,6 @@ def _write_local_attempt(chassis: str) -> None:
             f.write(str(time.time()))
     except OSError as e:
         logger.warning(f"Could not write local cooldown state {path}: {e!r}")
-
-
-# ---------------------------------------------------------------------------
-# Telemetry
-# ---------------------------------------------------------------------------
-
-
-def emit_recovery_attempt_scuba(
-    chassis: str,
-    action: str,
-    success: bool,
-    duration_s: float,
-    triggered_by: str,
-    blocked_reason: str | None = None,
-    prior_502_count: int = 0,
-    restart_post_status: int | None = None,
-    restart_post_body_snippet: str | None = None,
-) -> None:
-    """Best-effort Scuba write to `taac_ixia_monitor` table.
-
-    Schema (in addition to chassis + event_type):
-      action          str   restart-ixnetwork | reboot-chassis | check | auto
-      success         int   1/0
-      duration_s      double
-      triggered_by    str   cli:<user> | phase2_inband | phase3_monitor
-      blocked_reason  str   cooldown | other_user_sessions | dry_run | ''
-      prior_502_count int   # of consecutive 502s observed before this attempt
-      restart_post_status      int  HTTP status the chassis returned for the
-                                    platform-restart POST (omitted when None —
-                                    e.g. refusals before the POST is issued)
-      restart_post_body_snippet str the chassis's own response body for that
-                                    POST (omitted when empty; capped at 512)
-
-    NOTE: this function does NOT write the cooldown timestamp. Cooldown is
-    bumped only by `restart_ixnetwork` immediately before the real POST so
-    that refusal paths (cooldown, dry_run, auth_failed, no_password) do not
-    extend the cooldown window — otherwise a chassis would be locked out
-    indefinitely once it hit cooldown the first time, because each retry's
-    refusal would rewrite the timestamp.
-    """
-    try:
-        from rfe.scubadata.scubadata_py3 import Sample, ScubaData
-
-        sample = Sample()
-        sample.addTimestamp(ScubaData.TIME_COLUMN, int(time.time()))
-        sample.addNormalValue("event_type", RECOVERY_EVENT_TYPE)
-        sample.addNormalValue("chassis", chassis)
-        sample.addNormalValue("action", action)
-        sample.addIntValue("success", 1 if success else 0)
-        sample.addDoubleValue("duration_s", float(duration_s))
-        sample.addNormalValue("triggered_by", triggered_by)
-        sample.addNormalValue("blocked_reason", blocked_reason or "")
-        sample.addIntValue("prior_502_count", int(prior_502_count))
-        if restart_post_status is not None:
-            sample.addIntValue("restart_post_status", int(restart_post_status))
-        if restart_post_body_snippet:
-            # Hard cap at 512 chars even if `_snippet()` didn't trim
-            # aggressively (e.g. a direct caller passing an un-snippeted
-            # body); Scuba column-size hygiene.
-            sample.addNormalValue(
-                "restart_post_body_snippet", restart_post_body_snippet[:512]
-            )
-        with ScubaData(SCUBA_TABLE) as scuba:
-            scuba.add_sample(sample)
-    except Exception as e:
-        logger.warning(f"Scuba emit failed (action={action}): {e!r}")
-
-
-def emit_inband_502_scuba(
-    chassis: str,
-    op_name: str,
-    http_status: int,
-    source: str,
-    session_id: int | None = None,
-    playbook_name: str | None = None,
-    testconfig_name: str | None = None,
-) -> None:
-    """Best-effort `inband_502_observed` Scuba write to `taac_ixia_monitor`.
-
-    Emitted by the per-RPC `@external_api` wrapper and the per-playbook
-    `ensure_ixia_alive` gate the moment a 5xx is caught from an IxNetwork
-    RPC during test execution — BEFORE any recovery is attempted. One row
-    per caught 5xx so the underlying 502 rate is queryable even when
-    recovery is cooldown-blocked (and so cannot be inferred from the
-    `recovery_attempt` denominator).
-
-    Columns (in addition to chassis + event_type):
-      op_name         str   RPC method that 5xx'd (`stop_protocols`,
-                            `ensure_alive`, ...)
-      http_status     int   502 / 504 / etc.
-      source          str   inband_api_call | between_playbook_gate
-                            (see SOURCE_* constants)
-      session_id      int   IxNetwork session id (omitted if not yet known)
-      playbook_name   str   currently-running playbook (omitted when not
-                            available)
-      testconfig_name str   TestConfig identifier
-    """
-    try:
-        from rfe.scubadata.scubadata_py3 import Sample, ScubaData
-
-        sample = Sample()
-        sample.addTimestamp(ScubaData.TIME_COLUMN, int(time.time()))
-        sample.addNormalValue("event_type", INBAND_502_EVENT_TYPE)
-        sample.addNormalValue("chassis", chassis)
-        sample.addNormalValue("op_name", op_name)
-        sample.addIntValue("http_status", int(http_status))
-        sample.addNormalValue("source", source)
-        if session_id is not None:
-            sample.addIntValue("session_id", int(session_id))
-        if playbook_name:
-            sample.addNormalValue("playbook_name", playbook_name)
-        if testconfig_name:
-            sample.addNormalValue("testconfig_name", testconfig_name)
-        with ScubaData(SCUBA_TABLE) as scuba:
-            scuba.add_sample(sample)
-    except Exception as e:
-        logger.warning(f"Scuba inband_502 emit failed (op={op_name}): {e!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -657,34 +493,15 @@ def _make_result(chassis: str) -> dict[str, t.Any]:
     }
 
 
-def _block_and_emit(
+def _blocked_result(
     out: dict[str, t.Any],
-    chassis: str,
     reason: str,
     t0: float,
-    triggered_by: str,
     success: bool = False,
 ) -> dict[str, t.Any]:
-    """Stamp `blocked_reason` + duration, emit Scuba, return `out`.
-
-    Single chokepoint so every refusal/dry-run/failure exit path emits
-    consistent telemetry (and the `out["success"]` returned to the caller
-    matches the `success` argument passed to Scuba).
-    """
     out["blocked_reason"] = reason
     out["success"] = success
     out["duration_s"] = time.time() - t0
-    details = out.get("details") or {}
-    emit_recovery_attempt_scuba(
-        chassis,
-        "restart-ixnetwork",
-        success,
-        out["duration_s"],
-        triggered_by,
-        blocked_reason=reason,
-        restart_post_status=details.get("restart_post_status"),
-        restart_post_body_snippet=details.get("restart_post_body_snippet"),
-    )
     return out
 
 
@@ -722,10 +539,7 @@ def _post_restart_and_wait(
     Returns `(app_id, restart_url, post_status, post_body, alive)`. Caller
     interprets None URL / non-2xx status / alive=False as failures.
 
-    `post_status` is `None` (not `0`) when no restart link was found and the
-    POST was never issued, so the `restart_link_not_found` refusal path emits
-    no `restart_post_status` Scuba column — keeping that column meaningful
-    (always an actual HTTP status the chassis returned for a real POST).
+    `post_status` is `None` when no restart link was found.
     """
     app_id, restart_url, _raw = _find_app_restart_link(host, hdrs, "ixnetworkweb")
     if not restart_url:
@@ -750,7 +564,7 @@ def restart_ixnetwork(
     cooldown_minutes: int = DEFAULT_COOLDOWN_MINUTES,
     max_active_other_user_sessions: int = 0,
     dry_run: bool = False,
-    triggered_by: str = "cli",
+    *,
     skip_cooldown_check: bool = False,
     skip_session_guard: bool = False,
 ) -> dict[str, t.Any]:
@@ -773,7 +587,7 @@ def restart_ixnetwork(
     )
     if in_cooldown:
         out["details"]["last_attempt_age_minutes"] = age
-        return _block_and_emit(out, chassis_hostname, "cooldown", t0, triggered_by)
+        return _blocked_result(out, "cooldown", t0)
 
     # ── Safety rail 2: active-session guard ───────────────────────────
     blocked, sessions, other = _check_session_guard(
@@ -789,26 +603,23 @@ def restart_ixnetwork(
     out["details"]["active_sessions"] = sessions
     out["details"]["other_user_session_count"] = other
     if blocked:
-        return _block_and_emit(
-            out, chassis_hostname, "other_user_sessions", t0, triggered_by
+        return _blocked_result(
+            out, "other_user_sessions", t0
         )
 
     # ── Dry-run short-circuit ─────────────────────────────────────────
-    # Treat dry-run as a successful refusal: caller sees success=True
-    # (the rehearsal completed without error) AND Scuba records success=1
-    # with blocked_reason="dry_run". Previously these were inconsistent.
     if dry_run:
         out["details"]["would_restart"] = True
-        return _block_and_emit(
-            out, chassis_hostname, "dry_run", t0, triggered_by, success=True
+        return _blocked_result(
+            out, "dry_run", t0, success=True
         )
 
     if pwd is None:
         # Keychain fetch failed AND caller did not provide a password.
         # Refuse cleanly rather than attempting auth with a default.
-        return _block_and_emit(out, chassis_hostname, "no_password", t0, triggered_by)
+        return _blocked_result(out, "no_password", t0)
     return _auth_post_finalize(
-        out, chassis_hostname, host, username, pwd, poll_timeout_sec, t0, triggered_by
+        out, chassis_hostname, host, username, pwd, poll_timeout_sec, t0
     )
 
 
@@ -820,7 +631,6 @@ def _auth_post_finalize(
     pwd: str,
     poll_timeout_sec: int,
     t0: float,
-    triggered_by: str,
 ) -> dict[str, t.Any]:
     """Auth + POST restart + poll + record outcome.
 
@@ -829,13 +639,9 @@ def _auth_post_finalize(
     """
     api_key = authenticate(host, username, pwd)
     if api_key is None:
-        return _block_and_emit(out, chassis_hostname, "auth_failed", t0, triggered_by)
+        return _blocked_result(out, "auth_failed", t0)
     hdrs, _ = auth_headers(api_key)
-    # Bump the cooldown timestamp HERE — past all safety rails, about to
-    # issue the real restart POST. Refusal paths (cooldown / dry_run /
-    # auth_failed / no_password / other_user_sessions) must NOT bump this
-    # because that would extend the cooldown window on each retry and lock
-    # the chassis out indefinitely. See `emit_recovery_attempt_scuba` note.
+    # Refusals and dry runs must not extend the cooldown.
     _write_local_attempt(chassis_hostname)
     app_id, restart_url, post_status, post_body, alive = _post_restart_and_wait(
         host, hdrs, poll_timeout_sec
@@ -846,33 +652,21 @@ def _auth_post_finalize(
     out["details"]["restart_post_body_snippet"] = _snippet(post_body)
     out["details"]["api_alive_after_restart"] = alive
     if not restart_url:
-        return _block_and_emit(
-            out, chassis_hostname, "restart_link_not_found", t0, triggered_by
+        return _blocked_result(
+            out, "restart_link_not_found", t0
         )
     if post_status not in (200, 202, 204):
-        return _block_and_emit(
+        return _blocked_result(
             out,
-            chassis_hostname,
             f"restart_post_status_{post_status}",
             t0,
-            triggered_by,
         )
     if not alive:
-        return _block_and_emit(
-            out, chassis_hostname, "api_did_not_recover", t0, triggered_by
+        return _blocked_result(
+            out, "api_did_not_recover", t0
         )
     out["success"] = True
     out["duration_s"] = time.time() - t0
-    emit_recovery_attempt_scuba(
-        chassis_hostname,
-        "restart-ixnetwork",
-        out["success"],
-        out["duration_s"],
-        triggered_by,
-        blocked_reason=out["blocked_reason"],
-        restart_post_status=out["details"].get("restart_post_status"),
-        restart_post_body_snippet=out["details"].get("restart_post_body_snippet"),
-    )
     return out
 
 

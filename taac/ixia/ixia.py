@@ -907,16 +907,6 @@ def require_traffic_item(func: t.Callable) -> t.Callable:
     return wrapper
 
 
-# `source` values emitted into `inband_502_observed` Scuba rows. Mirrored
-# from `recovery.SOURCE_INBAND_API_CALL` /
-# `SOURCE_BETWEEN_PLAYBOOK_GATE` so the per-RPC wrapper can use them without
-# a non-OSS import at module load. A unit test
-# (`test_ixia_inband_recovery.SourceConstantsTest`) pins these equal to the
-# canonical lib values so a rename on either side breaks the build instead
-# of silently splitting the Scuba dataset.
-_INBAND_SOURCE_API_CALL: str = "inband_api_call"
-_INBAND_SOURCE_BETWEEN_PLAYBOOK_GATE: str = "between_playbook_gate"
-
 # `DeviceGroup.Status` values in which IxNetwork accepts a property write. The
 # full enum is configured|error|mixed|notStarted|started|starting|stopping; only
 # these two mean "not running". `stopping` is deliberately excluded -- it is the
@@ -1039,19 +1029,15 @@ def external_api(func: t.Callable) -> t.Callable:
     """Marks a method that issues IxNetwork SDK RPCs to the chassis and routes
     it through the in-band 5xx recovery wrapper.
 
-    On a 502/503 from the wrapped call, the wrapper emits a Scuba
-    `inband_502_observed` row, invokes the already-tested-e2e recovery CLI
-    (`ixia._attempt_inband_recovery` → `recovery.restart_ixnetwork`),
-    and retries the RPC once if recovery succeeded. A 504 is emitted but
-    propagated without an application-wide restart: it proves that one
-    operation exceeded the gateway deadline, not that the global API is down.
+    On a 502/503, attempt in-band recovery and retry the RPC once on success.
+    An operation-scoped 504 propagates without an application-wide restart.
     The between-playbook health gate still restarts when `/api/v1/sessions`
     itself is unhealthy. On the healthy path the only overhead is one
     `try`/`except`; on the cooldown / refusal / failure path the original 5xx
     propagates.
 
     The recovery action's own cooldown (default 30 min, enforced inside
-    `restart_ixnetwork`) is the global rate limit — no per-RPC budget is
+    `restart_ixnetwork`) limits restarts on this host — no per-RPC budget is
     layered on top. If a retry hits a different error class (e.g. session
     was rebuilt by the restart and is now gone), it propagates honestly so
     the playbook records as FAILED rather than silently spinning.
@@ -1086,16 +1072,6 @@ def external_api(func: t.Callable) -> t.Callable:
                 # the run — see Devmate review of D109398929 V1).
                 if not self._is_recovery_eligible_5xx(exc):
                     raise
-                # Telemetry must never mask the original 5xx: a Scuba write
-                # failure here would otherwise replace the real operational
-                # error (e.g. the propagated 504) in the traceback.
-                try:
-                    self._emit_inband_502(op_name, exc, source=_INBAND_SOURCE_API_CALL)
-                except Exception:
-                    self.logger.exception(
-                        f"{_YELLOW}[IXIA]{_RESET} failed to emit inband_502 "
-                        f"telemetry for {op_name}"
-                    )
                 if self._extract_5xx_status(exc) == 504:
                     self.logger.warning(
                         f"{_YELLOW}[IXIA]{_RESET} {op_name} hit an "
@@ -1958,9 +1934,6 @@ class Ixia:
         self._ixia_recovery_attempts_remaining: int = (
             ixia_recovery.max_attempts if ixia_recovery else 1
         )
-        # Telemetry context populated by `ensure_ixia_alive` so per-RPC
-        # `inband_502_observed` rows can name the playbook / testconfig that
-        # was running when a 5xx fired. Optional — emitter tolerates None.
         self._current_playbook_name: t.Optional[str] = None
         self._current_testconfig_name: t.Optional[str] = None
         self._request_deadline_state = threading.local()
@@ -2356,8 +2329,7 @@ class Ixia:
         A tracer fault must never replace the REST result the caller is
         waiting on: on the success path it would turn a good call into a
         failed one, and on the failure path it would hide the real exception
-        behind the tracer's. Same discipline `_emit_inband_502` applies to
-        its Scuba write.
+        behind the tracer's.
         """
         try:
             write(span, outcome)
@@ -2936,42 +2908,12 @@ class Ixia:
             return self._attempt_inband_recovery_unfenced()
 
     def _extract_5xx_status(self, exc: BaseException) -> int:
-        """Best-effort numeric status for telemetry (defaults to 502)."""
+        """Best-effort numeric status for recovery (defaults to 502)."""
         msg = f"{type(exc).__name__}: {exc!s}"
         for tok in self._RECOVERY_TRIGGER_TOKENS:
             if tok in msg:
                 return int(tok)
         return 502
-
-    def _emit_inband_502(self, op_name: str, exc: BaseException, source: str) -> None:
-        """Best-effort `inband_502_observed` Scuba write.
-
-        Fires the moment a 5xx is caught — BEFORE recovery — so the
-        underlying rate is queryable even when recovery is cooldown-blocked
-        (and can't be inferred from the `recovery_attempt` denominator).
-        Silent under OSS / if the recovery lib is unavailable.
-        """
-        if TAAC_OSS:
-            return
-        try:
-            from taac.ixia.recovery import emit_inband_502_scuba
-        except ImportError:
-            return
-        try:
-            emit_inband_502_scuba(
-                chassis=str(self.primary_chassis_ip),
-                op_name=op_name,
-                http_status=self._extract_5xx_status(exc),
-                source=source,
-                session_id=self.session_id,
-                playbook_name=self._current_playbook_name,
-                testconfig_name=self._current_testconfig_name,
-            )
-        except Exception as e:
-            # Telemetry must never escalate to a test failure.
-            self.logger.warning(
-                f"{_YELLOW}[IXIA]{_RESET} emit_inband_502 failed: {e!r}"
-            )
 
     def ensure_ixia_alive(
         self,
@@ -2987,8 +2929,8 @@ class Ixia:
         playbooks (no in-flight RPC fires the per-RPC wrapper) and every
         subsequent playbook would inherit the dead session.
 
-        Intentionally minimal: no per-playbook recovery budget (the chassis-
-        wide 30-min cooldown inside `restart_ixnetwork` is the rate limit),
+        Intentionally minimal: no per-playbook recovery budget (the local
+        30-min cooldown inside `restart_ixnetwork` is the rate limit),
         no sticky "session rebuilt" flag (if the recovery rebuilt the session,
         the first RPC in this playbook will fail with a session-gone error
         which the runner records honestly — same outcome, no new state).
@@ -2997,11 +2939,7 @@ class Ixia:
         skipped: only the Jetty-wedge variants are recoverable by a soft
         restart.
         """
-        # Always refresh telemetry context, even when recovery is disabled.
-        # Assign unconditionally so callers can pass `None` to clear stale
-        # context between testconfigs (otherwise a prior playbook's name
-        # could bleed into later `inband_502_observed` rows — see Devmate
-        # review of D109398929 V1).
+        # Refresh REST trace context even when recovery is disabled.
         self._current_playbook_name = playbook_name
         self._current_testconfig_name = testconfig_name
         if TAAC_OSS or self.session_id is None:
@@ -3036,19 +2974,10 @@ class Ixia:
             # HEALTHY / AUTH_FAILED → not wedged. CHASSIS_DOWN / UNREACHABLE →
             # hardware/network issue, not fixable by a soft restart.
             return
-        http_status = health.get("sessions_endpoint", {}).get("status_code") or 502
         self.logger.warning(
             f"{_YELLOW}[IXIA]{_RESET} between-playbook gate detected {status} "
             f"on {self.primary_chassis_ip} before "
             f"{self._current_playbook_name!r} — firing recovery"
-        )
-        # Synthesize an exception just for the inband_502_observed emission.
-        # The Scuba schema wants an http_status; reuse `_emit_inband_502` for
-        # the single-source emission path.
-        self._emit_inband_502(
-            op_name="ensure_ixia_alive",
-            exc=Exception(f"HTTP {http_status}"),
-            source=_INBAND_SOURCE_BETWEEN_PLAYBOOK_GATE,
         )
         self._attempt_inband_recovery()
         # Outcome is intentionally not raised: if recovery rebuilt the
@@ -15308,7 +15237,7 @@ class Ixia:
         returned 200 within the poll window. Any exception inside the lib
         is logged and treated as a recovery failure.
         """
-        # OSS guard: recovery telemetry is internal-only (the surrounding
+        # OSS guard: recovery is internal-only (the surrounding
         # file is OSS-shared). Skip in OSS builds without even attempting
         # the import, matching the convention used by `fetch_ixia_credentials`
         # elsewhere in this module. See `.llms/skills/taac_oss_privacy_rules.md`.
@@ -15331,7 +15260,6 @@ class Ixia:
                 username=str(self.username),
                 password=self.password,
                 cooldown_minutes=int(cooldown),
-                triggered_by="phase2_inband",
             )
         except Exception as e:
             self.logger.warning(

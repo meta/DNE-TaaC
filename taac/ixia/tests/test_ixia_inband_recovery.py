@@ -3,15 +3,13 @@
 """Unit tests for the in-band IXIA 5xx auto-recovery wiring.
 
 Covers two seams:
-  1. `@external_api` decorator — emits an `inband_502_observed` Scuba row;
-     502/503 invoke `_attempt_inband_recovery` and retry once, while an
-     operation-scoped 504 propagates without an application-wide restart.
+  1. `@external_api` decorator — 502/503 invoke `_attempt_inband_recovery`
+     and retry once. An operation-scoped 504 propagates without a restart.
   2. `Ixia.ensure_ixia_alive` — between-playbook health gate; only fires
      recovery when health classifies as `API_DOWN_502` or `API_DOWN_OTHER`.
 
 The recovery module is lazy-imported inside the recovery methods, so most
-tests stub it through `sys.modules` to isolate the Ixia wiring from HTTP and
-telemetry behavior.
+tests stub it through `sys.modules` to isolate the Ixia wiring from HTTP.
 """
 
 import sys
@@ -42,7 +40,6 @@ def _make_fake_lib() -> types.ModuleType:
         "HealthStatus": _HealthStatus,
         "restart_ixnetwork": MagicMock(name="restart_ixnetwork"),
         "classify_health": MagicMock(name="classify_health"),
-        "emit_inband_502_scuba": MagicMock(name="emit_inband_502_scuba"),
     }
     for name, value in attrs.items():
         setattr(mod, name, value)
@@ -115,7 +112,6 @@ class ExternalApiDecoratorTest(_RecoveryTestBase):
         self.assertEqual(wrapped(ix, "a", k=1), "OK")
         fn.assert_called_once_with(ix, "a", k=1)
         self.lib.restart_ixnetwork.assert_not_called()
-        self.lib.emit_inband_502_scuba.assert_not_called()
 
     def test_non_5xx_is_reraised_without_recovery(self):
         ix = self._make_ixia()
@@ -124,7 +120,6 @@ class ExternalApiDecoratorTest(_RecoveryTestBase):
         with self.assertRaises(ValueError):
             wrapped(ix)
         self.lib.restart_ixnetwork.assert_not_called()
-        self.lib.emit_inband_502_scuba.assert_not_called()
 
     def test_disabled_recovery_means_5xx_passthrough(self):
         ix = self._make_ixia(enabled=False)
@@ -147,12 +142,9 @@ class ExternalApiDecoratorTest(_RecoveryTestBase):
         self.assertEqual(result, "OK-after-retry")
         self.assertEqual(fn.call_count, 2)
         self.lib.restart_ixnetwork.assert_called_once()
-        # Scuba row fired BEFORE recovery, with the right op_name + source.
-        self.lib.emit_inband_502_scuba.assert_called_once()
-        kw = self.lib.emit_inband_502_scuba.call_args.kwargs
-        self.assertEqual(kw["op_name"], "stop_protocols")
-        self.assertEqual(kw["source"], "inband_api_call")
-        self.assertEqual(kw["http_status"], 502)
+        self.assertEqual(
+            self.lib.restart_ixnetwork.call_args.kwargs["cooldown_minutes"], 30
+        )
 
     def test_502_recovery_refused_reraises_original(self):
         ix = self._make_ixia()
@@ -167,9 +159,7 @@ class ExternalApiDecoratorTest(_RecoveryTestBase):
             wrapped(ix)
         # Original 5xx propagates; only ONE attempt — no silent retry.
         self.assertEqual(fn.call_count, 1)
-        # Inband telemetry still fires (we want the underlying-502 rate
-        # even when recovery is budget-blocked).
-        self.lib.emit_inband_502_scuba.assert_called_once()
+        self.lib.restart_ixnetwork.assert_called_once()
 
     def test_operation_504_is_observed_without_restart(self):
         ix = self._make_ixia()
@@ -181,9 +171,6 @@ class ExternalApiDecoratorTest(_RecoveryTestBase):
 
         fn.assert_called_once_with(ix)
         self.lib.restart_ixnetwork.assert_not_called()
-        self.lib.emit_inband_502_scuba.assert_called_once()
-        kw = self.lib.emit_inband_502_scuba.call_args.kwargs
-        self.assertEqual(kw["http_status"], 504)
         self.assertIn("operation-scoped 504", ix.logger.warning.call_args.args[0])
 
     def test_retry_after_recovery_raises_session_gone_propagates(self):
@@ -252,7 +239,6 @@ class EnsureIxiaAliveTest(_RecoveryTestBase):
         self.lib.classify_health.return_value = {"status": _HealthStatus.HEALTHY}
         ix.ensure_ixia_alive(playbook_name="pb")
         self.lib.restart_ixnetwork.assert_not_called()
-        self.lib.emit_inband_502_scuba.assert_not_called()
 
     def test_api_down_502_fires_recovery(self):
         ix = self._make_ixia()
@@ -263,10 +249,6 @@ class EnsureIxiaAliveTest(_RecoveryTestBase):
         self.lib.restart_ixnetwork.return_value = {"success": True}
         ix.ensure_ixia_alive(playbook_name="route_storm")
         self.lib.restart_ixnetwork.assert_called_once()
-        # Inband telemetry fires with the gate's source.
-        kw = self.lib.emit_inband_502_scuba.call_args.kwargs
-        self.assertEqual(kw["source"], "between_playbook_gate")
-        self.assertEqual(kw["op_name"], "ensure_ixia_alive")
 
     def test_api_down_504_fires_recovery(self):
         ix = self._make_ixia()
@@ -279,8 +261,6 @@ class EnsureIxiaAliveTest(_RecoveryTestBase):
         ix.ensure_ixia_alive(playbook_name="route_storm")
 
         self.lib.restart_ixnetwork.assert_called_once()
-        kw = self.lib.emit_inband_502_scuba.call_args.kwargs
-        self.assertEqual(kw["http_status"], 504)
 
     def test_chassis_down_does_not_soft_restart(self):
         # CHASSIS_DOWN is a hardware issue — a Jetty restart won't fix it.
@@ -302,25 +282,6 @@ class EnsureIxiaAliveTest(_RecoveryTestBase):
         # Must not raise — the per-RPC wrapper is the last line of defense.
         ix.ensure_ixia_alive(playbook_name="pb")
         self.lib.restart_ixnetwork.assert_not_called()
-
-
-class SourceConstantsTest(unittest.TestCase):
-    """Pin the locally-mirrored Scuba `source` constants in `ixia.py`
-    equal to the canonical values in `recovery`. Rename on either
-    side breaks the build instead of silently splitting the Scuba dataset.
-    """
-
-    def test_inband_source_constants_match_lib(self):
-        from neteng.test_infra.dne.taac.ixia import ixia, recovery
-
-        self.assertEqual(
-            ixia._INBAND_SOURCE_API_CALL,
-            recovery.SOURCE_INBAND_API_CALL,
-        )
-        self.assertEqual(
-            ixia._INBAND_SOURCE_BETWEEN_PLAYBOOK_GATE,
-            recovery.SOURCE_BETWEEN_PLAYBOOK_GATE,
-        )
 
 
 class RetainedSessionPendingChangesTest(_RecoveryTestBase):

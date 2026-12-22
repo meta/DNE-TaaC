@@ -440,8 +440,7 @@ class IxiaTracer:
     main-thread operations, so the sequence counter, the file handle and the
     slice bookkeeping are all lock-guarded.
 
-    No method raises. A tracer defect must never turn a green test red, which
-    is the same discipline `Ixia._emit_inband_502` applies to its Scuba write.
+    A tracer failure must not change the test result.
     """
 
     def __init__(

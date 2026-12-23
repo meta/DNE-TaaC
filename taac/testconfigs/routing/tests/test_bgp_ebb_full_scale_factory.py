@@ -263,6 +263,170 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
             with self.subTest(config=config.name):
                 self.assertEqual("routing.qual", config.basset_pool)
 
+    def test_all_stage1_bindings_inherit_the_fy27_full_scale_default(self) -> None:
+        expected_names = {
+            f"NRQEB{number:03d}_STAGE1_FULL_SCALE_TEST_CONFIG_{variant}"
+            for number in range(6, 10)
+            for variant in ("UG", "NO_UG")
+        }
+        configs = {
+            name: getattr(cicd_ebb_int_tc, name)
+            for name in cicd_ebb_int_tc.__all__
+            if "_STAGE1_FULL_SCALE_" in name
+        }
+        self.assertEqual(expected_names, set(configs))
+        for name, config in configs.items():
+            with self.subTest(config=name):
+                session_counts = {
+                    value
+                    for path, value in _integer_leaves(
+                        json.loads(thrift_to_json(config))
+                    )
+                    if path[-1]
+                    in {
+                        "expected_established_sessions",
+                        "expected_established_session_count",
+                        "expected_in_scope_sessions",
+                    }
+                }
+                self.assertEqual({1880}, session_counts)
+                self.assertNotIn(
+                    "DEVICE_GROUP_BGP_MON", _enabled_device_group_names(config)
+                )
+                ibgp_endpoints = {
+                    port.endpoint
+                    for port in config.basic_port_configs or ()
+                    for group in port.device_group_configs or ()
+                    if group.enable and "IBGP" in (group.device_group_name or "")
+                }
+                self.assertEqual(2, len(ibgp_endpoints))
+
+    def test_nrqeb008_default_matches_the_explicit_fy27_contract(self) -> None:
+        scheduled = cicd_ebb_int_tc.NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG
+        expected = factory.create_bgp_ebb_full_scale_test_config(
+            NRQEB008_ASH6,
+            name=scheduled.name,
+            playbooks_selected=[
+                "bgp_ebb_route_storm_playbook",
+                "bgp_ebb_multipath_group_oscillation_playbook",
+                "bgp_ebb_igp_pnh_metric_oscillation_playbook",
+                "bgp_ebb_ebgp_session_oscillation_playbook",
+            ],
+            profile=BgpPlusPlusProfile.BGP_PLUS_PLUS_WITH_OPEN_R,
+            enable_update_group=True,
+            parent_networks=EBB_PARENT_NETWORKS_IXIA03,
+            next_hops=EBB_NEXT_HOPS_IXIA03,
+            scale=EBB_FY27_SCALE,
+            guard_openr_persistent_store=True,
+        )(netcastle_cli_args=["--no-force-ixia-port-ownership"])
+        self.assertEqual(thrift_to_json(expected), thrift_to_json(scheduled))
+
+    @staticmethod
+    def _configured_shard_peer_counts(
+        config: taac_types.TestConfig, base_pool: str
+    ) -> list[tuple[str, int | None]]:
+        groups = (
+            group
+            for port in config.basic_port_configs or ()
+            for group in port.device_group_configs or ()
+        )
+        bgp_groups = [
+            (group.multiplier, bgp)
+            for group in groups
+            for bgp in (group.v4_bgp_config, group.v6_bgp_config)
+            if bgp is not None
+        ]
+        rows = [
+            (scale.prefix_name, peers)
+            for peers, bgp in bgp_groups
+            for spec in bgp.route_scales or ()
+            for scale in (spec.v4_route_scale, spec.v6_route_scale)
+            if scale is not None
+        ]
+        rows.extend(
+            (prefix.prefix_pool_name, peers)
+            for peers, bgp in bgp_groups
+            for prefix in bgp.import_bgp_routes_params_list or ()
+        )
+        return [
+            (name, peers)
+            for name, peers in rows
+            if name is not None
+            and (name == base_pool or name.startswith(f"{base_pool}_SHARD_"))
+        ]
+
+    def test_nrqeb008_scheduled_keeps_full_route_storm_geometry_and_dwell(self) -> None:
+        config = cicd_ebb_int_tc.NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG
+        (storm,) = [
+            p
+            for p in config.playbooks or ()
+            if p.name == "bgp_ebb_route_storm_playbook"
+        ]
+        (payload,) = [
+            params
+            for stage in storm.stages or ()
+            for step in stage.steps
+            if (params := _json_params(step.step_params)).get("custom_step_name")
+            == "bgp_route_storm"
+        ]
+        self.assertEqual(1880, payload["expected_established_sessions"])
+        self.assertEqual(60, payload["cycles"])
+        self.assertEqual(
+            (30, 30), (payload["withdraw_seconds"], payload["advertise_seconds"])
+        )
+        self.assertEqual(1000, payload["routes_per_peer"])
+        self.assertEqual([0, 16, 33, 49, 66, 82, 99], payload["selected_peer_rows"])
+        self.assertEqual({"ipv4", "ipv6"}, set(payload["prefix_pool_names"]))
+        for base_pool in payload["prefix_pool_names"].values():
+            expected = [(base_pool, 15)] + [
+                (f"{base_pool}_SHARD_{index}", 15 if index == 2 else 14)
+                for index in range(2, 8)
+            ]
+            self.assertEqual(
+                expected, sorted(self._configured_shard_peer_counts(config, base_pool))
+            )
+        self.assertEqual(
+            NRQEB008_ASH6.ixia_ports[1][0], payload["ixia_interface_mimic_ibgp"]
+        )
+        self.assertEqual(120, payload["quiet_window_seconds"])
+
+    def test_nrqeb008_scheduled_has_standing_link_and_dut_owned_store_restoration(
+        self,
+    ) -> None:
+        config = cicd_ebb_int_tc.NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG
+        standing = [
+            (task.hostname, params["interface"], params["port_channel_id"])
+            for task in config.setup_tasks or ()
+            if (params := _json_params(task.params)).get("action")
+            == "verify_openr_standalone_link"
+        ]
+        self.assertEqual(
+            [
+                ("nrqeb008.ash6", "Ethernet3/1/1", 100308),
+                ("nrqeb009.ash6", "Ethernet3/1/1", 100308),
+            ],
+            standing,
+        )
+        teardown = list(config.teardown_tasks or ())
+        self.assertNotIn("nrqeb009.ash6", [task.hostname for task in teardown])
+        self.assertEqual("openr_route_action", teardown[0].task_name)
+        withdrawal = _json_params(teardown[0].params)
+        self.assertEqual(100, withdrawal["delete_count"])
+        self.assertIs(True, withdrawal["verify_withdrawal"])
+        (restore,) = [
+            params
+            for task in teardown
+            if (params := _json_params(task.params)).get("action")
+            == "routing_component_restore"
+        ]
+        self.assertIn(
+            ("/mnt/flash/openr_persistent_config_store.bin", "Openr"),
+            [
+                (entry.get("destination"), entry.get("stopped_writer_daemon"))
+                for entry in restore["file_restores"]
+            ],
+        )
+
     def test_stage1_default_migrates_only_nrqeb007_ug(self) -> None:
         migrated = "NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG"
         create = factory.create_bgp_ebb_full_scale_test_config
@@ -290,14 +454,11 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
         )
 
     def test_stage1_rollout_boundary_is_exactly_the_named_fy27_canaries(self) -> None:
-        """Stage 1 defaults to FY27 except the deferred EBB11 UG binding.
+        """Every Stage 1 binding uses FY27 without changing its Playbook list.
 
         FY27 drops the BGP monitor, splits the Tornado planes over two iBGP
         links, and forces the `ebb` BGP++ platform before the first Bgpcpp
-        enable; FY26 keeps the monitor on the spare lane and no platform task.
-        Asserting both directions over every Stage 1 binding, with each
-        binding's Playbook list pinned, is what keeps a later scale move from
-        carrying an unnamed node or a reordered case with it.
+        enable. The separate factory tests retain explicit FY26 compatibility.
         """
         expected_playbooks = {
             "NRQEB006_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG": [
@@ -346,7 +507,7 @@ class BgpEbbFullScaleFactoryTest(unittest.TestCase):
         }
 
         self.assertEqual(set(expected_playbooks), stage1_names)
-        self.assertLess(_FY27_CANARY_NAMES, stage1_names)
+        self.assertEqual(_FY27_CANARY_NAMES, stage1_names)
 
         for name in sorted(stage1_names):
             config = getattr(cicd_ebb_int_tc, name)
@@ -1451,6 +1612,7 @@ _FY27_CANARY_NAMES = frozenset(
         "NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
         "NRQEB007_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
         "NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
+        "NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
         "NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG",
         "NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
     }
@@ -3709,7 +3871,7 @@ class StandingOpenRFullScaleTest(unittest.TestCase):
         expected = {
             6: (7, "Ethernet3/1/1", 100306, 100, 100),
             7: (6, "Ethernet3/2/1", 100307, 100, 100),
-            8: (9, "Ethernet3/1/1", 100308, 63, 100),
+            8: (9, "Ethernet3/1/1", 100308, 100, 100),
             9: (8, "Ethernet3/2/1", 100309, 100, 100),
         }
         for n, (partner, interface, poc, ug, non_ug) in expected.items():
@@ -3781,7 +3943,10 @@ class StandingOpenRFullScaleTest(unittest.TestCase):
         ]
         self.assertEqual(inject.pop("action"), "inject")
         self.assertEqual(withdraw.pop("action"), "delete")
-        self.assertEqual(inject, withdraw)
+        expected_withdraw = dict(inject)
+        if config.name == "NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG":
+            expected_withdraw.update(delete_count=count, verify_withdrawal=True)
+        self.assertEqual(expected_withdraw, withdraw)
         self.assertEqual(count, inject["count"])
         self.assertEqual(dut, inject["hostname"])
         self.assertEqual(f"po{poc}", inject["local_link"]["ifName"])

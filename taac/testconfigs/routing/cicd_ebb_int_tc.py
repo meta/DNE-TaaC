@@ -1,5 +1,4 @@
 # (c) Meta Platforms, Inc. and affiliates. Confidential and proprietary.
-# pyre-unsafe
 """EBB CICD lifecycle bindings scheduled on the ``dne_routing`` conveyor.
 
 The lifecycle layout schedules full-scale coverage plus a first promotion-gating
@@ -24,7 +23,6 @@ from taac.abstractions.topologies.bounded_ecmp import (
     BOUNDED_ECMP_PARENT_NETWORKS_IXIA03,
 )
 from taac.abstractions.topologies.ebb_full_scale import (
-    EBB_FY26_SCALE,
     EBB_FY27_SCALE,
     EBB_NEXT_HOPS_IXIA03,
     EBB_PARENT_NETWORKS_IXIA03,
@@ -85,9 +83,7 @@ def _with_testbed_isolation_bypass(config: TestConfig) -> TestConfig:
 # Stage 1: retain only the reviewed Non-UG cases selected for daily execution.
 # Each config lists its playbooks inline so what a Conveyor node runs is
 # readable at the node, without resolving a shared constant. A rebalanced
-# Non-UG case can have its UG coverage on a different scheduled device. Every
-# Stage 1 defaults to EBB_FY27_SCALE. NRQEB008 UG remains explicitly FY26
-# while its EBB11 route-storm follow-up is deferred.
+# Non-UG case can have its UG coverage on a different scheduled device.
 # NRQEB006 carries all 1,880 FY27 peers on one ixia03 port CPU, whose IXIA
 # bgpd otherwise runs out of memory when every session re-establishes after a
 # BGP++ restart (T301466507), so both bindings enable compact route storage.
@@ -172,7 +168,6 @@ NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = _create_stage1_full_scale_test_co
 NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG = _create_stage1_full_scale_test_config(
     NRQEB008_ASH6,
     name="NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG",
-    scale=EBB_FY26_SCALE,
     playbooks_selected=[
         "bgp_ebb_route_storm_playbook",
         "bgp_ebb_multipath_group_oscillation_playbook",
@@ -183,7 +178,8 @@ NRQEB008_STAGE1_FULL_SCALE_TEST_CONFIG_UG = _create_stage1_full_scale_test_confi
     enable_update_group=True,
     parent_networks=EBB_PARENT_NETWORKS_IXIA03,
     next_hops=EBB_NEXT_HOPS_IXIA03,
-)
+    guard_openr_persistent_store=True,
+)(netcastle_cli_args=["--no-force-ixia-port-ownership"])
 
 # CONVEYOR: dne_routing / nrqeb009_stage1_node
 NRQEB009_STAGE1_FULL_SCALE_TEST_CONFIG_NO_UG = _create_stage1_full_scale_test_config(

@@ -1,5 +1,4 @@
 # (c) Meta Platforms, Inc. and affiliates. Confidential and proprietary.
-# pyre-unsafe
 """Factory for the EBB full-scale topology."""
 
 import ipaddress
@@ -2028,10 +2027,11 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
         topology_override: Optional already-authored topology for an ad-hoc
             lifecycle binding. The standard EBB topology remains the default.
         scale: Fleet profile the topology, port map, prefix windows, session
-            counts and playbook geometry are derived from. Every scheduled
-            binding uses ``EBB_FY26_SCALE``. Any other scale must use the
-            Open/R profile and name its playbooks, none of which may be one
-            still pinned to FY26 geometry.
+            counts and playbook geometry are derived from. Scheduled Stage 1
+            bindings inherit ``EBB_FY27_SCALE`` from their lifecycle wrapper.
+            This reusable factory keeps the FY26 default for ad-hoc and legacy
+            UG 2.7 compatibility. Any other scale must use the Open/R profile
+            and name its playbooks, none of which may still pin FY26 geometry.
         enable_daemon_restart_matrix: Run CICD-EBB-01 as the FibAgentBgp/BGP++
             restart matrix instead of the single BGP++ restart.
         precheck_convergence: Budget the startup-convergence precheck scores
@@ -2047,7 +2047,7 @@ def create_bgp_ebb_full_scale_test_config(  # noqa: C901
             whole peer population shares one IXIA port CPU that otherwise runs
             out of memory.
         guard_openr_persistent_store: Opt in to exact Open/R store restoration
-            for an ad hoc standalone run with a stopped Open/R baseline.
+            for a standalone run with a stopped Open/R baseline.
     """
     if setup_only and playbooks_selected is not None:
         raise ValueError("setup_only requires playbooks_selected=None")

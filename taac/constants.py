@@ -153,6 +153,8 @@ COOP_TMP_HEAL_FAILED_TEXT: str = "Setup could not fix it on"
 
 THFT_QUIET_BGP_BASELINE_TAG: str = "thft:quiet_bgp_baseline"
 THFT_QUIET_RECOVERY_STAGE_ID: str = "thft_quiet_recovery"
+THFT_QSFP_RESTART_PLAYBOOK: str = "npi_thft_004_thrift_stress_with_restart_qsfp_service"
+THFT_QSFP_RESTART_TIMES_KEY: str = "thft_qsfp_restart_times"
 TAAC_TEST_CONFIG_CONFIGERATOR_PATH: str = "neteng/taac/test_configs/{test_config_name}"
 
 

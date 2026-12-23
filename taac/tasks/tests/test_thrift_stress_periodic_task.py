@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # pyre-unsafe
 import asyncio
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -137,6 +138,84 @@ class ThriftStressPeriodicTaskTest(TestCase):
             hostname="gtsw001.l1001.c085.ash6",
             logger=self.logger,
         )
+
+    async def test_restart_skips_one_empty_cycle_and_recovers_after_steady_deadline(
+        self,
+    ) -> None:
+        restart = time.monotonic() - 61
+        shared_data = {"thft_qsfp_restart_times": (restart,)}
+        task = ThriftStressPeriodicTask(logger=self.logger, shared_data=shared_data)
+        driver = _make_fboss_driver(
+            extra_apis=[
+                "async_get_lldp_neighbors",
+                "async_do_rapid_interface_flaps",
+                "async_get_all_interfaces_operational_status",
+            ]
+        )
+        driver.async_get_lldp_neighbors.side_effect = [
+            {},
+            {},
+            {"eth1/3/1": MagicMock(remote_device_name="fsw001")},
+        ]
+        driver.async_get_all_interfaces_operational_status.return_value = {
+            "eth1/3/1": True
+        }
+        params = {
+            "hostname": "test-switch",
+            "calls": [c.to_dict() for c in fboss_qsfp_flaps_only([], total_flaps=1)],
+            "resolve_flap_interfaces_from_lldp": True,
+        }
+        with (
+            patch(
+                f"{PERIODIC_TASKS_PATH}.async_get_device_driver", return_value=driver
+            ),
+            patch(f"{PERIODIC_TASKS_PATH}.asyncio.sleep", AsyncMock()),
+        ):
+            await task.run(params)
+            self.assertEqual(driver.async_do_rapid_interface_flaps.await_count, 0)
+            await task.run(params)
+            result = await task.run_final_check()
+        driver.async_do_rapid_interface_flaps.assert_awaited_once()
+        assert result is not None
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS)
+        self.assertIn("1 flap cycle skipped", result.message)
+
+    async def test_each_restart_needs_a_successful_flap(self) -> None:
+        shared_data = {
+            "thft_qsfp_restart_times": (time.monotonic() - 100, time.monotonic() - 5)
+        }
+        task = ThriftStressPeriodicTask(logger=self.logger, shared_data=shared_data)
+        result = await task.run_final_check()
+        assert result is not None
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("2 QSFP restart", result.message)
+
+    async def test_restart_grace_is_bounded_from_restart_completion(self) -> None:
+        restart = time.monotonic() - 121
+        task = ThriftStressPeriodicTask(
+            logger=self.logger, shared_data={"thft_qsfp_restart_times": (restart,)}
+        )
+        driver = _make_fboss_driver(
+            extra_apis=["async_get_lldp_neighbors", "async_do_rapid_interface_flaps"]
+        )
+        driver.async_get_lldp_neighbors.return_value = {
+            "eth1/3/1": MagicMock(remote_device_name="fsw001")
+        }
+        with patch(
+            f"{PERIODIC_TASKS_PATH}.async_get_device_driver", return_value=driver
+        ):
+            with self.assertRaisesRegex(TimeoutError, "within 120.0s"):
+                await task.run(
+                    {
+                        "hostname": "test-switch",
+                        "calls": [
+                            c.to_dict()
+                            for c in fboss_qsfp_flaps_only([], total_flaps=1)
+                        ],
+                        "resolve_flap_interfaces_from_lldp": True,
+                    }
+                )
+        driver.async_do_rapid_interface_flaps.assert_not_awaited()
 
     # ---- New calls-shape path --------------------------------------------
 

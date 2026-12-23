@@ -9,7 +9,11 @@ import typing as t
 from datetime import datetime
 
 from neteng.fboss.fboss.types import FbossBaseError
-from taac.constants import PeriodicCheckResult
+from taac.constants import (
+    PeriodicCheckResult,
+    THFT_QSFP_RESTART_TIMES_KEY,
+)
+from taac.driver.abstract_switch import AbstractSwitch
 from taac.tasks.base_task import PeriodicTask
 from taac.tasks.thrift_stress_payloads import (
     READ_ONLY_FBOSS_APIS,
@@ -2748,6 +2752,93 @@ class ThriftStressPeriodicTask(PeriodicTask):
             for api in apis
         ]
 
+    _QSFP_RECOVERY_GRACE_S: t.ClassVar[float] = 120.0
+    _SKIPPED_FLAPS_KEY: t.ClassVar[str] = "thft_qsfp_skipped_flaps"
+    _RECOVERED_RESTARTS_KEY: t.ClassVar[str] = "thft_qsfp_recovered_restarts"
+
+    def _pending_qsfp_restart(self) -> float | None:
+        data = self._shared_data
+        if data is not None and (restarts := data.get(THFT_QSFP_RESTART_TIMES_KEY)):
+            latest = restarts[-1]
+            if latest not in data.get(self._RECOVERED_RESTARTS_KEY, ()):
+                return latest
+        return None
+
+    def _skip_recovery_flap(self, restart: float | None, hostname: str) -> bool:
+        data = self._shared_data
+        if restart is None or data is None:
+            return False
+        skipped = data.get(self._SKIPPED_FLAPS_KEY, ())
+        if restart in skipped:
+            return False
+        data[self._SKIPPED_FLAPS_KEY] = (*skipped, restart)
+        self.logger.warning(
+            f"Skipped one flap cycle on {hostname} while LLDP recovers after QSFP restart"
+        )
+        return True
+
+    async def _read_flap_interfaces(
+        self, driver: AbstractSwitch, hostname: str
+    ) -> list[str]:
+        try:
+            neighbors = await driver.async_get_lldp_neighbors()
+        except (TransportError, FbossBaseError) as error:
+            if isinstance(error, FbossBaseError) and not error.message.endswith(
+                "switch is still initializing or is exiting and is not fully configured yet"
+            ):
+                raise
+            self.logger.warning(
+                f"thrift_stress: LLDP unavailable on {hostname}: {error}"
+            )
+            return []
+        return sorted(
+            interface
+            for interface, neighbor in neighbors.items()
+            if "ixia" not in str(getattr(neighbor, "remote_device_name", "")).lower()
+        )
+
+    async def _discover_flap_interfaces(
+        self, driver: AbstractSwitch, hostname: str, steady_timeout_s: float
+    ) -> tuple[list[str], float | None]:
+        loop = asyncio.get_running_loop()
+        steady_deadline = loop.time() + steady_timeout_s
+        while True:
+            restart = self._pending_qsfp_restart()
+            deadline = (
+                restart + self._QSFP_RECOVERY_GRACE_S
+                if restart is not None
+                else steady_deadline
+            )
+            try:
+                async with asyncio.timeout_at(deadline):
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    interfaces = await self._read_flap_interfaces(driver, hostname)
+                    if restart != self._pending_qsfp_restart():
+                        continue
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    if interfaces:
+                        return interfaces, restart
+                    if self._skip_recovery_flap(restart, hostname):
+                        return [], None
+                    self.logger.warning(
+                        f"thrift_stress: {hostname} has no non-IXIA LLDP interfaces; retrying in 5s"
+                    )
+                    await asyncio.sleep(5)
+            except TimeoutError as error:
+                if restart != self._pending_qsfp_restart():
+                    continue
+                budget = (
+                    self._QSFP_RECOVERY_GRACE_S
+                    if restart is not None
+                    else steady_timeout_s
+                )
+                raise TimeoutError(
+                    f"thrift_stress: non-IXIA LLDP interface discovery on {hostname} "
+                    f"did not recover within {budget}s"
+                ) from error
+
     async def run(self, params: t.Dict[str, t.Any]) -> None:
         """Fire one burst of concurrent thrift calls.
 
@@ -2782,46 +2873,14 @@ class ThriftStressPeriodicTask(PeriodicTask):
         burst_timeout_s: float = float(
             params.get("burst_timeout_s", self.DEFAULT_BURST_TIMEOUT_S)
         )
-        flap_interfaces: t.List[str] = []
+        flap_interfaces: list[str] = []
+        restart: float | None = None
         if params.get("resolve_flap_interfaces_from_lldp", False):
-            try:
-                async with asyncio.timeout(burst_timeout_s):
-                    while True:
-                        try:
-                            lldp_neighbors = await driver.async_get_lldp_neighbors()
-                        except (TransportError, FbossBaseError) as error:
-                            if isinstance(
-                                error, FbossBaseError
-                            ) and not error.message.endswith(
-                                "switch is still initializing or is exiting and is not fully configured yet"
-                            ):
-                                raise
-                            self.logger.warning(
-                                f"thrift_stress: LLDP unavailable on {hostname}: "
-                                f"{error}; retrying in 5s within {burst_timeout_s}s"
-                            )
-                            await asyncio.sleep(5)
-                            continue
-                        flap_interfaces = sorted(
-                            interface
-                            for interface, neighbor in lldp_neighbors.items()
-                            if "ixia"
-                            not in str(
-                                getattr(neighbor, "remote_device_name", "")
-                            ).lower()
-                        )
-                        if flap_interfaces:
-                            break
-                        self.logger.warning(
-                            f"thrift_stress: {hostname} has no non-IXIA LLDP "
-                            f"interfaces yet; retrying in 5s within {burst_timeout_s}s"
-                        )
-                        await asyncio.sleep(5)
-            except TimeoutError as error:
-                raise TimeoutError(
-                    f"thrift_stress: non-IXIA LLDP interface discovery on {hostname} "
-                    f"did not recover within {burst_timeout_s}s"
-                ) from error
+            flap_interfaces, restart = await self._discover_flap_interfaces(
+                driver, hostname, burst_timeout_s
+            )
+            if not flap_interfaces:
+                return
             self.logger.info(
                 f"thrift_stress: dynamically selected {len(flap_interfaces)} "
                 f"non-IXIA LLDP interfaces for this flap cycle: {flap_interfaces}"
@@ -2902,6 +2961,15 @@ class ThriftStressPeriodicTask(PeriodicTask):
 
         success = sum(1 for r in results if not isinstance(r, BaseException))
         failures = len(results) - success
+        data = self._shared_data
+        if (
+            restart is not None
+            and data is not None
+            and failures == 0
+            and "async_do_rapid_interface_flaps" not in skipped
+        ):
+            recovered = data.get(self._RECOVERED_RESTARTS_KEY, ())
+            data[self._RECOVERED_RESTARTS_KEY] = (*recovered, restart)
         self.add_data(
             {
                 "hostname": hostname,
@@ -2926,6 +2994,24 @@ class ThriftStressPeriodicTask(PeriodicTask):
         records the union of interfaces it actually flapped and fails when any
         of those interfaces is not operational after the final stability stage.
         """
+        data = self._shared_data
+        skipped_flaps = 0
+        if data is not None:
+            restarts = data.get(THFT_QSFP_RESTART_TIMES_KEY, ())
+            recovered = data.get(self._RECOVERED_RESTARTS_KEY, ())
+            skipped_flaps = len(data.get(self._SKIPPED_FLAPS_KEY, ()))
+            missing = len(set(restarts) - set(recovered))
+            if missing:
+                name = self.NAME
+                assert name is not None
+                return PeriodicCheckResult(
+                    name=name,
+                    status=hc_types.HealthCheckStatus.FAIL,
+                    message=(
+                        f"No successful flap after {missing} QSFP restart(s); "
+                        f"{skipped_flaps} flap cycle skipped during restart recovery"
+                    ),
+                )
         if not self._data:
             return PeriodicCheckResult(
                 # pyrefly: ignore [bad-argument-type]
@@ -2953,6 +3039,11 @@ class ThriftStressPeriodicTask(PeriodicTask):
             f"{failures} exceptions, {timed_out} timed-out calls, "
             f"avg burst {avg_elapsed:.1f}s"
         )
+
+        if skipped_flaps:
+            message += (
+                f"; {skipped_flaps} flap cycle skipped during QSFP restart recovery"
+            )
 
         flap_interfaces = sorted(
             {

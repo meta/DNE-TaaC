@@ -7,6 +7,7 @@ import threading
 import time
 import typing as t
 
+from taac.constants import THFT_QSFP_RESTART_TIMES_KEY
 from taac.ixia.taac_ixia import (
     TaacIxia as Ixia,
 )  # OSS ship-rewrite probe
@@ -176,6 +177,16 @@ class PeriodicTaskExecutor:
 
     def has_error(self) -> bool:
         return any(worker.has_error.value for worker in self.periodic_task_workers)
+
+    def record_qsfp_restart(self) -> None:
+        """Signal a completed foreground restart to the Case 004 flap worker."""
+        for worker in self.periodic_task_workers:
+            if worker.periodic_task.name == "qsfp_flap_check":
+                restarts = worker.shared_data.get(THFT_QSFP_RESTART_TIMES_KEY, ())
+                worker.shared_data[THFT_QSFP_RESTART_TIMES_KEY] = (
+                    *restarts,
+                    time.monotonic(),
+                )
 
     async def teardown(
         self,

@@ -33,6 +33,7 @@ from taac.constants import (
     TestCaseFailure,
     TestDevice,
     TestTopology,
+    THFT_QSFP_RESTART_PLAYBOOK,
     THFT_QUIET_BGP_BASELINE_TAG,
     THFT_QUIET_RECOVERY_STAGE_ID,
 )
@@ -3599,6 +3600,17 @@ class TaacRunner:
             )(step._run)
             async with self.run_monitor.step(f"{step_label} | {device_name}"):
                 await retryable_run(step._input, step._step_params)
+                restart = step._input
+                executor = self.test_case_periodic_task_executor
+                if (
+                    executor is not None
+                    and self._current_playbook.name == THFT_QSFP_RESTART_PLAYBOOK
+                    and isinstance(restart, taac_types.ServiceInterruptionInput)
+                    and restart.name == taac_types.Service.QSFP_SERVICE
+                    and restart.trigger
+                    == taac_types.ServiceInterruptionTrigger.SYSTEMCTL_RESTART
+                ):
+                    executor.record_qsfp_restart()
         _step_elapsed = time.time() - _step_start
         self.logger.info(
             f"\033[32m    ✓ {step_label}\033[0m \033[2m({_step_elapsed:.0f}s)\033[0m"

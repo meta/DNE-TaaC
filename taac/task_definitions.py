@@ -31,6 +31,19 @@ from taac.test_as_a_config import types as taac_types
 from taac.test_as_a_config.types import Params, PeriodicTask, Task
 
 
+def create_bound_fixture_task(
+    hostname: str, action: t.Literal["prepare", "finish"]
+) -> Task:
+    """Declare a fixture phase that requires an explicit runner binding."""
+    if not hostname or action not in ("prepare", "finish"):
+        raise ValueError("Expected a fixture host and lifecycle phase")
+    return Task(
+        task_name="bound_fixture",
+        hostname=hostname,
+        params=Params(json_params=json.dumps({"action": action})),
+    )
+
+
 def create_openr_fib_programming_task(
     dut_name: str,
     action: t.Literal["enable", "disable"],

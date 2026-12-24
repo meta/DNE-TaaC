@@ -156,6 +156,7 @@ from taac.tasks.all import (
 )
 from taac.tasks.base_task import BaseTask
 from taac.tasks.bgp_tcpdump_task import BgpTcpdumpTask
+from taac.tasks.bound_fixture_task import BoundFixtureTask
 from taac.tasks.configure_bgpcpp_startup_task import (
     ConfigureBgpcppStartupTask,
 )
@@ -205,6 +206,7 @@ from taac.tasks.verify_best_path_changes_task import (
 
 TASK_REGISTRY: t.List[t.Type[BaseTask]] = [
     AristaDaemonControlTask,
+    BoundFixtureTask,
     VerifyBgpcppStackTask,
     AssertThriftRateLimitEnabledTask,
     BgpTcpdumpTask,

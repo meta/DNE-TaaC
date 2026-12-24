@@ -279,6 +279,13 @@ def create_hatch_chaos_soak_playbook(
     )
 
 
+def create_stages_playbook(
+    *, name: str, description: str, stages: list[Stage]
+) -> Playbook:
+    """Wrap caller-supplied stages without adding traffic or health checks."""
+    return Playbook(name=name, description=description, stages=stages)
+
+
 def create_access_policy_playbook(
     *,
     name: str,

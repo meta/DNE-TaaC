@@ -4977,6 +4977,8 @@ def create_steps_stage(
     concurrent_steps: list[ConcurrentStep] | None = None,
     description: str | None = None,
     stage_id: str | None = None,
+    *,
+    terminate_on_step_failure: bool = False,
 ) -> Stage:
     """
     Generic Stage factory wrapping a caller-supplied list of pre-built Steps.
@@ -4988,6 +4990,7 @@ def create_steps_stage(
     Either `steps` (sequential) or `concurrent_steps` (a list of
     ConcurrentStep objects) must be provided, but not both.
 
+    Set ``terminate_on_step_failure`` to stop the stage on a failed step.
     When ``stage_id`` is omitted a human-readable ID is derived
     automatically from the step names (e.g.
     ``"service_interruption__service_convergence"``).
@@ -5014,6 +5017,8 @@ def create_steps_stage(
         kwargs["concurrent"] = concurrent
     if description is not None:
         kwargs["description"] = description
+    if terminate_on_step_failure:
+        kwargs["terminate_on_step_failure"] = True
     return Stage(**kwargs)
 
 

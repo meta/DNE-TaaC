@@ -375,7 +375,7 @@ BANDWIDTH_KEY: str = "bandwidth"
 # Cisco RELATED CONSTANTS #
 ################################
 
-DUMMY_CISCO_HOSTNAME: str = "msw1af.01.fml1"
+DUMMY_CISCO_HOSTNAME: str = "msw1af.01.zzz1"
 
 CISCO_INTF_PROPERTIES: str = "Cisco-IOS-XR-ifmgr-oper:interface-properties"
 CISCO_INTF_STATS: str = "Cisco-IOS-XR-infra-statsd-oper:infra-statistics"

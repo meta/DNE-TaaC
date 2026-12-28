@@ -8,6 +8,7 @@ convergence on multi-DUT topologies.
 """
 
 import json
+import re
 import typing as t
 from dataclasses import dataclass
 
@@ -34,7 +35,7 @@ from taac.playbooks.playbook_definitions import (
 from taac.stages.stage_definitions import create_steps_stage
 from taac.steps.step_definitions import (
     create_drain_undrain_step,
-    create_fpf_set_interface_admin_step,
+    create_interface_flap_step,
     create_longevity_step,
     create_port_speed_validation_step as get_validation_step,
     create_register_speed_flip_patcher_step,
@@ -42,6 +43,7 @@ from taac.steps.step_definitions import (
     create_service_convergence_step,
     create_service_interruption_step,
     create_system_reboot_step,
+    create_verify_port_operational_state_step,
 )
 from taac.task_definitions import (
     create_configure_parallel_bgp_peers_task,
@@ -318,145 +320,243 @@ def _circuit_endpoints(circuits: t.List[Circuit]) -> t.Dict[str, t.List[str]]:
     return endpoints
 
 
-def build_speed_flip_subsume_churn_playbook(
-    playbook_name: str,
+def _churn_cage_ports(
     circuit_info: t.List[Circuit],
-    baseline_speed_gbps: int = 400,
-    target_speed_gbps: int = 800,
-    churn_iterations: int = 1,
-) -> Playbook:
-    """SPD_041: multi-patcher 400G<->800G subsume churn on 51T.
+) -> t.Tuple[str, str, t.Dict[str, t.List[str]]]:
+    """Split the SPD_041 circuits into (dut, peer, {switch: [A, B, C, D, E, F]}).
 
-    ``circuit_info`` must contain exactly 6 circuits = 3 dual cages x 2 subports.
-    Per cage, subport ``/1`` is the primary (-> target_speed_gbps, subsumes its
-    mate) and ``/5`` is the subsumable subport. Cages are ordered by a_end cage
-    base -> the spec's A-F: A=cage_1 /1, B=cage_1 /5, C=cage_2 /1, D=cage_2 /5,
-    E=cage_3 /1, F=cage_3 /5. Both a_end (DUT) and z_end (peer) ends flip.
-
-    Two named patchers overlap on C,D,E,F:
-    - churn_patcher_1 = all 3 cages (A-F)
-    - churn_patcher_2 = cages 2 & 3 (C,D,E,F)
-
-    Sequence (each register/unregister step warmboots the agent):
-      0. Precheck: assert all 6 circuits (both ends) at baseline_speed_gbps (400G).
-      1. Register churn_patcher_1 (A-F -> 800G). B,D up initially, subsumed by the
-         flip. Validate primaries at 800G.
-      2. Force F (cage_3 /5) admin-down on the DUT, then register churn_patcher_2
-         (C,D,E,F -> 800G). Validate primaries at 800G.
-      3. Churn x churn_iterations: remove p1, remove p2, reapply p1, reapply p2,
-         remove p2 (each +warmboot, each followed by a primary-speed validation).
-
-    Asserts: exactly 6 circuits; exactly 3 distinct a_end cages; exactly 3
-    distinct z_end cages. The all-at-400G check is enforced at runtime (step 0).
-
-    NOTE (review): create_fpf_set_interface_admin_step downs F on the DUT (a_end)
-    only; the z_end side of F is not admin-downed by this builder.
+    The cages keep the order of ``circuit_info``: cage 1 = A (/1) + B (/5),
+    cage 2 = C + D, cage 3 = E + F. Raises ValueError unless there are exactly
+    3 dual cages per switch, each with a /1 and a /5 cabled to one peer cage.
     """
     if len(circuit_info) != 6:
         raise ValueError(
             f"SPD_041 subsume churn requires exactly 6 circuits "
             f"(3 dual cages x 2 subports); got {len(circuit_info)}."
         )
-    a_cages = {_cage_base(c.a_end_interface_name) for c in circuit_info}
-    z_cages = {_cage_base(c.z_end_interface_name) for c in circuit_info}
-    if len(a_cages) != 3:
+    duts = {c.a_end_device_name for c in circuit_info}
+    peers = {c.z_end_device_name for c in circuit_info}
+    if len(duts) != 1 or len(peers) != 1 or duts == peers:
         raise ValueError(
-            f"SPD_041 requires exactly 3 a_end cages; got {len(a_cages)}: "
-            f"{sorted(a_cages)}."
+            f"SPD_041 needs one DUT and one peer switch; got a_end {sorted(duts)}, "
+            f"z_end {sorted(peers)}."
         )
-    if len(z_cages) != 3:
-        raise ValueError(
-            f"SPD_041 requires exactly 3 z_end cages; got {len(z_cages)}: "
-            f"{sorted(z_cages)}."
-        )
-
-    patcher1_name = "churn_patcher_1"
-    patcher2_name = "churn_patcher_2"
-
-    # Order cages deterministically by a_end cage base -> cage_1, cage_2, cage_3.
-    cages_by_base: t.Dict[str, t.List[Circuit]] = {}
+    cages: t.Dict[str, t.Dict[str, Circuit]] = {}
     for circuit in circuit_info:
-        cages_by_base.setdefault(_cage_base(circuit.a_end_interface_name), []).append(
-            circuit
+        subport = _subport(circuit.a_end_interface_name)
+        if subport not in ("1", "5") or _subport(circuit.z_end_interface_name) != (
+            subport
+        ):
+            raise ValueError(
+                f"SPD_041 circuits must pair /1 with /1 and /5 with /5: {circuit}"
+            )
+        cage = cages.setdefault(_cage_base(circuit.a_end_interface_name), {})
+        if subport in cage:
+            raise ValueError(f"SPD_041 circuit listed twice: {circuit}")
+        cage[subport] = circuit
+    if len(cages) != 3 or any(len(cage) != 2 for cage in cages.values()):
+        raise ValueError(
+            f"SPD_041 requires exactly 3 a_end cages with /1 and /5 each; got "
+            f"{sorted(cages)}."
         )
-    ordered_cages = [cages_by_base[base] for base in sorted(cages_by_base)]
-
-    patcher1_circuits = circuit_info  # A-F
-    patcher2_circuits = ordered_cages[1] + ordered_cages[2]  # cages 2 & 3
-    primary_circuits = [
-        c for c in circuit_info if _subport(c.a_end_interface_name) == "1"
+    z_cages = [
+        {_cage_base(c.z_end_interface_name) for c in cage.values()}
+        for cage in cages.values()
     ]
-    # F = subsumable (/5) subport of cage_3, DUT (a_end) side.
-    f_circuit = next(
-        c for c in ordered_cages[2] if _subport(c.a_end_interface_name) == "5"
-    )
-
-    primary_hc = _speed_flip_hc_params(
-        _circuit_endpoints(primary_circuits), target_speed_gbps
-    )
-
-    def _patcher_step(
-        patcher_name: str, circuits: t.List[Circuit], register: bool
-    ) -> Stage:
-        # target_port_cage_count = number of a_end cages this patcher covers, so
-        # the runtime cage gate passes for this intentionally-3/2-cage test.
-        cage_count = len({_cage_base(c.a_end_interface_name) for c in circuits})
-        return create_steps_stage(
-            steps=[
-                create_register_speed_flip_patcher_step(
-                    register_patcher=register,
-                    port_state_change=False,  # B,D up initially; F handled below
-                    patcher_name=patcher_name,
-                    endpoints=_circuit_endpoints(circuits),
-                    speed_in_gbps=target_speed_gbps,
-                    target_port_cage_count=cage_count,
-                ),
-                get_validation_step(primary_hc),
-            ]
+    if any(len(z) != 1 for z in z_cages) or len(set().union(*z_cages)) != 3:
+        raise ValueError(
+            "SPD_041 requires each a_end cage cabled to one z_end cage, 3 z_end "
+            "cages in total."
         )
+    (dut,), (peer,) = duts, peers
+    ports: t.Dict[str, t.List[str]] = {dut: [], peer: []}
+    for cage in cages.values():
+        for subport in ("1", "5"):
+            ports[dut].append(cage[subport].a_end_interface_name)
+            ports[peer].append(cage[subport].z_end_interface_name)
+    return dut, peer, ports
 
-    stages: t.List[Stage] = []
 
-    # 0. Precheck: all 6 circuits (both ends) at baseline (400G).
-    stages.append(
-        create_steps_stage(
-            steps=[
-                get_validation_step(
-                    _speed_flip_hc_params(
-                        _circuit_endpoints(circuit_info), baseline_speed_gbps
+def _churn_patcher_names(playbook_name: str) -> t.Tuple[str, str]:
+    """Names of the two SPD_041 patchers (cages 1-3, cages 2-3)."""
+    prefix = _churn_patcher_prefix(playbook_name)
+    return f"{prefix}p1_cages_1_2_3_800g", f"{prefix}p2_cages_2_3_800g"
+
+
+def _churn_patcher_prefix(playbook_name: str) -> str:
+    """Prefix of every patcher a SPD_041 playbook registers (for teardown)."""
+    return f"{playbook_name.lower()}_"
+
+
+def _churn_state_stage(
+    ports: t.Dict[str, t.List[str]],
+    cage_speeds: t.Tuple[int, int, int],
+    f_down: bool,
+    target_speed_gbps: int,
+) -> Stage:
+    """Check all six SPD_041 links on both switches.
+
+    A cage at ``target_speed_gbps`` (800G) has its /1 up at that speed and its
+    /5 subsumed: down or removed from the agent config. Otherwise both subports
+    are up at the cage speed, except F (cage 3 /5) while it is admin-down.
+    """
+    steps: t.List[taac_types.Step] = []
+    speed_params: t.Dict[str, t.Any] = {}
+    for hostname, host_ports in ports.items():
+        up: t.List[t.Tuple[str, int]] = []
+        admin_down: t.List[str] = []
+        subsumed: t.List[str] = []
+        for cage, speed in enumerate(cage_speeds):
+            primary, secondary = host_ports[2 * cage], host_ports[2 * cage + 1]
+            up.append((primary, speed))
+            if speed == target_speed_gbps:
+                subsumed.append(secondary)
+            elif f_down and cage == 2:
+                admin_down.append(secondary)
+            else:
+                up.append((secondary, speed))
+        regexes = [f"^{re.escape(hostname)}$"]
+        for interfaces, oper_up, allow_removed in (
+            ([port for port, _ in up], True, False),
+            (admin_down, False, False),
+            (subsumed, False, True),
+        ):
+            if interfaces:
+                steps.append(
+                    create_verify_port_operational_state_step(
+                        interfaces=interfaces,
+                        operational_state=oper_up,
+                        device_regexes=regexes,
+                        start_traffic=False,
+                        allow_removed=allow_removed,
                     )
                 )
+        speed_params[hostname] = {
+            "interfaces": [
+                {"interface_name": port, "expected_speed": speed} for port, speed in up
             ]
+        }
+    # An unscoped validation step only runs on the playbook's device (the DUT),
+    # so scope it to both switches.
+    steps.append(
+        get_validation_step(speed_params)(
+            device_regexes=[f"^{re.escape(hostname)}$" for hostname in ports]
         )
     )
+    return create_steps_stage(steps=steps)
 
-    # 1. churn_patcher_1 (A-F) -> 800G; B,D subsumed (were up).
-    stages.append(_patcher_step(patcher1_name, patcher1_circuits, register=True))
 
-    # 2. Force F down (DUT a_end), then churn_patcher_2 (C,D,E,F) -> 800G.
-    stages.append(
-        create_steps_stage(
-            steps=[
-                create_fpf_set_interface_admin_step(
-                    interfaces=[f_circuit.a_end_interface_name], enable=False
+def build_speed_flip_subsume_churn_playbook(
+    playbook_name: str,
+    circuit_info: t.List[Circuit],
+    baseline_speed_gbps: int = 400,
+    target_speed_gbps: int = 800,
+    churn_iterations: int = 3,
+) -> Playbook:
+    """SPD_041: two overlapping 800G patchers, applied and removed in turn.
+
+    ``circuit_info`` = 6 circuits = 3 dual cages x (/1, /5), in cage order (see
+    ``_churn_cage_ports``): A,B = cage 1, C,D = cage 2, E,F = cage 3. Both ends
+    of every link flip together.
+
+    - churn_patcher_1 = cages 1-3, churn_patcher_2 = cages 2-3. Each patches
+      only the cage's /1 to 800G; Coop removes the subsumed /5.
+    - Every apply / remove cold boots the agents on both switches (51T only
+      moves to and from 800G on a cold boot, T298257677) and is followed by a
+      check of all six links on both switches at the speeds the patchers left.
+    - F (cage 3 /5) is admin-down (switch agent API, both ends) from before
+      patcher 1 until the end. A cold boot that brings cage 3 back to 400G
+      re-creates F admin-up from config, so F is disabled again before the
+      check.
+
+    Sequence: check all at 400G -> F down -> +p1 -> +p2, then
+    ``churn_iterations`` rounds of (-p1, -p2, +p1, +p2, -p2), re-adding p2
+    before rounds 2+, then -p1 -> F up -> check all at 400G. Cleanup removes
+    both patchers (cold boot) and brings F back up if the test stops early.
+    """
+    _, _, ports = _churn_cage_ports(circuit_info)
+    patcher_1_name, patcher_2_name = _churn_patcher_names(playbook_name)
+    cage_primaries = {
+        patcher_1_name: {h: [p[0], p[2], p[4]] for h, p in ports.items()},
+        patcher_2_name: {h: [p[2], p[4]] for h, p in ports.items()},
+    }
+    f_ports = {hostname: [host_ports[5]] for hostname, host_ports in ports.items()}
+    applied: t.Set[str] = set()
+
+    def patcher_step(name: str, register: bool) -> taac_types.Step:
+        endpoints = cage_primaries[name]
+        return create_register_speed_flip_patcher_step(
+            register_patcher=register,
+            port_state_change=False,
+            patcher_name=name,
+            endpoints=endpoints,
+            speed_in_gbps=target_speed_gbps,
+            target_port_cage_count=len(next(iter(endpoints.values()))),
+            coldboot=True,
+        )
+
+    def set_f(enable: bool) -> t.List[taac_types.Step]:
+        return [
+            create_interface_flap_step(
+                enable=enable,
+                interfaces=f,
+                interface_flap_method=(
+                    taac_types.InterfaceFlapMethod.THRIFT_PORT_STATE_CHANGE
                 ),
-            ]
+                device_name=hostname,
+                start_traffic=False,
+            )
+            for hostname, f in f_ports.items()
+        ]
+
+    def state(f_down: bool) -> Stage:
+        cage_1 = target_speed_gbps if patcher_1_name in applied else baseline_speed_gbps
+        cages_2_3 = target_speed_gbps if applied else baseline_speed_gbps
+        return _churn_state_stage(
+            ports, (cage_1, cages_2_3, cages_2_3), f_down, target_speed_gbps
         )
-    )
-    stages.append(_patcher_step(patcher2_name, patcher2_circuits, register=True))
 
-    # 3. Churn: remove p1, remove p2, reapply p1, reapply p2, remove p2.
-    for _ in range(churn_iterations):
-        stages.append(_patcher_step(patcher1_name, patcher1_circuits, register=False))
-        stages.append(_patcher_step(patcher2_name, patcher2_circuits, register=False))
-        stages.append(_patcher_step(patcher1_name, patcher1_circuits, register=True))
-        stages.append(_patcher_step(patcher2_name, patcher2_circuits, register=True))
-        stages.append(_patcher_step(patcher2_name, patcher2_circuits, register=False))
+    def flip(name: str, register: bool) -> t.List[Stage]:
+        if register:
+            applied.add(name)
+        else:
+            applied.discard(name)
+        stages = [create_steps_stage(steps=[patcher_step(name, register)])]
+        if not applied:
+            stages.append(create_steps_stage(steps=set_f(False)))
+        return [*stages, state(f_down=True)]
 
-    return create_speed_flip_playbook(
+    stages: t.List[Stage] = [
+        state(f_down=False),
+        create_steps_stage(steps=set_f(False)),
+    ]
+    stages += [state(f_down=True), *flip(patcher_1_name, True)]
+    stages += flip(patcher_2_name, True)
+    for round_index in range(churn_iterations):
+        if round_index:
+            stages += flip(patcher_2_name, True)
+        for name, register in (
+            (patcher_1_name, False),
+            (patcher_2_name, False),
+            (patcher_1_name, True),
+            (patcher_2_name, True),
+            (patcher_2_name, False),
+        ):
+            stages += flip(name, register)
+    stages += flip(patcher_1_name, False)
+    stages += [create_steps_stage(steps=set_f(True)), state(f_down=False)]
+
+    return Playbook(
         name=playbook_name,
         stages=stages,
         iteration=1,
+        prechecks=[create_systemctl_active_state_check()],
+        postchecks=[create_systemctl_active_state_check()],
+        cleanup_steps=[
+            patcher_step(patcher_2_name, False),
+            patcher_step(patcher_1_name, False),
+            *set_f(True),
+        ],
     )
 
 
@@ -464,22 +564,27 @@ def build_subsume_churn_test_config(
     test_config_name: str,
     playbook_name: str,
     circuit_info: t.List[Circuit],
-    churn_iterations: int = 1,
+    churn_iterations: int = 3,
 ) -> TestConfig:
-    """Wrap the SPD_041 subsume-churn playbook into a runnable TestConfig."""
+    """Wrap the SPD_041 subsume-churn playbook into a runnable TestConfig.
+
+    Snapshot checks: all six links back at their starting speed, and no new
+    core dumps. Teardown unregisters only this playbook's patchers (safety net
+    if the cleanup steps did not run; it does not cold boot).
+    """
     churn_playbook = build_speed_flip_subsume_churn_playbook(
         playbook_name=playbook_name,
         circuit_info=circuit_info,
         churn_iterations=churn_iterations,
     )
-    endpoints = _circuit_endpoints(circuit_info)
-    dut_device = circuit_info[0].a_end_device_name
+    dut_device, peer_device, ports = _churn_cage_ports(circuit_info)
     snapshot_checks = [
         create_port_speed_snapshot_check(
-            json_params={"endpoints": endpoints},
+            json_params={"endpoints": ports},
             pre_snapshot_checkpoint_id="test_case_start",
             post_snapshot_checkpoint_id="test_case_end",
         ),
+        create_core_dumps_snapshot_check(),
     ]
     wrapped = create_speed_flip_test_config_playbook(
         built_playbook=churn_playbook,
@@ -489,9 +594,17 @@ def build_subsume_churn_test_config(
         name=test_config_name,
         basset_pool="dne.test",
         endpoints=[
-            Endpoint(name=device, dut=(device == dut_device)) for device in endpoints
+            Endpoint(name=dut_device, dut=True),
+            Endpoint(name=peer_device, dut=False),
         ],
         playbooks=[wrapped],
+        teardown_tasks=[
+            create_coop_unregister_patchers_task(
+                hostnames=[dut_device, peer_device],
+                config_names=["agent"],
+                regex=f"^{re.escape(_churn_patcher_prefix(playbook_name))}",
+            )
+        ],
     )
 
 
@@ -1197,6 +1310,11 @@ def _build_reduced_transition_playbook(
         ]
         target_down_endpoints = subsumable_endpoints
 
+    # Moving a port to or from 800G needs an agent cold boot: a warmboot into
+    # 800G fails on KO3 (T298257677). The cold boot also rebuilds the subsumed
+    # /5 from config (Coop may remove it at 800G and re-create it on revert),
+    # so its admin-down does not survive and it is expected back up afterwards.
+    subsumes = _SUBSUMING_SPEED_GBPS in case.target_speeds
     target_transition_speeds = case.target_transition_speeds or (case.target_speeds,)
     target_patchers = [
         patcher
@@ -1224,6 +1342,9 @@ def _build_reduced_transition_playbook(
             target_port_cage_count=1,
             restored_health_check_params=_single_cage_health_check_params(200),
             target_oper_down_endpoints=target_down_endpoints,
+            target_oper_down_may_be_removed=subsumes,
+            target_resets_admin_state=subsumes,
+            coldboot_target_patchers=subsumes,
             state_variants=state_variants,
             target_trigger_stages=target_trigger_stages,
             initial_trigger_stages=initial_trigger_stages,
@@ -1265,6 +1386,13 @@ _REDUCED_CASES_WITH_BGP_WAIT = {
 
 # Flip cycles for the reduced cases in _REDUCED_CASES_WITH_BGP_WAIT.
 _SPEED_FLIP_51T_REDUCED_CYCLES = 3
+
+# 800G runs only on a cage's /1 subport and subsumes its /5 subport.
+_SUBSUMING_SPEED_GBPS = 800
+
+# Flip cycles for SPDF_017-021 (to 800G). Each cycle runs twice (/5 admin-up,
+# then admin-down), and every 800G apply / remove cold boots both agents.
+_SPEED_FLIP_51T_SUBSUME_CYCLES = 3
 
 # Flip cycles for SPDF_037 (speed flip + agent cold boot). The UTP asks for 5.
 _SPEED_FLIP_51T_COLDBOOT_CYCLES = 3
@@ -1491,6 +1619,25 @@ def _build_51t_single_cage_two_port_test_config() -> TestConfig:
             else _build_reduced_transition_playbook(case, snapshot_checks)
         )
         for case in _REDUCED_SPEED_FLIP_CASES
+        if _SUBSUMING_SPEED_GBPS not in case.target_speeds
+    )
+    # SPDF_017-021: link /1 to 800G (subsuming /5) and back, once with /5
+    # admin-up and once admin-down, cold booting both agents on every 800G
+    # apply / remove. The cold boots take the IXIA-facing ports down too, so
+    # these skip the IXIA port fault postcheck (like SPDF_037) and wait once
+    # for BGP convergence after the last cycle.
+    playbooks.extend(
+        _repeat_flip_cycles(
+            _build_reduced_transition_playbook(
+                case,
+                snapshot_checks,
+                postchecks=_speed_flip_disruptive_postchecks(),
+            ),
+            _SPEED_FLIP_51T_SUBSUME_CYCLES,
+            final_stages=[_wait_for_bgp_convergence_stage()],
+        )
+        for case in _REDUCED_SPEED_FLIP_CASES
+        if _SUBSUMING_SPEED_GBPS in case.target_speeds
     )
     # SPDF_037/039/040: the SPDF_001 flip (200G -> 100G -> 200G on both
     # ports), with a disruptive event after each speed change and after the
@@ -3289,50 +3436,52 @@ SPEED_FLIP_TEST_CONFIGS = [
         ],
     ).build_test_config(),
     # SPD_041: multi-patcher 400G<->800G subsume churn on 51T (fsw003 DUT).
-    # 3 dual cages x 2 subports = 6 circuits, all provisioned at 400G, all to
-    # peer rsw001. cage_1=eth1/17, cage_2=eth1/21, cage_3=eth1/22 (a_end).
+    # 3 dual cages x 2 subports = 6 circuits, all at 400G by default, all to
+    # peer rsw001 (both minipack3). Cages fsw003 eth1/27, 28, 29 <-> rsw001
+    # eth1/33, 37, 41 (FBNet + fboss2 show interface, 12/18). 3 rounds, like
+    # the other 51T cases.
     build_subsume_churn_test_config(
         test_config_name="SPEED_FLIP_51T_SUBSUME_CHURN",
         playbook_name="SPEED_FLIP_51T_SUBSUME_CHURN_PLAYBOOK",
         circuit_info=[
             Circuit(
                 a_end_device_name="fsw003.p001.m001.qzr1",
-                a_end_interface_name="eth1/17/1",
+                a_end_interface_name="eth1/27/1",
                 z_end_device_name="rsw001.p001.m001.qzr1",
-                z_end_interface_name="eth1/1/1",
+                z_end_interface_name="eth1/33/1",
             ),
             Circuit(
                 a_end_device_name="fsw003.p001.m001.qzr1",
-                a_end_interface_name="eth1/17/5",
+                a_end_interface_name="eth1/27/5",
                 z_end_device_name="rsw001.p001.m001.qzr1",
-                z_end_interface_name="eth1/1/5",
+                z_end_interface_name="eth1/33/5",
             ),
             Circuit(
                 a_end_device_name="fsw003.p001.m001.qzr1",
-                a_end_interface_name="eth1/21/1",
+                a_end_interface_name="eth1/28/1",
                 z_end_device_name="rsw001.p001.m001.qzr1",
-                z_end_interface_name="eth1/2/1",
+                z_end_interface_name="eth1/37/1",
             ),
             Circuit(
                 a_end_device_name="fsw003.p001.m001.qzr1",
-                a_end_interface_name="eth1/21/5",
+                a_end_interface_name="eth1/28/5",
                 z_end_device_name="rsw001.p001.m001.qzr1",
-                z_end_interface_name="eth1/2/5",
+                z_end_interface_name="eth1/37/5",
             ),
             Circuit(
                 a_end_device_name="fsw003.p001.m001.qzr1",
-                a_end_interface_name="eth1/22/1",
+                a_end_interface_name="eth1/29/1",
                 z_end_device_name="rsw001.p001.m001.qzr1",
-                z_end_interface_name="eth1/3/1",
+                z_end_interface_name="eth1/41/1",
             ),
             Circuit(
                 a_end_device_name="fsw003.p001.m001.qzr1",
-                a_end_interface_name="eth1/22/5",
+                a_end_interface_name="eth1/29/5",
                 z_end_device_name="rsw001.p001.m001.qzr1",
-                z_end_interface_name="eth1/3/5",
+                z_end_interface_name="eth1/41/5",
             ),
         ],
-        churn_iterations=10,
+        churn_iterations=3,
     ),
     SPEED_FLIP_51T_SINGLE_CAGE_TWO_PORT_TEST_CONFIG,
 ]

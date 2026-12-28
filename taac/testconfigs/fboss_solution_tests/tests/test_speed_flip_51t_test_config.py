@@ -52,9 +52,12 @@ _REDUCED_TRANSITION_PLAYBOOK_NAMES = [
     "SPEED_FLIP_51T_SPD_021_400G_200G_TO_800G_REDUCED",
 ]
 
-# Reduced cases (SPDF_010-016) that wait once for BGP convergence after the
+# Reduced cases (SPDF_010-021) that wait once for BGP convergence after the
 # last flip cycle.
-_BGP_WAIT_REDUCED_PLAYBOOK_NAMES = _REDUCED_TRANSITION_PLAYBOOK_NAMES[:7]
+_BGP_WAIT_REDUCED_PLAYBOOK_NAMES = _REDUCED_TRANSITION_PLAYBOOK_NAMES
+
+# SPDF_017-021: link /1 to 800G (subsuming /5), cold boots on every 800G change.
+_SUBSUME_PLAYBOOK_NAMES = _REDUCED_TRANSITION_PLAYBOOK_NAMES[7:]
 
 # SPDF_037/039/040: 200G -> 100G -> 200G with a cold boot / microserver reboot
 # / BMC reboot after each speed change.
@@ -66,11 +69,15 @@ _DISRUPTIVE_FLIP_PLAYBOOK_NAMES = [
 
 # Cases whose trigger takes the IXIA-facing port down (agent crash, cold boot,
 # reboot), so they skip the IXIA port fault postcheck.
-_NO_IXIA_PORT_STATS_PLAYBOOK_NAMES = _DISRUPTIVE_FLIP_PLAYBOOK_NAMES + [
-    "SPEED_FLIP_51T_SPD_004_100G_TO_200G_AGENT_CRASH",
-    "SPEED_FLIP_51T_SPD_005_200G_TO_400G_AGENT_CRASH",
-    "SPEED_FLIP_51T_SPD_006_100G_TO_400G_AGENT_CRASH",
-]
+_NO_IXIA_PORT_STATS_PLAYBOOK_NAMES = (
+    _DISRUPTIVE_FLIP_PLAYBOOK_NAMES
+    + [
+        "SPEED_FLIP_51T_SPD_004_100G_TO_200G_AGENT_CRASH",
+        "SPEED_FLIP_51T_SPD_005_200G_TO_400G_AGENT_CRASH",
+        "SPEED_FLIP_51T_SPD_006_100G_TO_400G_AGENT_CRASH",
+    ]
+    + _SUBSUME_PLAYBOOK_NAMES
+)
 
 _UTP_PLAYBOOK_NAMES = _DISRUPTIVE_FLIP_PLAYBOOK_NAMES + [
     "SPEED_FLIP_51T_SPD_001_100G_TO_200G_WARMBOOT",
@@ -666,7 +673,7 @@ class SpeedFlip51TTestConfigTest(unittest.TestCase):
             playbook.name: playbook for playbook in self.test_config.playbooks
         }
 
-        for name in _REDUCED_TRANSITION_PLAYBOOK_NAMES[7:]:
+        for name in _SUBSUME_PLAYBOOK_NAMES:
             playbook = playbooks_by_name[name]
             flap_operations = [
                 (
@@ -693,14 +700,58 @@ class SpeedFlip51TTestConfigTest(unittest.TestCase):
                 for step in stage.steps
                 if "register_patcher" in (params := _step_params(step))
             ]
-            self.assertEqual(sum(speed == 800 for speed, _ in speed_operations), 4)
+            # 3 cycles x 2 variants (/5 up, /5 down) x (apply + remove).
+            self.assertEqual(sum(speed == 800 for speed, _ in speed_operations), 12)
+
+    def test_spd_017_through_021_cold_boot_every_800g_change(self) -> None:
+        # A warmboot into 800G fails on KO3 (T298257677): every 800G patcher
+        # apply / remove (incl. cleanup) cold boots; other patchers warmboot.
+        playbooks_by_name = {p.name: p for p in self.test_config.playbooks}
+        for name in _SUBSUME_PLAYBOOK_NAMES:
+            playbook = playbooks_by_name[name]
+            patcher_params = [
+                params
+                for step in [s for stage in playbook.stages for s in stage.steps]
+                + list(playbook.cleanup_steps or [])
+                if "register_patcher" in (params := _step_params(step))
+            ]
+            self.assertTrue(patcher_params, name)
+            for params in patcher_params:
+                self.assertEqual(
+                    params.get("coldboot", False),
+                    params["speed_in_gbps"] == 800,
+                    (name, params["patcher_name"]),
+                )
+        # No other case cold boots on a patcher change.
+        for playbook in self.test_config.playbooks:
+            if playbook.name in _SUBSUME_PLAYBOOK_NAMES:
+                continue
+            for stage in playbook.stages:
+                for step in stage.steps:
+                    self.assertNotIn("coldboot", _step_params(step), playbook.name)
+
+    def test_spd_017_through_021_expect_5_back_up_after_800g(self) -> None:
+        # The 800G cold boot rebuilds /5 from config, so its admin-down is
+        # lost: no step re-enables /5 after the revert; it is checked up.
+        playbooks_by_name = {p.name: p for p in self.test_config.playbooks}
+        for name in _SUBSUME_PLAYBOOK_NAMES:
+            playbook = playbooks_by_name[name]
+            enables = [
+                params
+                for stage in playbook.stages
+                for step in stage.steps
+                if step.name == taac_types.StepName.INTERFACE_FLAP_STEP
+                and (params := _step_params(step))["enable"]
+            ]
+            # Only the /5-up variant enables /5 (once per device per cycle).
+            self.assertEqual(len(enables), 3 * 2, name)
 
     def test_800g_cleanup_unregisters_each_patcher_once(self) -> None:
         playbooks_by_name = {
             playbook.name: playbook for playbook in self.test_config.playbooks
         }
 
-        for name in _REDUCED_TRANSITION_PLAYBOOK_NAMES[7:]:
+        for name in _SUBSUME_PLAYBOOK_NAMES:
             cleanup_patcher_names = [
                 t.cast(str, params["patcher_name"])
                 for step in playbooks_by_name[name].cleanup_steps or []
@@ -950,3 +1001,228 @@ class SpeedFlip51TTestConfigTest(unittest.TestCase):
             ["agent", "bgpcpp", "bgpcpp_softdrain"],
         )
         self.assertEqual(cleanup_params.get("regex"), "^speed_flip_51t_")
+
+
+_CHURN_DUT = "fsw003.p001.m001.qzr1"
+_CHURN_PEER = "rsw001.p001.m001.qzr1"
+_CHURN_PORTS = {
+    _CHURN_DUT: [
+        "eth1/27/1",
+        "eth1/27/5",
+        "eth1/28/1",
+        "eth1/28/5",
+        "eth1/29/1",
+        "eth1/29/5",
+    ],
+    _CHURN_PEER: [
+        "eth1/33/1",
+        "eth1/33/5",
+        "eth1/37/1",
+        "eth1/37/5",
+        "eth1/41/1",
+        "eth1/41/5",
+    ],
+}
+_CHURN_PLAYBOOK = "SPEED_FLIP_51T_SUBSUME_CHURN_PLAYBOOK"
+_CHURN_P1 = "speed_flip_51t_subsume_churn_playbook_p1_cages_1_2_3_800g"
+_CHURN_P2 = "speed_flip_51t_subsume_churn_playbook_p2_cages_2_3_800g"
+_BOTH_CHURN_SWITCHES = [r"^fsw003\.p001\.m001\.qzr1$", r"^rsw001\.p001\.m001\.qzr1$"]
+
+
+def _json(step: taac_types.Step) -> t.Dict[str, t.Any]:
+    params = step.step_params
+    assert params is not None and params.json_params is not None
+    return json.loads(params.json_params)
+
+
+def _speed_entries(value: t.Any) -> t.List[t.Tuple[str, int]]:
+    """Every (interface_name, expected_speed) pair inside a validation step."""
+    if isinstance(value, str) and value[:1] in "{[":
+        try:
+            return _speed_entries(json.loads(value))
+        except ValueError:
+            return []
+    if isinstance(value, dict):
+        if "interface_name" in value and "expected_speed" in value:
+            return [(value["interface_name"], value["expected_speed"])]
+        return [e for v in value.values() for e in _speed_entries(v)]
+    if isinstance(value, list):
+        return [e for v in value for e in _speed_entries(v)]
+    return []
+
+
+def _churn_circuits(
+    pairs: t.List[t.Tuple[str, str]],
+) -> t.List[speed_flip_test_configs.Circuit]:
+    return [
+        speed_flip_test_configs.Circuit(
+            a_end_device_name=_CHURN_DUT,
+            a_end_interface_name=a,
+            z_end_device_name=_CHURN_PEER,
+            z_end_interface_name=z,
+        )
+        for a, z in pairs
+    ]
+
+
+class SpeedFlip51TSubsumeChurnTest(unittest.TestCase):
+    """SPDF_041 on fsw003.p001 <-> rsw001.p001 (3 cages, 400G <-> 800G)."""
+
+    def setUp(self) -> None:
+        configs = {
+            config.name: config
+            for config in speed_flip_test_configs.SPEED_FLIP_TEST_CONFIGS
+        }
+        self.test_config = configs["SPEED_FLIP_51T_SUBSUME_CHURN"]
+        (self.playbook,) = self.test_config.playbooks
+        self.steps = [s for stage in self.playbook.stages for s in stage.steps]
+
+    def _patcher_steps(
+        self, steps: t.Iterable[taac_types.Step]
+    ) -> t.List[t.Dict[str, t.Any]]:
+        return [
+            _json(s)
+            for s in steps
+            if s.name == taac_types.StepName.REGISTER_SPEED_FLIP_PATCHER
+        ]
+
+    def test_uses_the_verified_fsw003_p001_rsw001_cages(self) -> None:
+        self.assertEqual(self.playbook.name, _CHURN_PLAYBOOK)
+        self.assertEqual(
+            [(e.name, e.dut) for e in self.test_config.endpoints],
+            [(_CHURN_DUT, True), (_CHURN_PEER, False)],
+        )
+        _, _, ports = speed_flip_test_configs._churn_cage_ports(
+            _churn_circuits(list(zip(*_CHURN_PORTS.values())))
+        )
+        self.assertEqual(ports, _CHURN_PORTS)
+        snapshot_names = [c.name for c in self.playbook.snapshot_checks or []]
+        self.assertIn(hc_types.CheckName.PORT_SPEED_SNAPSHOT_CHECK, snapshot_names)
+        self.assertIn(hc_types.CheckName.CORE_DUMPS_CHECK, snapshot_names)
+
+    def test_patchers_patch_only_each_cage_primary_with_a_cold_boot(self) -> None:
+        patchers = {p["patcher_name"]: p for p in self._patcher_steps(self.steps)}
+        self.assertEqual(sorted(patchers), [_CHURN_P1, _CHURN_P2])
+        self.assertEqual(
+            patchers[_CHURN_P1]["endpoints"],
+            {h: [p[0], p[2], p[4]] for h, p in _CHURN_PORTS.items()},
+        )
+        self.assertEqual(
+            patchers[_CHURN_P2]["endpoints"],
+            {h: [p[2], p[4]] for h, p in _CHURN_PORTS.items()},
+        )
+        self.assertEqual(patchers[_CHURN_P1]["target_port_cage_count"], 3)
+        self.assertEqual(patchers[_CHURN_P2]["target_port_cage_count"], 2)
+        for params in self._patcher_steps(self.steps):
+            self.assertEqual(params["speed_in_gbps"], 800)
+            self.assertTrue(params.get("coldboot"))
+
+    def test_runs_three_churn_rounds_in_spec_order(self) -> None:
+        names = [
+            ("+" if p["register_patcher"] else "-")
+            + ("p1" if p["patcher_name"] == _CHURN_P1 else "p2")
+            for p in self._patcher_steps(self.steps)
+        ]
+        churn_round = ["-p1", "-p2", "+p1", "+p2", "-p2"]
+        self.assertEqual(
+            names,
+            ["+p1", "+p2"]
+            + churn_round
+            + ["+p2"]
+            + churn_round
+            + ["+p2"]
+            + churn_round
+            + ["-p1"],
+        )
+
+    def test_f_is_admin_down_on_both_ends_and_disabled_again_after_400g(
+        self,
+    ) -> None:
+        f_ports = {h: [p[5]] for h, p in _CHURN_PORTS.items()}
+        flaps = [
+            _json(s)
+            for s in self.steps
+            if s.name == taac_types.StepName.INTERFACE_FLAP_STEP
+        ]
+        for params in flaps:
+            self.assertEqual(params["interfaces"], f_ports[params["device_name"]])
+            self.assertEqual(
+                params["interface_flap_method"],
+                int(taac_types.InterfaceFlapMethod.THRIFT_PORT_STATE_CHANGE),
+            )
+        # F down at the start, again after every removal that leaves no
+        # patcher (the -p2 of each of the 3 rounds and the final -p1), then up
+        # at the end; each on both switches.
+        self.assertEqual([p["enable"] for p in flaps[::2]], [False] * 5 + [True])
+        self.assertEqual(
+            [p["device_name"] for p in flaps], [_CHURN_DUT, _CHURN_PEER] * 6
+        )
+
+    def test_speed_checks_follow_the_applied_patchers_on_both_switches(
+        self,
+    ) -> None:
+        validations = [
+            s for s in self.steps if s.name == taac_types.StepName.VALIDATION_STEP
+        ]
+        for step in validations:
+            self.assertEqual(list(step.device_regexes or []), _BOTH_CHURN_SWITCHES)
+
+        def expected(cage_speeds: t.Tuple[int, int, int], f_down: bool) -> t.Set:
+            entries = set()
+            for ports in _CHURN_PORTS.values():
+                for cage, speed in enumerate(cage_speeds):
+                    entries.add((ports[2 * cage], speed))
+                    if speed != 800 and not (f_down and cage == 2):
+                        entries.add((ports[2 * cage + 1], speed))
+            return entries
+
+        seen = [set(_speed_entries(step.input_json)) for step in validations]
+        self.assertEqual(seen[0], expected((400, 400, 400), f_down=False))
+        self.assertEqual(seen[1], expected((400, 400, 400), f_down=True))
+        self.assertEqual(seen[2], expected((800, 800, 800), f_down=True))  # +p1
+        self.assertEqual(seen[3], expected((800, 800, 800), f_down=True))  # +p2
+        self.assertEqual(seen[4], expected((400, 800, 800), f_down=True))  # -p1
+        self.assertEqual(seen[5], expected((400, 400, 400), f_down=True))  # -p2
+        self.assertEqual(seen[-1], expected((400, 400, 400), f_down=False))
+
+    def test_subsumed_5_may_be_removed_and_f_is_checked_down(self) -> None:
+        verifies = [
+            _json(s)
+            for s in self.steps
+            if s.name == taac_types.StepName.VERIFY_PORT_OPERATIONAL_STATE
+        ]
+        removed = [v for v in verifies if v.get("allow_removed")]
+        self.assertTrue(removed)
+        for params in removed:
+            self.assertFalse(params["operational_state"])
+            self.assertTrue(all(i.endswith("/5") for i in params["interfaces"]))
+
+    def test_cleanup_removes_both_patchers_then_brings_f_up(self) -> None:
+        cleanup = list(self.playbook.cleanup_steps or [])
+        patchers = self._patcher_steps(cleanup)
+        self.assertEqual(
+            [(p["patcher_name"], p["register_patcher"]) for p in patchers],
+            [(_CHURN_P2, False), (_CHURN_P1, False)],
+        )
+        self.assertTrue(all(p.get("coldboot") for p in patchers))
+        flaps = [
+            _json(s)
+            for s in cleanup
+            if s.name == taac_types.StepName.INTERFACE_FLAP_STEP
+        ]
+        self.assertEqual([p["enable"] for p in flaps], [True, True])
+        (teardown,) = self.test_config.teardown_tasks or []
+        params = _task_params(teardown)
+        self.assertEqual(params["hostnames"], [_CHURN_DUT, _CHURN_PEER])
+        self.assertEqual(params["config_names"], ["agent"])
+        self.assertEqual(params["regex"], "^speed_flip_51t_subsume_churn_playbook_")
+
+    def test_rejects_circuits_that_are_not_three_dual_cages(self) -> None:
+        good = list(zip(*_CHURN_PORTS.values()))
+        for circuits in (
+            good[:5],
+            good[:4] + [("eth1/27/1", "eth1/45/1"), ("eth1/27/5", "eth1/45/5")],
+            [(good[1][0], good[0][1])] + good[1:],
+        ):
+            with self.assertRaises(ValueError):
+                speed_flip_test_configs._churn_cage_ports(_churn_circuits(circuits))

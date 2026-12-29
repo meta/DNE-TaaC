@@ -63,9 +63,11 @@ DEFAULT_RETRY_SPEC: RetrySpec = RetrySpec(
 _PER_CHECK_RETRY: t.Dict[hc_types.CheckName, RetrySpec] = {
     # FibAgent deletes unused nexthop groups lazily, every 3-5 minutes. A
     # capacity read just after BGP convergence can still count those groups'
-    # FECs, so wait for at least one sweep (30s, 45s, 67.5s, 101s; ~4 min).
+    # FECs, so the budget matches the RIB-FIB settling window it races (30s,
+    # 45s, 67.5s, 101s, 152s; ~6.5 min waits, ~7 min wall) instead of giving
+    # up ~2.5 min before consistency finishes sweeping withdrawn routes.
     hc_types.CheckName.HARDWARE_CAPACITY_CHECK: RetrySpec(
-        retry_count=4,
+        retry_count=5,
         retry_delay_seconds=30.0,
         retry_delay_multiplier=1.5,
     ),

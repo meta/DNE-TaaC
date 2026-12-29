@@ -201,6 +201,24 @@ class CommonHealthChecksHardwareCapacityTest(unittest.TestCase):
 
         self.assertFalse(any(c.check_id == self.PRECHECK_ID for c in checks))
 
+    def test_hardware_capacity_precheck_retry_covers_rib_fib_settling_window(self):
+        """The capacity gate must not give up while RIB-FIB is still sweeping.
+
+        Both prechecks start together after setup withdraws routes, while
+        FibAgent still holds the withdrawn nexthop groups, so the capacity
+        budget matches the RIB-FIB 5x30s backoff (re-checks at
+        ~30/75/142/244/396s). The FEC threshold itself is unchanged: a
+        persistently over-capacity device still fails.
+        """
+        checks = create_standard_prechecks(
+            peergroup_ibgp_v6="EB-EB-V6",
+            peergroup_ibgp_v4="EB-EB-V4",
+        )
+        params = _json_params(_find_check(checks, self.PRECHECK_ID))
+        self.assertEqual(params["retry_count"], 5)
+        self.assertEqual(params["retry_delay_seconds"], 30)
+        self.assertEqual(params["retry_delay_multiplier"], 1.5)
+
     def test_hardware_capacity_precheck_serializes_check_ecmp_levels_opt_out(self):
         default_checks = create_standard_prechecks(
             peergroup_ibgp_v6="EB-EB-V6",

@@ -110,11 +110,18 @@ class BgpSessionHealthCheck(
             - set(post_snapshot_bgp_sessions.keys())
         )
         if deleted_bgp_sessions:
+            deleted_sessions_str = "\n    • ".join(
+                [
+                    f"{self._format_session_id(session)}"
+                    f"{self._reset_diagnostics(pre_snapshot_bgp_sessions[session])}"
+                    for session in deleted_bgp_sessions
+                ]
+            )
             return hc_types.HealthCheckResult(
                 status=hc_types.HealthCheckStatus.FAIL,
                 message=(
                     f"Bgp sessions with the following local_addr and peer_addr are "
-                    f"not present in post snapshot: {deleted_bgp_sessions}"
+                    f"not present in post snapshot:\n    • {deleted_sessions_str}"
                 ),
             )
 
@@ -140,7 +147,8 @@ class BgpSessionHealthCheck(
             if flapped_bgp_sessions:
                 flapped_sessions_str = "\n    • ".join(
                     [
-                        self._format_session_id(session)
+                        f"{self._format_session_id(session)}"
+                        f"{self._reset_diagnostics(post_snapshot_bgp_sessions[session], pre_snapshot_bgp_sessions.get(session))}"
                         for session in flapped_bgp_sessions
                     ]
                 )
@@ -165,6 +173,7 @@ class BgpSessionHealthCheck(
                     post_snapshot_bgp_session,
                     pre_snapshot.timestamp,
                     post_snapshot.timestamp,
+                    pre_session=pre_snapshot_bgp_session,
                 )
                 uptime_issues.extend(session_uptime_issues)
 
@@ -584,12 +593,72 @@ class BgpSessionHealthCheck(
     def _format_session_id(self, session_id: BgpSessionId) -> str:
         return f"{session_id.my_addr} (local_addr) → {session_id.peer_addr} (peer_addr)"
 
+    @staticmethod
+    def _format_notification(notif: t.Any) -> str | None:
+        if notif is None:
+            return None
+        code = getattr(notif, "errCode", None)
+        sub = getattr(notif, "errSubCode", None)
+        sub_str = getattr(notif, "errSubCodeStr", None)
+        if code is None and sub is None and not sub_str:
+            return None
+        text = f"{code}/{sub}"
+        if sub_str:
+            text += f" ({sub_str})"
+        return text
+
+    def _reset_diagnostics(
+        self,
+        session: TBgpSession,
+        pre_session: TBgpSession | None = None,
+    ) -> str:
+        parts: t.List[str] = []
+        reason = getattr(session, "last_reset_reason", None)
+        if reason:
+            parts.append(f"last_reset_reason={reason}")
+        num_resets = getattr(session, "num_resets", None)
+        if num_resets:
+            parts.append(f"num_resets={num_resets}")
+        reset_time = getattr(session, "reset_time", None)
+        if reset_time:
+            parts.append(f"reset_time_ms={reset_time}")
+        details = getattr(session, "details", None)
+        flaps = getattr(details, "num_of_flaps", None) if details is not None else None
+        if pre_session is not None:
+            pre_details = getattr(pre_session, "details", None)
+            pre_flaps = (
+                getattr(pre_details, "num_of_flaps", None)
+                if pre_details is not None
+                else None
+            )
+            if flaps is not None and pre_flaps is not None:
+                parts.append(f"flaps={pre_flaps}->{flaps}")
+            elif flaps:
+                parts.append(f"num_of_flaps={flaps}")
+        elif flaps:
+            parts.append(f"num_of_flaps={flaps}")
+        for attr, label, time_attr in (
+            (
+                "last_notification_received",
+                "last_notif_rx",
+                "last_notification_received_time",
+            ),
+            ("last_notification_sent", "last_notif_tx", "last_notification_sent_time"),
+        ):
+            text = self._format_notification(getattr(session, attr, None))
+            if text is None:
+                continue
+            when = getattr(session, time_attr, None)
+            parts.append(f"{label}={text}" + (f"@{when}" if when else ""))
+        return f" [{'; '.join(parts)}]" if parts else ""
+
     def _check_uptime_consistency(
         self,
         session_key: BgpSessionId,
         post_session: TBgpSession,
         pre_timestamp: int,
         post_timestamp: int,
+        pre_session: TBgpSession | None = None,
     ) -> t.List[str]:
         """
         Detect a BGP session reset across the pre/post snapshot window.
@@ -625,6 +694,7 @@ class BgpSessionHealthCheck(
         if post_uptime_seconds < time_elapsed:
             issues.append(
                 f"{session_str}: Session restarted (uptime: {post_uptime_seconds}s, expected: >{time_elapsed}s)"
+                f"{self._reset_diagnostics(post_session, pre_session)}"
             )
 
         return issues

@@ -487,5 +487,143 @@ class TestQuietRuntimeBgpBaseline(later.unittest.TestCase):
         self.assertIsNone(snapshot.capture_result)
 
 
+def _notif(code=6, sub=2, sub_str="administrative shutdown"):
+    return SimpleNamespace(errCode=code, errSubCode=sub, errSubCodeStr=sub_str)
+
+
+def _rich_session(
+    uptime_seconds: int,
+    num_of_flaps: int = 0,
+    last_reset_reason: str | None = "",
+    num_resets: int = 0,
+    reset_time: int = 0,
+    notif_rx=None,
+    notif_tx=None,
+    notif_rx_time: int = 0,
+    notif_tx_time: int = 0,
+):
+    session = _session(uptime_seconds, num_of_flaps=num_of_flaps)
+    session.last_reset_reason = last_reset_reason
+    session.num_resets = num_resets
+    session.reset_time = reset_time
+    session.last_notification_received = notif_rx
+    session.last_notification_sent = notif_tx
+    session.last_notification_received_time = notif_rx_time
+    session.last_notification_sent_time = notif_tx_time
+    return session
+
+
+class TestBgpResetDiagnostics(unittest.IsolatedAsyncioTestCase):
+    async def _compare(self, pre_data, post_data, pre_ts, post_ts, **check_params):
+        check = _make_check()
+        return await check.compare_snapshots(
+            obj=MagicMock(spec=TestDevice),
+            input=hc_types.BaseHealthCheckIn(),
+            check_params=check_params,
+            pre_snapshot=Snapshot(timestamp=pre_ts, data=pre_data),
+            post_snapshot=Snapshot(timestamp=post_ts, data=post_data),
+        )
+
+    async def test_restart_message_carries_reset_diagnostics(self):
+        pre = {_KEY: _rich_session(1000, num_of_flaps=5)}
+        post = {
+            _KEY: _rich_session(
+                520,
+                num_of_flaps=6,
+                last_reset_reason="NOTIFICATION received",
+                num_resets=2,
+                reset_time=1798566000000,
+                notif_rx=_notif(),
+                notif_rx_time=1798566001000,
+            )
+        }
+        result = await self._compare(pre, post, pre_ts=1000, post_ts=1746)
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn(
+            "Session restarted (uptime: 520s, expected: >746s)", result.message
+        )
+        self.assertIn("last_reset_reason=NOTIFICATION received", result.message)
+        self.assertIn("num_resets=2", result.message)
+        self.assertIn("reset_time_ms=1798566000000", result.message)
+        self.assertIn("flaps=5->6", result.message)
+        self.assertIn("last_notif_rx=6/2 (administrative shutdown)", result.message)
+
+    async def test_restart_message_omits_empty_reset_fields(self):
+        pre = {_KEY: _session(uptime_seconds=10, num_of_flaps=0)}
+        post = {
+            _KEY: _rich_session(
+                50,
+                last_reset_reason="",
+                num_resets=0,
+                reset_time=0,
+            )
+        }
+        post[_KEY].details = None
+        result = await self._compare(pre, post, pre_ts=1000, post_ts=1200)
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn(
+            "Session restarted (uptime: 50s, expected: >200s)", result.message
+        )
+        self.assertNotIn("[", result.message)
+        self.assertNotIn("None", result.message)
+
+    async def test_legacy_sessions_without_reset_attrs_still_fail_cleanly(self):
+        pre = {_KEY: _session(uptime_seconds=10, num_of_flaps=0)}
+        post = {_KEY: _session(uptime_seconds=50, num_of_flaps=0)}
+        result = await self._compare(pre, post, pre_ts=1000, post_ts=1200)
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("restarted", result.message)
+        self.assertNotIn("None", result.message)
+
+    async def test_flap_message_carries_reset_diagnostics(self):
+        pre = {_KEY: _rich_session(6000, num_of_flaps=1)}
+        post = {
+            _KEY: _rich_session(
+                6080,
+                num_of_flaps=2,
+                last_reset_reason="hold timer expired",
+                num_resets=1,
+                notif_tx=_notif(code=4, sub=0, sub_str="hold time expired"),
+            )
+        }
+        result = await self._compare(pre, post, pre_ts=1000, post_ts=1080)
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("Flapped", result.message)
+        self.assertIn("last_reset_reason=hold timer expired", result.message)
+        self.assertIn("flaps=1->2", result.message)
+        self.assertIn("last_notif_tx=4/0 (hold time expired)", result.message)
+
+    async def test_flap_message_without_reset_attrs_has_no_noise(self):
+        check = _make_check()
+        text = check._reset_diagnostics(_session(6080, num_of_flaps=2))
+        self.assertEqual(text, " [num_of_flaps=2]")
+
+    async def test_stale_reset_fields_do_not_change_healthy_verdict(self):
+        pre = {
+            _KEY: _rich_session(
+                6000, last_reset_reason="old reset", num_resets=1, reset_time=1000
+            )
+        }
+        post = {
+            _KEY: _rich_session(
+                6080, last_reset_reason="old reset", num_resets=1, reset_time=1000
+            )
+        }
+        result = await self._compare(pre, post, pre_ts=1000, post_ts=1080)
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.PASS, result.message)
+
+    async def test_deleted_session_carries_pre_reset_diagnostics(self):
+        pre = {
+            _KEY: _rich_session(
+                6000, last_reset_reason="peer de-configured", num_resets=3
+            )
+        }
+        result = await self._compare(pre, {}, pre_ts=1000, post_ts=1080)
+        self.assertEqual(result.status, hc_types.HealthCheckStatus.FAIL)
+        self.assertIn("not present in post snapshot", result.message)
+        self.assertIn("last_reset_reason=peer de-configured", result.message)
+        self.assertIn("num_resets=3", result.message)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2080,6 +2080,31 @@ class TaacRunner:
         else:
             await self._run_test_case(playbook, test_device)
 
+    async def _run_playbook_cleanup_steps(
+        self,
+        playbook: taac_types.Playbook,
+        test_device: TestDevice,
+        test_case_start_time: int,
+        test_case_results: list[trr_types.CheckResult],
+    ) -> None:
+        if not playbook.cleanup_steps:
+            return
+        log_subsection(
+            f"Cleanup Steps — Playbook '{playbook.name}'", logger=self.logger
+        )
+        phase = f"Cleanup Steps ({len(playbook.cleanup_steps)} step(s))"
+        log_phase_start(phase, logger=self.logger)
+        start = time.time()
+        async with self.run_monitor.step("Playbook cleanup steps"):
+            await self.initialize_and_run_steps(
+                playbook.cleanup_steps,
+                test_device=test_device,
+                test_case_name=playbook.name,
+                test_case_start_time=test_case_start_time,
+                test_case_results=test_case_results,
+            )
+        log_phase_end(phase, duration_secs=time.time() - start, logger=self.logger)
+
     async def _run_test_case(  # noqa: C901
         self,
         playbook: taac_types.Playbook,
@@ -2100,6 +2125,7 @@ class TaacRunner:
         last_recorded_result_index: int | None = None
         iteration_count = self._get_test_case_iteration_count(playbook)
         self._playbook_shared_task_data = {}
+        setup_cleanup_pending = False
 
         try:
             for _ in range(iteration_count):
@@ -2131,10 +2157,11 @@ class TaacRunner:
                     if snapshot_check.name
                     not in (playbook.snapshot_checks_to_skip or [])
                 ]
-                # Execute playbook setup_steps first, before snapshot checks
+                self._current_snapshot_checks = []
                 with suppress_console_logs(self.logger):
                     if playbook.setup_steps:
                         async with self.run_monitor.step("Playbook setup steps"):
+                            setup_cleanup_pending = True
                             await self.initialize_and_run_steps(
                                 playbook.setup_steps,
                                 test_device=test_device,
@@ -2182,6 +2209,8 @@ class TaacRunner:
                 quiet_snapshot_errors: list[Exception] = []
                 quiet_workers_started = False
                 try:
+                    # The stage finally now owns cleanup, even for an empty stage list.
+                    setup_cleanup_pending = False
                     for stage in stages:
                         if self._uses_quiet_bgp_baseline():
                             if stage.id == THFT_QUIET_RECOVERY_STAGE_ID:
@@ -2319,29 +2348,12 @@ class TaacRunner:
                             self.logger.error(
                                 f"Failed to run post-snapshot checks for {test_case_name}: {e}"
                             )
-                        if playbook.cleanup_steps:
-                            log_subsection(
-                                f"Cleanup Steps — Playbook '{playbook.name}'",
-                                logger=self.logger,
-                            )
-                            log_phase_start(
-                                f"Cleanup Steps ({len(playbook.cleanup_steps)} step(s))",
-                                logger=self.logger,
-                            )
-                            _cleanup_start = time.time()
-                            async with self.run_monitor.step("Playbook cleanup steps"):
-                                await self.initialize_and_run_steps(
-                                    playbook.cleanup_steps,
-                                    test_device=test_device,
-                                    test_case_name=test_case_name,
-                                    test_case_start_time=test_case_start_time,
-                                    test_case_results=test_case_results,
-                                )
-                            log_phase_end(
-                                f"Cleanup Steps ({len(playbook.cleanup_steps)} step(s))",
-                                duration_secs=time.time() - _cleanup_start,
-                                logger=self.logger,
-                            )
+                        await self._run_playbook_cleanup_steps(
+                            playbook,
+                            test_device,
+                            test_case_start_time,
+                            test_case_results,
+                        )
                         if sampler is not None:
                             await sampler.reap(self.logger, primary=_stage_exc)
                         self.jq_vars["test_case_end_time"] = int(time.time())
@@ -2402,7 +2414,8 @@ class TaacRunner:
                 recorded_iterations = _npi_iteration_count
                 last_recorded_result_index = len(self.playbook_results) - 1
         except Exception as e:
-            self._record_playbook_section_error(playbook_section, e)
+            if not setup_cleanup_pending:
+                self._record_playbook_section_error(playbook_section, e)
             await self._async_run_failed_test_case_investigation_if_enabled(
                 playbook=playbook,
                 test_device=test_device,
@@ -2418,15 +2431,31 @@ class TaacRunner:
                 e,
             )
         finally:
+            primary = _run_exc or sys.exception()
             try:
-                _run_exc = await self._run_test_case_fallback_cleanup(
-                    test_case_name,
-                    test_case_results,
-                    test_device,
-                    test_case_start_time,
-                    _run_exc,
-                    sys.exception(),
-                )
+                try:
+                    if setup_cleanup_pending:
+                        self._current_snapshot_checks = []
+                        with suppress_console_logs(self.logger):
+                            await self._run_playbook_cleanup_steps(
+                                playbook,
+                                test_device,
+                                test_case_start_time,
+                                test_case_results,
+                            )
+                except Exception as cleanup_error:
+                    if primary is None:
+                        raise
+                    primary.add_note(f"Playbook cleanup also failed: {cleanup_error!r}")
+                finally:
+                    _run_exc = await self._run_test_case_fallback_cleanup(
+                        test_case_name,
+                        test_case_results,
+                        test_device,
+                        test_case_start_time,
+                        _run_exc,
+                        sys.exception(),
+                    )
             finally:
                 self._record_playbook_section_error(playbook_section, _run_exc)
                 self._record_playbook_section_error(playbook_section, sys.exception())

@@ -232,6 +232,8 @@ async def async_collect_peak_cpu_memory(  # noqa: C901
     process_poll_interval_seconds: float = 1.0,
     stop_event: t.Optional[asyncio.Event] = None,
     steady_state_event: t.Optional[asyncio.Event] = None,
+    steady_samples_ready_event: t.Optional[asyncio.Event] = None,
+    steady_sample_threshold: int = 0,
 ) -> t.Dict[str, float]:
     """
     Collect CPU and memory samples for a process and return peak values.
@@ -253,6 +255,10 @@ async def async_collect_peak_cpu_memory(  # noqa: C901
         steady_state_event: Optional event marking the beginning of an exact
             steady-state window. When supplied, steady values use only samples
             collected after this event instead of the final 20% of all samples.
+        steady_samples_ready_event: Optional event set once
+            ``steady_sample_threshold`` steady samples are recorded.
+        steady_sample_threshold: Steady-sample count that sets
+            ``steady_samples_ready_event`` (0 disables).
 
     Returns:
         Dict containing:
@@ -372,6 +378,12 @@ async def async_collect_peak_cpu_memory(  # noqa: C901
                     if sample_in_steady_window:
                         steady_cpu_record.append(cpu_pct)
                         steady_memory_record.append(memory_mb)
+                        if (
+                            steady_samples_ready_event is not None
+                            and steady_sample_threshold > 0
+                            and len(steady_memory_record) >= steady_sample_threshold
+                        ):
+                            steady_samples_ready_event.set()
 
                     # Track peaks
                     max_cpu = max(max_cpu, cpu_pct)

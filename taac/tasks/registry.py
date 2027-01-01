@@ -10,6 +10,9 @@ TAAC_OSS = os.environ.get("TAAC_OSS", "").lower() in ("1", "true", "yes")
 # statically resolve the runtime TAAC_OSS env check) so the conditional
 # TASK_REGISTRY.extend() below doesn't trip "may be uninitialized".
 if t.TYPE_CHECKING or not TAAC_OSS:
+    from taac.internal.nicp_integration.registration.registry import (
+        register_tasks,
+    )
     from taac.internal.tasks.bgp_clear_route_filter_task import (
         BgpClearRouteFilterTask,
     )
@@ -323,5 +326,6 @@ if not TAAC_OSS:
             FpfEnsureInterfacesEnabledTask,
         ]
     )
+    register_tasks(TASK_REGISTRY)
 
 TASK_NAME_TO_CLASS = {task.NAME: task for task in TASK_REGISTRY}
